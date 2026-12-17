@@ -17,8 +17,8 @@ namespace ld
 namespace
 {
 
-/// Hover magnification spring: quick, with just a hint of overshoot.
-const SpringParams kScaleSpring{6.8f, 0.78f, 0.0006f, 0.02f};
+/// Rapid tracking without ringing when the pointer stops or reverses.
+const SpringParams kScaleSpring{9.0f, 1.0f, 0.0002f, 0.01f};
 const SpringParams kDropFeedback{5.4f, 1.0f, 0.002f, 0.06f};
 
 /// Launch bounce: slow, springy, clearly visible.
@@ -57,19 +57,14 @@ float AttentionBounceHeight(double elapsed)
     return 2.4f * 4.0f * u * (1.0f - u);
 }
 
-/// Panel width in macOS mode: quick, essentially critically damped.
-const SpringParams kPanelSpring{3.4f, 0.92f, 0.05f, 1.0f};
+/// The wider panel travels farther than a single icon.
+const SpringParams kPanelSpring{4.4f, 1.0f, 0.03f, 0.75f};
 const SpringParams kFullscreenSlideSpring{5.2f, 0.92f, 0.001f, 0.03f};
 constexpr float kTooltipScaleBaseline = 0.8f;
 
-    /// Release timing for the magnification driven away from 1.0. Lower is
-    /// snappier; too low and the row snaps back instead of gliding home.
-    constexpr double kReleaseSeconds = 0.05;
-
-    /// Presence under this counts as released. The exponential tail is
-    /// invisible, but letting it run would keep the animation loop alive
-    /// for another few hundred milliseconds after the dock looks settled.
-    constexpr float kReleaseCutoff = 0.015f;
+// The springs smooth the release too. Keep the input tail short.
+constexpr double kReleaseSeconds = 0.023;
+constexpr float kReleaseCutoff = 0.001f;
 
 /// Process polling period.
 constexpr double kPollIntervalSeconds = 1.0;
@@ -834,12 +829,25 @@ int VisibleTaskbarInset(const RECT& monitor, DockEdge edge)
     return context.inset;
 }
 
-void ArmTimer(HANDLE timer, int milliseconds)
+void WaitForInputOrFrame(HANDLE timer, std::chrono::steady_clock::time_point deadline)
 {
+    using namespace std::chrono;
+    const auto remaining = deadline - steady_clock::now();
+    if (remaining <= steady_clock::duration::zero())
+    {
+        return;
+    }
     LARGE_INTEGER due{};
-    due.QuadPart = -static_cast<LONGLONG>(milliseconds) * 10000LL;
-
-    SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
+    due.QuadPart = -(std::max)(1LL, duration_cast<nanoseconds>(remaining).count() / 100);
+    if (timer && SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE))
+    {
+        MsgWaitForMultipleObjectsEx(1, &timer, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+    }
+    else
+    {
+        MsgWaitForMultipleObjectsEx(0, nullptr, static_cast<DWORD>(ceil<milliseconds>(remaining).count()),
+                                    QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+    }
 }
 
 std::wstring FormatByteSize(int64_t bytes)
@@ -1724,15 +1732,15 @@ int App::Run(HINSTANCE instance)
     lastFullscreenCheck_ = lastFrame_;
 
     MSG message{};
+    auto nextFrame = lastFrame_ + framePeriod_;
 
     while (running_)
     {
-        ArmTimer(timer,
-                 (animating_ || shellPopupPlacementPending_)
-                    ? frameIntervalMs_ : kIdleIntervalMs);
-
-        MsgWaitForMultipleObjectsEx(
-            1, &timer, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        // Input can wake the loop early. Keep the deadline anchored to the
+        // previous frame so neither mouse traffic nor drawing time adds drift.
+        const bool paced = animating_ || shellPopupPlacementPending_;
+        WaitForInputOrFrame(timer, paced ? nextFrame
+            : lastFrame_ + std::chrono::milliseconds(kIdleIntervalMs));
 
         while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE))
         {
@@ -1752,9 +1760,15 @@ int App::Run(HINSTANCE instance)
         }
 
         const auto now = std::chrono::steady_clock::now();
+        if (paced && now < nextFrame)
+        {
+            continue;
+        }
         const double dt =
             std::chrono::duration<double>(now - lastFrame_).count();
         lastFrame_ = now;
+        nextFrame = (paced && now - nextFrame < framePeriod_ ? nextFrame : now)
+            + framePeriod_;
 
         CheckPointer();
         UpdateShellPopupPlacement();
@@ -1837,8 +1851,8 @@ bool App::Initialize(HINSTANCE instance)
     windowPreview_.Initialize(instance, window_.Handle(), this);
     launcher_.Initialize(window_.Handle(), this);
 
-    DetectRefreshRate();
     RefreshMonitors();
+    DetectRefreshRate();
     if (monitorIndex_ >= 0
         && monitorIndex_ < static_cast<int>(monitors_.size()))
     {
@@ -4947,6 +4961,7 @@ void App::SelectMonitor(int index)
 
     monitorIndex_ = index;
     config_.settings.monitor = monitors_[static_cast<size_t>(index)].device;
+    DetectRefreshRate();
 
     // Query the destination display before moving the window there.
     window_.SetDpi(DockWindow::QueryMonitorDpi(
@@ -5009,6 +5024,10 @@ void App::CheckDisplayChange()
     // forgotten the AppBar, even if screen geometry is unchanged.
     const bool forceResync = displayResyncPending_;
     displayResyncPending_ = false;
+    if (topologyChanged || forceResync)
+    {
+        DetectRefreshRate();
+    }
 
     // A one-time startup repair is needed for users upgrading from builds
     // whose update script force-killed the process before ABM_REMOVE.
@@ -5385,28 +5404,22 @@ void App::UpdateSystemTrayPeek()
 
 void App::DetectRefreshRate()
 {
+    const wchar_t* device = nullptr;
+    if (monitorIndex_ >= 0 && monitorIndex_ < static_cast<int>(monitors_.size())
+        && !monitors_[monitorIndex_].device.empty())
+    {
+        device = monitors_[monitorIndex_].device.c_str();
+    }
     DEVMODEW mode{};
     mode.dmSize = sizeof(mode);
-
     int hertz = 60;
-    if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &mode)
-        && mode.dmDisplayFrequency > 0)
+    if (EnumDisplaySettingsW(device, ENUM_CURRENT_SETTINGS, &mode)
+        && mode.dmDisplayFrequency >= 30 && mode.dmDisplayFrequency <= 500)
     {
-        hertz = mode.dmDisplayFrequency;
+        hertz = static_cast<int>(mode.dmDisplayFrequency);
     }
-
-    int interval = 1000 / hertz;
-    if (interval < 5)
-    {
-        interval = 5;
-    }
-
-    if (interval > 17)
-    {
-        interval = 17;
-    }
-
-    frameIntervalMs_ = interval;
+    framePeriod_ = std::chrono::nanoseconds(1000000000LL / hertz);
+    frameIntervalMs_ = (1000 + hertz / 2) / hertz;
 }
 
 float App::HoverStrength() const
@@ -5435,13 +5448,17 @@ float App::HoverStrength() const
         const float fadeDistance = metrics_.paddingX;
         return RowInfluenceFade(mouseX_, left, right, fadeDistance);
     }
-
     float coreLeft = 0.0f;
     float coreRight = 0.0f;
     float fadeDistance = 0.0f;
     RowInfluenceBounds(geometry_, items_.size(), metrics_,
                        coreLeft, coreRight, fadeDistance);
-
+    // Keep the end icons active all the way to their visible outer edges.
+    if (!items_.empty())
+    {
+        coreLeft = (std::min)(coreLeft, items_.front()->x);
+        coreRight = (std::max)(coreRight, items_.back()->x + items_.back()->size);
+    }
     return RowInfluenceFade(mouseX_, coreLeft, coreRight, fadeDistance);
 }
 
@@ -5455,6 +5472,9 @@ void App::Tick(double dt)
     // releasing glides down so the icons never snap back, whatever way the
     // cursor leaves (past the end of the row, upwards, or off the window).
     const float wanted = HoverStrength();
+    // Never integrate an idle wait as motion towards a newly sampled cursor.
+    const double hoverDt = (std::min)(dt, (std::max)(1.0 / 60.0,
+        std::chrono::duration<double>(framePeriod_).count()));
 
     // Lift the dragged icon smoothly above the dock while it is held.
     const float wantedLift = draggingIndex_ >= 0 ? 1.0f : 0.0f;
@@ -5470,7 +5490,7 @@ void App::Tick(double dt)
     {
         hoverPresence_ = wanted
             + (hoverPresence_ - wanted)
-              * static_cast<float>(std::exp(-dt / kReleaseSeconds));
+              * static_cast<float>(std::exp(-hoverDt / kReleaseSeconds));
 
         if (hoverPresence_ - wanted < kReleaseCutoff)
         {
@@ -5486,9 +5506,9 @@ void App::Tick(double dt)
         anchorX_ = mouseX_;
     }
 
-    UpdateScaleTargets(
-        pointers_, anchorX_, hoverPresence_, metrics_,
-        config_.settings.panelMode == PanelMode::Elastic);
+    const float expansion = config_.settings.panelMode == PanelMode::Fixed
+        ? (std::max)(0.0f, panelWidth_.value - geometry_.basePanelWidth) : 0.0f;
+    UpdateScaleTargets(pointers_, anchorX_, hoverPresence_, metrics_, expansion);
 
     // Only the release tail keeps the loop alive; a settled hover stays
     // idle so a resting dock costs nothing.
@@ -5509,7 +5529,7 @@ void App::Tick(double dt)
         }
         else
         {
-            item->scaleSpring.Update(dt, kScaleSpring);
+            item->scaleSpring.Update(hoverDt, kScaleSpring);
             item->scale = ClampF(item->scaleSpring.value,
                                  0.5f, metrics_.magnification + 0.1f);
 
@@ -5601,7 +5621,7 @@ void App::Tick(double dt)
         panelWidth_.target = geometry_.basePanelWidth
             + fixedStretch * hoverPresence_;
 
-        panelWidth_.Update(dt, kPanelSpring);
+        panelWidth_.Update(hoverDt, kPanelSpring);
 
         if (!panelWidth_.Settled(kPanelSpring))
         {
