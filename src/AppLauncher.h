@@ -3,6 +3,7 @@
 #include "Common.h"
 
 #include <string>
+#include <vector>
 
 namespace ld
 {
@@ -39,6 +40,12 @@ public:
 
     /// Opens Explorer with the file selected.
     static bool RevealInExplorer(const std::wstring& path);
+
+    /// Gracefully closes an application's windows via WM_CLOSE and, if a
+    /// non-shell app merely hides to the system tray with no visible prompt
+    /// remaining, terminates its lingering background process(es).
+    static void QuitApplication(const std::vector<HWND>& windows,
+                                const std::wstring& processName);
 };
 
 } // namespace ld

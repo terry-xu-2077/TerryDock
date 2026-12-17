@@ -114,6 +114,33 @@ public:
     void DrawPlateRim(const D2D1_RECT_F& rect, float radius, float opacity,
                       float thickness, const D2D1_COLOR_F& color);
 
+    /// macOS-style unread attention badge drawn at the top-right corner of an
+    /// icon in upright physical screen coordinates.
+    void DrawAttentionBadge(const D2D1_RECT_F& iconLogicalRect,
+                            float dpiScale,
+                            float presence);
+
+    /// Draws the clock face (digital HH / bar / MM, or analog watch dial with
+    /// hour/minute hands) in upright physical screen coordinates.
+    void DrawClockIcon(const D2D1_RECT_F& iconLogicalRect,
+                       int hour,
+                       int minute,
+                       bool analog,
+                       bool hasPlate,
+                       bool lightPlate);
+
+    /// Draws a 2x2 four-tile collection grid (rounded mini-icons + subtle
+    /// placeholders for empty slots) in upright physical screen coordinates.
+    void DrawCollectionIcon(const D2D1_RECT_F& iconLogicalRect,
+                            ID2D1Bitmap* const previewBitmaps[4],
+                            bool lightPlate);
+
+    /// Draws an accent highlight ring around a Dock tile while a file or
+    /// Dock icon is being dragged onto it.
+    void DrawDropTargetRing(const D2D1_RECT_F& iconLogicalRect,
+                            float cornerRadius,
+                            float dpiScale);
+
 private:
     enum class TailSide
     {
@@ -166,6 +193,9 @@ private:
     /// Icon plate rim highlight, same idea but tuned for tile sized rects.
     ComPtr<ID2D1SolidColorBrush> rimBrush_;
     ComPtr<ID2D1SolidColorBrush> indicatorBrush_;
+    ComPtr<ID2D1SolidColorBrush> badgeBrush_;
+    ComPtr<ID2D1StrokeStyle> clockStrokeStyle_;
+    ComPtr<ID2D1StrokeStyle> clockRoundStrokeStyle_;
     /// Plate brushes, rebuilt whenever an icon asks for different colours.
     ComPtr<ID2D1SolidColorBrush> plateSolid_;
     ComPtr<ID2D1LinearGradientBrush> plateGradient_;
@@ -185,6 +215,7 @@ private:
     /// Perceived brightness of the effective panel (0..1). Drives the
     /// running indicator colour: dark dot on a light panel, light on dark.
     float panelLuminance_ = 1.0f;
+    float lastBackgroundOpacity_ = 0.39f;
 
     /// Half of the (shadow bitmap - base panel) difference, in both axes.
     float shadowExtent_ = 0.0f;

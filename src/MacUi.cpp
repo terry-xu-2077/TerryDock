@@ -121,6 +121,50 @@ ID2D1StrokeStyle* RoundStroke()
     return style.Get();
 }
 
+ID2D1StrokeStyle* DashedStroke()
+{
+    static ComPtr<ID2D1StrokeStyle> style;
+    if (!style && D2DFactory())
+    {
+        constexpr FLOAT dashes[] = {4.0f, 3.5f};
+        D2DFactory()->CreateStrokeStyle(
+            D2D1::StrokeStyleProperties(
+                D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
+                D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND,
+                2.0f, D2D1_DASH_STYLE_CUSTOM, 0.0f),
+            dashes, static_cast<UINT32>(ARRAYSIZE(dashes)), &style);
+    }
+    return style.Get();
+}
+
+void DrawDropIcon(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* brush,
+                  float cx, float cy, float size, const D2D1_COLOR_F& color)
+{
+    const float r = size * 0.5f;
+    const float stroke = std::max(1.5f, size * 0.11f);
+    ID2D1StrokeStyle* style = RoundStroke();
+    brush->SetColor(color);
+
+    // Arrow pointing down into tray.
+    rt->DrawLine(D2D1::Point2F(cx, cy - r * 0.85f),
+                 D2D1::Point2F(cx, cy + r * 0.30f), brush, stroke, style);
+    rt->DrawLine(D2D1::Point2F(cx - r * 0.38f, cy - r * 0.05f),
+                 D2D1::Point2F(cx, cy + r * 0.32f), brush, stroke, style);
+    rt->DrawLine(D2D1::Point2F(cx + r * 0.38f, cy - r * 0.05f),
+                 D2D1::Point2F(cx, cy + r * 0.32f), brush, stroke, style);
+
+    // Open tray bracket.
+    rt->DrawLine(D2D1::Point2F(cx - r * 0.85f, cy + r * 0.35f),
+                 D2D1::Point2F(cx - r * 0.85f, cy + r * 0.78f),
+                 brush, stroke, style);
+    rt->DrawLine(D2D1::Point2F(cx - r * 0.85f, cy + r * 0.78f),
+                 D2D1::Point2F(cx + r * 0.85f, cy + r * 0.78f),
+                 brush, stroke, style);
+    rt->DrawLine(D2D1::Point2F(cx + r * 0.85f, cy + r * 0.78f),
+                 D2D1::Point2F(cx + r * 0.85f, cy + r * 0.35f),
+                 brush, stroke, style);
+}
+
 int DpiForMonitor(HMONITOR monitor)
 {
     using Fn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
@@ -826,9 +870,12 @@ private:
             }
         }
 
+        const float itemH = options_.largeIcons ? 32.0f : kMenuItemH;
+        const float iconSlot = options_.largeIcons ? 30.0f : 24.0f;
+
         level->textLeft = kMenuPad + 10.0f
             + (level->hasCheck ? 16.0f : 0.0f)
-            + (level->hasIcon ? 24.0f : 0.0f);
+            + (level->hasIcon ? iconSlot : 0.0f);
         float width = level->textLeft + std::ceil(textW) + 28.0f
             + (level->hasChildren ? 14.0f : 0.0f) + kMenuPad;
         width = std::max(width, 168.0f);
@@ -843,7 +890,7 @@ private:
         {
             const float h = item.type == MenuItem::Type::Separator ? kMenuSepH
                 : item.type == MenuItem::Type::Header ? kMenuHeaderH
-                                                      : kMenuItemH;
+                                                      : itemH;
             level->rects.push_back(D2D1::RectF(kMenuPad, y, width - kMenuPad,
                                                y + h));
             y += h;
@@ -883,7 +930,11 @@ private:
             }
             else
             {
-                if (options_.alignRight)
+                if (options_.alignCenterX)
+                {
+                    x = anchor.x - bodyWpx / 2;
+                }
+                else if (options_.alignRight)
                 {
                     x = anchor.x - bodyWpx;
                 }
@@ -1082,14 +1133,16 @@ private:
             }
             if (level.hasIcon)
             {
+                const float iconSz = options_.largeIcons ? 22.0f : 16.0f;
+                const float iconSlot = options_.largeIcons ? 30.0f : 24.0f;
                 if (level.icons[i])
                 {
                     rt->DrawBitmap(level.icons[i].Get(),
-                                   D2D1::RectF(x, cy - 8.0f, x + 16.0f,
-                                               cy + 8.0f),
+                                   D2D1::RectF(x, cy - iconSz * 0.5f,
+                                               x + iconSz, cy + iconSz * 0.5f),
                                    item.enabled ? 1.0f : 0.4f);
                 }
-                x += 24.0f;
+                x += iconSlot;
             }
 
             brush->SetColor(color);
@@ -1642,6 +1695,41 @@ Form::Control& Form::AddParagraph(std::wstring text)
     return NewControl(Kind::Paragraph, std::move(text));
 }
 
+Form::Control& Form::AddAction(std::wstring label, std::wstring buttonText,
+                               std::function<void()> onButton,
+                               std::wstring sublabel)
+{
+    Control& control = NewControl(Kind::Action, std::move(label));
+    control.buttonText = std::move(buttonText);
+    control.onButton = std::move(onButton);
+    control.sublabel = std::move(sublabel);
+    return control;
+}
+
+Form::Control& Form::AddItemList(std::wstring emptyText,
+                                 std::function<std::vector<ListItem>()> provider,
+                                 std::function<void(size_t)> onRemove)
+{
+    Control& control = NewControl(Kind::ItemList, L"");
+    control.emptyText = std::move(emptyText);
+    control.listProvider = std::move(provider);
+    control.onListRemove = std::move(onRemove);
+    return control;
+}
+
+Form::Control& Form::AddIconGrid(std::wstring emptyText,
+                                 std::function<std::vector<GridIcon>()> provider,
+                                 std::function<void(size_t)> onSelect,
+                                 std::function<void(size_t)> onRemove)
+{
+    Control& control = NewControl(Kind::IconGrid, L"");
+    control.emptyText = std::move(emptyText);
+    control.gridProvider = std::move(provider);
+    control.onGridSelect = std::move(onSelect);
+    control.onGridRemove = std::move(onRemove);
+    return control;
+}
+
 void Form::AddButton(int id, std::wstring text, ButtonRole role,
                      bool alignLeft)
 {
@@ -1711,6 +1799,212 @@ void Form::CreateEditFonts()
     }
 }
 
+class Form::DropTarget final : public IDropTarget
+{
+public:
+    explicit DropTarget(Form* owner) : owner_(owner)
+    {
+    }
+
+    void Detach()
+    {
+        owner_ = nullptr;
+        hasFiles_ = false;
+    }
+
+    IFACEMETHODIMP QueryInterface(REFIID riid, void** ppvObject) override
+    {
+        if (!ppvObject)
+        {
+            return E_POINTER;
+        }
+        if (riid == IID_IUnknown || riid == IID_IDropTarget)
+        {
+            *ppvObject = static_cast<IDropTarget*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppvObject = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    IFACEMETHODIMP_(ULONG) AddRef() override
+    {
+        return static_cast<ULONG>(InterlockedIncrement(&refCount_));
+    }
+
+    IFACEMETHODIMP_(ULONG) Release() override
+    {
+        const ULONG count = static_cast<ULONG>(InterlockedDecrement(&refCount_));
+        if (count == 0)
+        {
+            delete this;
+        }
+        return count;
+    }
+
+    IFACEMETHODIMP DragEnter(IDataObject* pDataObj, DWORD /*grfKeyState*/,
+                             POINTL /*pt*/, DWORD* pdwEffect) override
+    {
+        const bool allowed = owner_ && owner_->onDropFiles
+            && (!owner_->canDropFiles || owner_->canDropFiles());
+        hasFiles_ = allowed && HasFileDrop(pDataObj);
+        if (owner_)
+        {
+            owner_->SetDragHover(hasFiles_);
+        }
+        if (pdwEffect)
+        {
+            *pdwEffect = hasFiles_ ? PreferredEffect(*pdwEffect) : DROPEFFECT_NONE;
+        }
+        return S_OK;
+    }
+
+    IFACEMETHODIMP DragOver(DWORD /*grfKeyState*/, POINTL /*pt*/,
+                            DWORD* pdwEffect) override
+    {
+        if (pdwEffect)
+        {
+            *pdwEffect = hasFiles_ ? PreferredEffect(*pdwEffect) : DROPEFFECT_NONE;
+        }
+        return S_OK;
+    }
+
+    IFACEMETHODIMP DragLeave() override
+    {
+        hasFiles_ = false;
+        if (owner_)
+        {
+            owner_->SetDragHover(false);
+        }
+        return S_OK;
+    }
+
+    IFACEMETHODIMP Drop(IDataObject* pDataObj, DWORD /*grfKeyState*/,
+                        POINTL /*pt*/, DWORD* pdwEffect) override
+    {
+        Form* owner = owner_;
+        const bool accept = hasFiles_ && owner && owner->onDropFiles;
+        hasFiles_ = false;
+        if (owner)
+        {
+            owner->SetDragHover(false);
+        }
+        if (!accept)
+        {
+            if (pdwEffect)
+            {
+                *pdwEffect = DROPEFFECT_NONE;
+            }
+            return S_OK;
+        }
+        std::vector<std::wstring> paths = ExtractPaths(pDataObj);
+        if (pdwEffect)
+        {
+            *pdwEffect = paths.empty() ? DROPEFFECT_NONE
+                                       : PreferredEffect(*pdwEffect);
+        }
+        if (!paths.empty())
+        {
+            owner->HandleDropPaths(std::move(paths));
+        }
+        return S_OK;
+    }
+
+private:
+    static DWORD PreferredEffect(DWORD allowed)
+    {
+        if (allowed & DROPEFFECT_COPY)
+        {
+            return DROPEFFECT_COPY;
+        }
+        if (allowed & DROPEFFECT_LINK)
+        {
+            return DROPEFFECT_LINK;
+        }
+        if (allowed & DROPEFFECT_MOVE)
+        {
+            return DROPEFFECT_MOVE;
+        }
+        return DROPEFFECT_COPY;
+    }
+
+    static bool HasFileDrop(IDataObject* dataObj)
+    {
+        if (!dataObj)
+        {
+            return false;
+        }
+        FORMATETC fmt{CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+        return dataObj->QueryGetData(&fmt) == S_OK;
+    }
+
+    static std::vector<std::wstring> ExtractPaths(IDataObject* dataObj)
+    {
+        std::vector<std::wstring> paths;
+        if (!dataObj)
+        {
+            return paths;
+        }
+        FORMATETC fmt{CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+        STGMEDIUM stg{};
+        if (FAILED(dataObj->GetData(&fmt, &stg))
+            || stg.tymed != TYMED_HGLOBAL || !stg.hGlobal)
+        {
+            return paths;
+        }
+        HDROP drop = static_cast<HDROP>(GlobalLock(stg.hGlobal));
+        if (drop)
+        {
+            const UINT count = DragQueryFileW(drop, 0xFFFFFFFFu, nullptr, 0);
+            for (UINT i = 0; i < count; ++i)
+            {
+                const UINT len = DragQueryFileW(drop, i, nullptr, 0);
+                if (len > 0)
+                {
+                    std::wstring path(len + 1, L'\0');
+                    DragQueryFileW(drop, i, path.data(), len + 1);
+                    path.resize(len);
+                    paths.push_back(std::move(path));
+                }
+            }
+            GlobalUnlock(stg.hGlobal);
+        }
+        ReleaseStgMedium(&stg);
+        return paths;
+    }
+
+    LONG refCount_ = 1;
+    Form* owner_ = nullptr;
+    bool hasFiles_ = false;
+};
+
+void Form::SetDragHover(bool active)
+{
+    if (dragHover_ == active)
+    {
+        return;
+    }
+    dragHover_ = active;
+    if (hwnd_)
+    {
+        Invalidate();
+    }
+}
+
+void Form::HandleDropPaths(std::vector<std::wstring> paths)
+{
+    if (canDropFiles && !canDropFiles())
+    {
+        return;
+    }
+    if (onDropFiles && !paths.empty())
+    {
+        onDropFiles(paths);
+        Refresh();
+    }
+}
+
 bool Form::Create(const Options& options)
 {
     options_ = options;
@@ -1728,6 +2022,7 @@ bool Form::Create(const Options& options)
     {
         WNDCLASSEXW windowClass{};
         windowClass.cbSize = sizeof(windowClass);
+        windowClass.style = CS_DBLCLKS;
         windowClass.lpfnWndProc = &Form::WindowProc;
         windowClass.hInstance = GetModuleHandleW(nullptr);
         windowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
@@ -1859,6 +2154,17 @@ bool Form::Create(const Options& options)
     }
 
     ApplyWindowChrome(hwnd_, *palette_);
+    if (onDropFiles)
+    {
+        dropTarget_ = new DropTarget(this);
+        if (FAILED(RegisterDragDrop(hwnd_, dropTarget_)))
+        {
+            dropTarget_->Detach();
+            dropTarget_->Release();
+            dropTarget_ = nullptr;
+            DragAcceptFiles(hwnd_, TRUE);
+        }
+    }
     Layout();
     SelectPage(std::clamp(page_, 0, static_cast<int>(pages_.size()) - 1));
     ShowWindow(hwnd_, SW_SHOW);
@@ -1869,9 +2175,17 @@ bool Form::Create(const Options& options)
 
 void Form::Destroy()
 {
+    dragHover_ = false;
     if (hwnd_)
     {
         HWND hwnd = hwnd_;
+        if (dropTarget_)
+        {
+            RevokeDragDrop(hwnd);
+            dropTarget_->Detach();
+            dropTarget_->Release();
+            dropTarget_ = nullptr;
+        }
         if (timerRunning_)
         {
             KillTimer(hwnd, kAnimTimer);
@@ -1880,11 +2194,21 @@ void Form::Destroy()
         DestroyWindow(hwnd);
         hwnd_ = nullptr;
     }
+    else if (dropTarget_)
+    {
+        dropTarget_->Detach();
+        dropTarget_->Release();
+        dropTarget_ = nullptr;
+    }
     for (auto& control : controls_)
     {
         control->edit = nullptr;
         control->cachedBitmap.Reset();
         control->cachedSource = nullptr;
+        control->listBitmaps.clear();
+        control->listBitmapKeys.clear();
+        control->gridBitmaps.clear();
+        control->gridBitmapKeys.clear();
     }
 }
 
@@ -1896,7 +2220,8 @@ void Form::SelectPage(int page)
     }
     page_ = page;
     if (focus_.target == Target::Control
-        || focus_.target == Target::ControlButton)
+        || focus_.target == Target::ControlButton
+        || focus_.target == Target::ControlSecondaryButton)
     {
         focus_ = Hit{};
     }
@@ -1919,6 +2244,10 @@ void Form::Refresh()
         {
             control->knob = *control->boolValue ? 1.0f : 0.0f;
         }
+    }
+    if (hwnd_)
+    {
+        Layout();
     }
     SyncEditsFromValues();
     PositionEdits();
@@ -1947,7 +2276,15 @@ void Form::SyncEditsFromValues()
     {
         if (control->edit && control->textValue)
         {
-            SetWindowTextW(control->edit, control->textValue->c_str());
+            const int len = GetWindowTextLengthW(control->edit);
+            std::wstring current(static_cast<size_t>(len) + 1, L'\0');
+            const int written = GetWindowTextW(
+                control->edit, current.data(), len + 1);
+            current.resize(written > 0 ? static_cast<size_t>(written) : 0);
+            if (current != *control->textValue)
+            {
+                SetWindowTextW(control->edit, control->textValue->c_str());
+            }
         }
     }
     syncing_ = false;
@@ -2003,6 +2340,32 @@ float Form::MeasureHeight(const std::wstring& text, IDWriteTextFormat* format,
     return std::ceil(metrics.height);
 }
 
+namespace
+{
+
+D2D1_RECT_F GridTileRect(const Form::Control& c, size_t idx)
+{
+    const int cols = std::max(1, c.gridColumns);
+    const float rowW = static_cast<float>(cols) * c.gridTileSize
+        + static_cast<float>(cols - 1) * c.gridGap;
+    const float startX = c.row.left
+        + std::max(12.0f, (Width(c.row) - rowW) * 0.5f);
+    const float startY = c.row.top + 12.0f;
+    const int col = static_cast<int>(idx) % cols;
+    const int row = static_cast<int>(idx) / cols;
+    const float x = startX + static_cast<float>(col) * (c.gridTileSize + c.gridGap);
+    const float y = startY + static_cast<float>(row) * (c.gridTileSize + c.gridGap);
+    return D2D1::RectF(x, y, x + c.gridTileSize, y + c.gridTileSize);
+}
+
+D2D1_RECT_F GridRemoveRect(const D2D1_RECT_F& tile)
+{
+    return D2D1::RectF(tile.right - 16.0f, tile.top + 2.0f,
+                       tile.right - 2.0f, tile.top + 16.0f);
+}
+
+} // namespace
+
 void Form::LayoutPage(Page& page)
 {
     const D2D1_RECT_F viewport = Viewport();
@@ -2028,6 +2391,41 @@ void Form::LayoutPage(Page& page)
             {
             case Kind::Slider: h = 44.0f; break;
             case Kind::Edit: h = 46.0f; break;
+            case Kind::Action: h = 40.0f; break;
+            case Kind::ItemList:
+            {
+                c.listCache = c.listProvider ? c.listProvider()
+                                             : std::vector<ListItem>{};
+                const bool hasDropFooter = c.dynamicDropFooter
+                    && !c.dynamicDropFooter().empty();
+                h = c.listCache.empty()
+                    ? 114.0f
+                    : static_cast<float>(c.listCache.size()) * 42.0f
+                        + (hasDropFooter ? 52.0f : 0.0f);
+                break;
+            }
+            case Kind::IconGrid:
+            {
+                c.gridCache = c.gridProvider ? c.gridProvider()
+                                             : std::vector<GridIcon>{};
+                const float availW = std::max(1.0f, innerW - 24.0f);
+                const int cols = std::max(1, static_cast<int>(std::floor(
+                    (availW + c.gridGap) / (c.gridTileSize + c.gridGap))));
+                c.gridColumns = cols;
+                if (c.gridCache.empty())
+                {
+                    h = 114.0f;
+                }
+                else
+                {
+                    const int rows = static_cast<int>(
+                        (c.gridCache.size() + static_cast<size_t>(cols) - 1)
+                        / static_cast<size_t>(cols));
+                    h = 24.0f + static_cast<float>(rows) * c.gridTileSize
+                        + static_cast<float>(std::max(0, rows - 1)) * c.gridGap;
+                }
+                break;
+            }
             case Kind::Header: h = c.imageSize + 16.0f; break;
             case Kind::Paragraph:
                 h = MeasureHeight(c.label, wrap_.Get(), innerW - 8.0f) + 10.0f;
@@ -2076,20 +2474,70 @@ void Form::LayoutPage(Page& page)
                 break;
             case Kind::Edit:
             {
+                float rightEdge = right;
                 float fieldRight = right;
                 if (!c.buttonText.empty())
                 {
                     const float bw = std::max(
                         76.0f, MeasureWidth(c.buttonText, buttonText_.Get())
                                    + 28.0f);
-                    c.button = D2D1::RectF(right - bw, cy - 13.0f, right,
+                    c.button = D2D1::RectF(rightEdge - bw, cy - 13.0f, rightEdge,
                                            cy + 13.0f);
+                    rightEdge = c.button.left - 6.0f;
                     fieldRight = c.button.left - 8.0f;
                 }
-                c.box = D2D1::RectF(c.row.left + kRowPadX + 96.0f, cy - 14.0f,
-                                    fieldRight, cy + 14.0f);
+                else
+                {
+                    c.button = {};
+                }
+                if (!c.secondaryButtonText.empty())
+                {
+                    const float sbw = std::max(
+                        76.0f,
+                        MeasureWidth(c.secondaryButtonText, buttonText_.Get())
+                            + 22.0f);
+                    c.secondaryButton = D2D1::RectF(
+                        rightEdge - sbw, cy - 13.0f, rightEdge, cy + 13.0f);
+                    fieldRight = c.secondaryButton.left - 8.0f;
+                }
+                else
+                {
+                    c.secondaryButton = {};
+                }
+                c.box = D2D1::RectF(
+                    c.row.left + kRowPadX + 96.0f, cy - 14.0f,
+                    std::max(c.row.left + kRowPadX + 120.0f, fieldRight),
+                    cy + 14.0f);
                 break;
             }
+            case Kind::Action:
+            {
+                const float bw = std::max(
+                    84.0f, MeasureWidth(c.buttonText, buttonText_.Get()) + 28.0f);
+                c.button = D2D1::RectF(right - bw, cy - 13.0f, right, cy + 13.0f);
+                if (!c.secondaryButtonText.empty())
+                {
+                    const float sbw = std::max(
+                        84.0f,
+                        MeasureWidth(c.secondaryButtonText, buttonText_.Get())
+                            + 24.0f);
+                    c.secondaryButton = D2D1::RectF(
+                        c.button.left - 8.0f - sbw, cy - 13.0f,
+                        c.button.left - 8.0f, cy + 13.0f);
+                    c.box = D2D1::RectF(c.secondaryButton.left, c.button.top,
+                                        c.button.right, c.button.bottom);
+                }
+                else
+                {
+                    c.secondaryButton = {};
+                    c.box = c.button;
+                }
+                break;
+            }
+            case Kind::ItemList:
+            case Kind::IconGrid:
+                c.box = c.row;
+                break;
             case Kind::Header:
                 c.box = D2D1::RectF(c.row.left + 4.0f, c.row.top + 8.0f,
                                     c.row.left + 4.0f + c.imageSize,
@@ -2374,6 +2822,10 @@ void Form::Paint()
             {
                 control->cachedBitmap.Reset();
                 control->cachedSource = nullptr;
+                control->listBitmaps.clear();
+                control->listBitmapKeys.clear();
+                control->gridBitmaps.clear();
+                control->gridBitmapKeys.clear();
             }
             InvalidateRect(hwnd_, nullptr, FALSE);
         }
@@ -2568,7 +3020,8 @@ void Form::DrawControl(Control& c)
         && pressed_.index >= 0 && controls_[pressed_.index].get() == &c;
 
     // --- label --------------------------------------------------------------
-    if (c.kind != Kind::Header && c.kind != Kind::Paragraph)
+    if (c.kind != Kind::Header && c.kind != Kind::Paragraph
+        && c.kind != Kind::ItemList && c.kind != Kind::IconGrid)
     {
         const float labelRight = c.kind == Kind::Info
             ? c.row.right - kRowPadX
@@ -2717,23 +3170,445 @@ void Form::DrawControl(Control& c)
             DrawFocusRing(c.box, 6.0f);
         }
 
+        auto drawInlineBtn = [&](const D2D1_RECT_F& rect,
+                                 const std::wstring& label, Target target)
+        {
+            const bool btnPressed = pressed_.target == target
+                && pressed_.index >= 0 && controls_[pressed_.index].get() == &c;
+            const bool btnFocused = focusVisible_
+                && focus_.target == target
+                && focus_.index >= 0 && controls_[focus_.index].get() == &c;
+            FillRound(Offset(rect, 0.0f, 0.5f), 6.0f, Fade(p.shadow, a));
+            FillRound(rect, 6.0f,
+                      Fade(btnPressed ? p.controlPressed : p.controlBg, a));
+            StrokeRound(rect, 6.0f, Fade(p.controlBorder, a));
+            Text(label, buttonText_.Get(), rect, Fade(p.text, a),
+                 DWRITE_TEXT_ALIGNMENT_CENTER);
+            if (btnFocused)
+            {
+                DrawFocusRing(rect, 6.0f);
+            }
+        };
+
+        if (!c.secondaryButtonText.empty())
+        {
+            drawInlineBtn(c.secondaryButton, c.secondaryButtonText,
+                          Target::ControlSecondaryButton);
+        }
         if (!c.buttonText.empty())
         {
-            const bool buttonPressed = pressed_.target == Target::ControlButton
+            drawInlineBtn(c.button, c.buttonText, Target::ControlButton);
+        }
+        break;
+    }
+
+    case Kind::Action:
+    {
+        auto drawInlineBtn = [&](const D2D1_RECT_F& rect,
+                                 const std::wstring& label, Target target)
+        {
+            const bool btnPressed = pressed_.target == target
                 && pressed_.index >= 0 && controls_[pressed_.index].get() == &c;
-            const bool buttonFocused = focusVisible_
-                && focus_.target == Target::ControlButton
+            const bool btnFocused = focusVisible_
+                && focus_.target == target
                 && focus_.index >= 0 && controls_[focus_.index].get() == &c;
-            FillRound(Offset(c.button, 0.0f, 0.5f), 6.0f, Fade(p.shadow, a));
-            FillRound(c.button, 6.0f,
-                      Fade(buttonPressed ? p.controlPressed : p.controlBg, a));
-            StrokeRound(c.button, 6.0f, Fade(p.controlBorder, a));
-            Text(c.buttonText, buttonText_.Get(), c.button, Fade(p.text, a),
+            FillRound(Offset(rect, 0.0f, 0.5f), 6.0f, Fade(p.shadow, a));
+            FillRound(rect, 6.0f,
+                      Fade(btnPressed ? p.controlPressed : p.controlBg, a));
+            StrokeRound(rect, 6.0f, Fade(p.controlBorder, a));
+            Text(label, buttonText_.Get(), rect, Fade(p.text, a),
                  DWRITE_TEXT_ALIGNMENT_CENTER);
-            if (buttonFocused)
+            if (btnFocused)
             {
-                DrawFocusRing(c.button, 6.0f);
+                DrawFocusRing(rect, 6.0f);
             }
+        };
+
+        if (!c.secondaryButtonText.empty())
+        {
+            drawInlineBtn(c.secondaryButton, c.secondaryButtonText,
+                          Target::ControlSecondaryButton);
+        }
+        if (!c.buttonText.empty())
+        {
+            drawInlineBtn(c.button, c.buttonText, Target::ControlButton);
+        }
+        break;
+    }
+
+    case Kind::ItemList:
+    {
+        if (c.listCache.empty())
+        {
+            const D2D1_RECT_F box = Inflate(c.row, -12.0f, -10.0f);
+            FillRound(box, 8.0f, Fade(p.fieldBg, 0.45f));
+            StrokeRound(box, 8.0f, p.cardBorder, 1.0f);
+
+            const float iconCenterY = box.top + 28.0f;
+            DrawDropIcon(target_.Get(), brush_.Get(),
+                         (box.left + box.right) * 0.5f, iconCenterY,
+                         22.0f, dragHover_ ? p.accent : p.secondaryText);
+
+            const std::wstring primaryText = c.dynamicEmptyText
+                ? c.dynamicEmptyText() : c.emptyText;
+            const std::wstring subText = c.dynamicEmptySubtext
+                ? c.dynamicEmptySubtext() : std::wstring();
+            if (subText.empty())
+            {
+                Text(primaryText, body_.Get(),
+                     D2D1::RectF(box.left + 14.0f, box.top + 48.0f,
+                                 box.right - 14.0f, box.bottom - 10.0f),
+                     p.text, DWRITE_TEXT_ALIGNMENT_CENTER);
+            }
+            else
+            {
+                Text(primaryText, body_.Get(),
+                     D2D1::RectF(box.left + 14.0f, box.top + 46.0f,
+                                 box.right - 14.0f, box.top + 68.0f),
+                     p.text, DWRITE_TEXT_ALIGNMENT_CENTER);
+                Text(subText, small_.Get(),
+                     D2D1::RectF(box.left + 14.0f, box.top + 67.0f,
+                                 box.right - 14.0f, box.bottom - 6.0f),
+                     p.secondaryText, DWRITE_TEXT_ALIGNMENT_CENTER);
+            }
+
+            if (dragHover_)
+            {
+                const D2D1_RECT_F overlay = Inflate(c.row, -4.0f, -4.0f);
+                FillRound(overlay, 8.0f,
+                          Fade(p.accent, p.dark ? 0.13f : 0.08f));
+                brush_->SetColor(Mix(p.controlBorder, p.accent, 0.80f));
+                target_->DrawRoundedRectangle(
+                    D2D1::RoundedRect(overlay, 8.0f, 8.0f),
+                    brush_.Get(), 1.75f, DashedStroke());
+            }
+            break;
+        }
+
+        if (c.listBitmaps.size() != c.listCache.size())
+        {
+            c.listBitmaps.resize(c.listCache.size());
+            c.listBitmapKeys.resize(c.listCache.size(), nullptr);
+        }
+
+        const bool editable = !c.listEditable || c.listEditable();
+        const bool showEdit = editable && static_cast<bool>(c.onListEdit);
+        const bool showRemove = editable && static_cast<bool>(c.onListRemove);
+
+        for (size_t i = 0; i < c.listCache.size(); ++i)
+        {
+            const ListItem& item = c.listCache[i];
+            if (c.listBitmapKeys[i] != item.icon.Get())
+            {
+                c.listBitmapKeys[i] = item.icon.Get();
+                c.listBitmaps[i] = CreateBitmapFromWic(
+                    target_.Get(), item.icon.Get());
+            }
+
+            const float rowTop = c.row.top + static_cast<float>(i) * 42.0f;
+            const float rowBot = rowTop + 42.0f;
+            const float rowCy = (rowTop + rowBot) * 0.5f;
+
+            if (i > 0)
+            {
+                FillRect(D2D1::RectF(c.row.left + kRowPadX,
+                                     rowTop - 0.5f / scale_,
+                                     c.row.right, rowTop + 0.5f / scale_),
+                         p.separator);
+            }
+
+            float textLeft = c.row.left + kRowPadX;
+            if (c.listBitmaps[i])
+            {
+                target_->DrawBitmap(
+                    c.listBitmaps[i].Get(),
+                    D2D1::RectF(textLeft, rowCy - 12.0f,
+                                textLeft + 24.0f, rowCy + 12.0f),
+                    a, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                textLeft += 32.0f;
+            }
+
+            const float textRight = (showEdit && showRemove)
+                ? (c.row.right - 92.0f)
+                : (showRemove ? (c.row.right - 40.0f)
+                              : (showEdit ? (c.row.right - 64.0f)
+                                          : (c.row.right - kRowPadX)));
+
+            if (item.subtitle.empty())
+            {
+                Text(item.title, body_.Get(),
+                     D2D1::RectF(textLeft, rowTop, textRight, rowBot),
+                     Fade(p.text, a));
+            }
+            else
+            {
+                Text(item.title, body_.Get(),
+                     D2D1::RectF(textLeft, rowTop + 3.0f,
+                                 textRight, rowCy + 1.0f),
+                     Fade(p.text, a));
+                Text(item.subtitle, small_.Get(),
+                     D2D1::RectF(textLeft, rowCy + 1.0f,
+                                 textRight, rowBot - 3.0f),
+                     Fade(p.secondaryText, a));
+            }
+
+            if (showEdit)
+            {
+                const float editRight = showRemove
+                    ? (c.row.right - 40.0f) : (c.row.right - 12.0f);
+                const D2D1_RECT_F editRect = D2D1::RectF(
+                    editRight - 44.0f, rowCy - 12.0f, editRight, rowCy + 12.0f);
+                const bool editHovered = hover_.target == Target::ListEdit
+                    && hover_.index >= 0
+                    && controls_[hover_.index].get() == &c
+                    && hover_.subIndex == static_cast<int>(i);
+                const bool editPressed = pressed_.target == Target::ListEdit
+                    && pressed_.index >= 0
+                    && controls_[pressed_.index].get() == &c
+                    && pressed_.subIndex == static_cast<int>(i);
+                FillRound(editRect, 5.0f,
+                          Fade(editPressed ? p.controlPressed
+                                           : (editHovered ? Mix(p.controlBg, p.accent, 0.14f)
+                                                          : p.controlBg), a));
+                StrokeRound(editRect, 5.0f, Fade(p.controlBorder, a));
+                const std::wstring& editLbl = c.editButtonText.empty()
+                    ? std::wstring(L"编辑") : c.editButtonText;
+                Text(editLbl, small_.Get(), editRect, Fade(p.text, a),
+                     DWRITE_TEXT_ALIGNMENT_CENTER);
+            }
+
+            if (showRemove)
+            {
+                const D2D1_RECT_F rmRect = D2D1::RectF(
+                    c.row.right - 34.0f, rowCy - 12.0f,
+                    c.row.right - 10.0f, rowCy + 12.0f);
+                const bool rmHovered = hover_.target == Target::ListRemove
+                    && hover_.index >= 0
+                    && controls_[hover_.index].get() == &c
+                    && hover_.subIndex == static_cast<int>(i);
+                const bool rmPressed = pressed_.target == Target::ListRemove
+                    && pressed_.index >= 0
+                    && controls_[pressed_.index].get() == &c
+                    && pressed_.subIndex == static_cast<int>(i);
+                if (rmPressed || rmHovered)
+                {
+                    FillRound(rmRect, 5.0f,
+                              rmPressed ? Rgb(220, 68, 55, 0.28f)
+                                        : Rgb(220, 68, 55, 0.16f));
+                }
+                const float rcx = (rmRect.left + rmRect.right) * 0.5f;
+                const float rcy = (rmRect.top + rmRect.bottom) * 0.5f;
+                const float arm = 3.8f;
+                brush_->SetColor(Fade(rmHovered
+                    ? Rgb(235, 87, 74) : p.secondaryText, a));
+                target_->DrawLine(
+                    D2D1::Point2F(rcx - arm, rcy - arm),
+                    D2D1::Point2F(rcx + arm, rcy + arm),
+                    brush_.Get(), 1.4f, RoundStroke());
+                target_->DrawLine(
+                    D2D1::Point2F(rcx + arm, rcy - arm),
+                    D2D1::Point2F(rcx - arm, rcy + arm),
+                    brush_.Get(), 1.4f, RoundStroke());
+            }
+        }
+
+        if (c.dynamicDropFooter)
+        {
+            const std::wstring footerText = c.dynamicDropFooter();
+            if (!footerText.empty())
+            {
+                const float listBottom = c.row.top
+                    + static_cast<float>(c.listCache.size()) * 42.0f;
+                FillRect(D2D1::RectF(c.row.left + kRowPadX,
+                                     listBottom - 0.5f / scale_,
+                                     c.row.right, listBottom + 0.5f / scale_),
+                         p.separator);
+                const D2D1_RECT_F dropBar = D2D1::RectF(
+                    c.row.left + kRowPadX, listBottom + 2.0f,
+                    c.row.right - kRowPadX, c.row.bottom - 2.0f);
+
+                const float labelW = MeasureWidth(footerText, small_.Get());
+                const float midX = (dropBar.left + dropBar.right) * 0.5f;
+                const float midY = (dropBar.top + dropBar.bottom) * 0.5f;
+                DrawDropIcon(target_.Get(), brush_.Get(),
+                             midX - labelW * 0.5f - 10.0f, midY,
+                             13.0f, dragHover_ ? p.accent : p.secondaryText);
+                Text(footerText, small_.Get(),
+                     D2D1::RectF(midX - labelW * 0.5f + 4.0f, dropBar.top,
+                                 dropBar.right - 6.0f, dropBar.bottom),
+                     p.secondaryText);
+            }
+        }
+        if (dragHover_)
+        {
+            const D2D1_RECT_F overlay = Inflate(c.row, -4.0f, -4.0f);
+            FillRound(overlay, 8.0f, Fade(p.accent, p.dark ? 0.13f : 0.08f));
+            brush_->SetColor(Mix(p.controlBorder, p.accent, 0.80f));
+            target_->DrawRoundedRectangle(
+                D2D1::RoundedRect(overlay, 8.0f, 8.0f),
+                brush_.Get(), 1.75f, DashedStroke());
+        }
+        break;
+    }
+
+    case Kind::IconGrid:
+    {
+        if (c.gridCache.empty())
+        {
+            const D2D1_RECT_F box = Inflate(c.row, -12.0f, -10.0f);
+            FillRound(box, 8.0f, Fade(p.fieldBg, 0.45f));
+            StrokeRound(box, 8.0f, p.cardBorder, 1.0f);
+
+            const float iconCenterY = box.top + 28.0f;
+            DrawDropIcon(target_.Get(), brush_.Get(),
+                         (box.left + box.right) * 0.5f, iconCenterY,
+                         22.0f,
+                         (dragHover_ && c.acceptDropHighlight)
+                             ? p.accent : p.secondaryText);
+
+            const std::wstring primaryText = c.dynamicEmptyText
+                ? c.dynamicEmptyText() : c.emptyText;
+            const std::wstring subText = c.dynamicEmptySubtext
+                ? c.dynamicEmptySubtext() : std::wstring();
+            if (subText.empty())
+            {
+                Text(primaryText, body_.Get(),
+                     D2D1::RectF(box.left + 14.0f, box.top + 48.0f,
+                                 box.right - 14.0f, box.bottom - 10.0f),
+                     p.text, DWRITE_TEXT_ALIGNMENT_CENTER);
+            }
+            else
+            {
+                Text(primaryText, body_.Get(),
+                     D2D1::RectF(box.left + 14.0f, box.top + 46.0f,
+                                 box.right - 14.0f, box.top + 68.0f),
+                     p.text, DWRITE_TEXT_ALIGNMENT_CENTER);
+                Text(subText, small_.Get(),
+                     D2D1::RectF(box.left + 14.0f, box.top + 67.0f,
+                                 box.right - 14.0f, box.bottom - 6.0f),
+                     p.secondaryText, DWRITE_TEXT_ALIGNMENT_CENTER);
+            }
+
+            if (dragHover_ && c.acceptDropHighlight)
+            {
+                const D2D1_RECT_F overlay = Inflate(c.row, -4.0f, -4.0f);
+                FillRound(overlay, 8.0f,
+                          Fade(p.accent, p.dark ? 0.13f : 0.08f));
+                brush_->SetColor(Mix(p.controlBorder, p.accent, 0.80f));
+                target_->DrawRoundedRectangle(
+                    D2D1::RoundedRect(overlay, 8.0f, 8.0f),
+                    brush_.Get(), 1.75f, DashedStroke());
+            }
+            break;
+        }
+
+        if (c.gridBitmaps.size() != c.gridCache.size())
+        {
+            c.gridBitmaps.resize(c.gridCache.size());
+            c.gridBitmapKeys.resize(c.gridCache.size(), nullptr);
+        }
+
+        const Page& pg = pages_[c.page];
+        const float viewH = Height(Viewport());
+
+        for (size_t i = 0; i < c.gridCache.size(); ++i)
+        {
+            const D2D1_RECT_F tile = GridTileRect(c, i);
+            if (tile.bottom < pg.scroll - 20.0f
+                || tile.top > pg.scroll + viewH + 20.0f)
+            {
+                continue;
+            }
+
+            const GridIcon& item = c.gridCache[i];
+            if (c.gridBitmapKeys[i] != item.icon.Get())
+            {
+                c.gridBitmapKeys[i] = item.icon.Get();
+                c.gridBitmaps[i] = CreateBitmapFromWic(
+                    target_.Get(), item.icon.Get());
+            }
+
+            const bool selected = c.selectedGridIndex
+                && *c.selectedGridIndex == static_cast<int>(i);
+            const bool tileHovered =
+                (hover_.target == Target::GridItem
+                 || hover_.target == Target::GridRemove)
+                && hover_.index >= 0
+                && controls_[hover_.index].get() == &c
+                && hover_.subIndex == static_cast<int>(i);
+            const bool tilePressed = pressed_.target == Target::GridItem
+                && pressed_.index >= 0
+                && controls_[pressed_.index].get() == &c
+                && pressed_.subIndex == static_cast<int>(i);
+
+            D2D1_COLOR_F tileFill = Fade(p.fieldBg, p.dark ? 0.65f : 0.85f);
+            D2D1_COLOR_F tileBorder = Fade(p.cardBorder, 0.7f);
+            float borderWidth = 1.0f;
+
+            if (selected)
+            {
+                tileFill = Fade(p.accent, p.dark ? 0.24f : 0.16f);
+                tileBorder = p.accent;
+                borderWidth = 2.0f;
+            }
+            else if (tilePressed)
+            {
+                tileFill = p.controlPressed;
+                tileBorder = p.controlBorder;
+            }
+            else if (tileHovered)
+            {
+                tileFill = Mix(p.fieldBg, p.accent, 0.10f);
+                tileBorder = p.controlBorder;
+            }
+
+            FillRound(tile, 10.0f, Fade(tileFill, a));
+            StrokeRound(tile, 10.0f, Fade(tileBorder, a), borderWidth);
+
+            if (c.gridBitmaps[i])
+            {
+                target_->DrawBitmap(
+                    c.gridBitmaps[i].Get(),
+                    Inflate(tile, -8.0f, -8.0f),
+                    a, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            }
+
+            if (item.removable && c.onGridRemove && tileHovered)
+            {
+                const D2D1_RECT_F rmRect = GridRemoveRect(tile);
+                const bool rmHovered = hover_.target == Target::GridRemove
+                    && hover_.subIndex == static_cast<int>(i);
+                const float rcx = (rmRect.left + rmRect.right) * 0.5f;
+                const float rcy = (rmRect.top + rmRect.bottom) * 0.5f;
+                const float rr = Width(rmRect) * 0.5f;
+                brush_->SetColor(rmHovered
+                    ? Rgb(220, 68, 55, 0.92f)
+                    : (p.dark ? Rgb(30, 30, 34, 0.85f)
+                               : Rgb(80, 80, 88, 0.78f)));
+                target_->FillEllipse(
+                    D2D1::Ellipse(D2D1::Point2F(rcx, rcy), rr, rr),
+                    brush_.Get());
+                const float arm = 2.8f;
+                brush_->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.96f));
+                target_->DrawLine(
+                    D2D1::Point2F(rcx - arm, rcy - arm),
+                    D2D1::Point2F(rcx + arm, rcy + arm),
+                    brush_.Get(), 1.35f, RoundStroke());
+                target_->DrawLine(
+                    D2D1::Point2F(rcx + arm, rcy - arm),
+                    D2D1::Point2F(rcx - arm, rcy + arm),
+                    brush_.Get(), 1.35f, RoundStroke());
+            }
+        }
+
+        if (dragHover_ && c.acceptDropHighlight)
+        {
+            const D2D1_RECT_F overlay = Inflate(c.row, -4.0f, -4.0f);
+            FillRound(overlay, 8.0f, Fade(p.accent, p.dark ? 0.13f : 0.08f));
+            brush_->SetColor(Mix(p.controlBorder, p.accent, 0.80f));
+            target_->DrawRoundedRectangle(
+                D2D1::RoundedRect(overlay, 8.0f, 8.0f),
+                brush_.Get(), 1.75f, DashedStroke());
         }
         break;
     }
@@ -2941,6 +3816,11 @@ Form::Hit Form::HitTest(float x, float y) const
             }
             break;
         case Kind::Edit:
+            if (!c.secondaryButtonText.empty()
+                && Contains(c.secondaryButton, px, py))
+            {
+                return Hit{Target::ControlSecondaryButton, static_cast<int>(i)};
+            }
             if (!c.buttonText.empty() && Contains(c.button, px, py))
             {
                 return Hit{Target::ControlButton, static_cast<int>(i)};
@@ -2950,6 +3830,85 @@ Form::Hit Form::HitTest(float x, float y) const
                 return Hit{Target::Control, static_cast<int>(i)};
             }
             break;
+        case Kind::Action:
+            if (!c.secondaryButtonText.empty()
+                && Contains(c.secondaryButton, px, py))
+            {
+                return Hit{Target::ControlSecondaryButton, static_cast<int>(i)};
+            }
+            if (!c.buttonText.empty() && Contains(c.button, px, py))
+            {
+                return Hit{Target::ControlButton, static_cast<int>(i)};
+            }
+            break;
+        case Kind::ItemList:
+        {
+            const bool editable = !c.listEditable || c.listEditable();
+            if (!editable)
+            {
+                break;
+            }
+            const bool showEdit = static_cast<bool>(c.onListEdit);
+            const bool showRemove = static_cast<bool>(c.onListRemove);
+            for (size_t r = 0; r < c.listCache.size(); ++r)
+            {
+                const float rowTop =
+                    c.row.top + static_cast<float>(r) * 42.0f;
+                const float rowCy = rowTop + 21.0f;
+                if (showRemove)
+                {
+                    const D2D1_RECT_F rmRect = D2D1::RectF(
+                        c.row.right - 34.0f, rowCy - 12.0f,
+                        c.row.right - 10.0f, rowCy + 12.0f);
+                    if (Contains(rmRect, px, py))
+                    {
+                        return Hit{Target::ListRemove, static_cast<int>(i),
+                                   static_cast<int>(r)};
+                    }
+                }
+                if (showEdit)
+                {
+                    const float editRight = showRemove
+                        ? (c.row.right - 40.0f) : (c.row.right - 12.0f);
+                    const D2D1_RECT_F editRect = D2D1::RectF(
+                        editRight - 44.0f, rowCy - 12.0f,
+                        editRight, rowCy + 12.0f);
+                    if (Contains(editRect, px, py))
+                    {
+                        return Hit{Target::ListEdit, static_cast<int>(i),
+                                   static_cast<int>(r)};
+                    }
+                }
+            }
+            break;
+        }
+        case Kind::IconGrid:
+        {
+            const float viewH = Height(Viewport());
+            for (size_t r = 0; r < c.gridCache.size(); ++r)
+            {
+                const D2D1_RECT_F tile = GridTileRect(c, r);
+                if (tile.bottom < page.scroll - 20.0f
+                    || tile.top > page.scroll + viewH + 20.0f)
+                {
+                    continue;
+                }
+                const GridIcon& item = c.gridCache[r];
+                if (item.removable && c.onGridRemove
+                    && Contains(GridRemoveRect(tile), px, py))
+                {
+                    return Hit{Target::GridRemove, static_cast<int>(i),
+                               static_cast<int>(r)};
+                }
+                if ((c.onGridSelect || c.onGridActivate || c.selectedGridIndex)
+                    && Contains(tile, px, py))
+                {
+                    return Hit{Target::GridItem, static_cast<int>(i),
+                               static_cast<int>(r)};
+                }
+            }
+            break;
+        }
         default:
             break;
         }
@@ -3096,7 +4055,13 @@ void Form::OnMouseUp(float x, float y)
         ReleaseCapture();
     }
 
-    if (pressed.target == Target::Footer || pressed.target == Target::ControlButton
+    if (pressed.target == Target::Footer
+        || pressed.target == Target::ControlButton
+        || pressed.target == Target::ControlSecondaryButton
+        || pressed.target == Target::ListEdit
+        || pressed.target == Target::ListRemove
+        || pressed.target == Target::GridItem
+        || pressed.target == Target::GridRemove
         || (pressed.target == Target::Control
             && controls_[pressed.index]->kind != Kind::Slider))
     {
@@ -3189,6 +4154,22 @@ std::vector<Form::Hit> Form::FocusOrder() const
                     break;
                 case Kind::Edit:
                     order.push_back(Hit{Target::Control, index});
+                    if (!control->secondaryButtonText.empty())
+                    {
+                        order.push_back(
+                            Hit{Target::ControlSecondaryButton, index});
+                    }
+                    if (!control->buttonText.empty())
+                    {
+                        order.push_back(Hit{Target::ControlButton, index});
+                    }
+                    break;
+                case Kind::Action:
+                    if (!control->secondaryButtonText.empty())
+                    {
+                        order.push_back(
+                            Hit{Target::ControlSecondaryButton, index});
+                    }
                     if (!control->buttonText.empty())
                     {
                         order.push_back(Hit{Target::ControlButton, index});
@@ -3229,7 +4210,9 @@ void Form::ChangeFocus(int direction)
     focus_ = order[next];
     focusVisible_ = true;
 
-    if (focus_.target == Target::Control || focus_.target == Target::ControlButton)
+    if (focus_.target == Target::Control
+        || focus_.target == Target::ControlButton
+        || focus_.target == Target::ControlSecondaryButton)
     {
         Control& control = *controls_[focus_.index];
         EnsureVisible(control);
@@ -3395,6 +4378,68 @@ void Form::Activate(const Hit& hit)
         {
             control.onButton();
             Invalidate();
+        }
+        return;
+    }
+
+    case Target::ControlSecondaryButton:
+    {
+        Control& control = *controls_[hit.index];
+        if (control.onSecondaryButton && IsEnabled(control))
+        {
+            control.onSecondaryButton();
+            Invalidate();
+        }
+        return;
+    }
+
+    case Target::ListEdit:
+    {
+        Control& control = *controls_[hit.index];
+        if (control.onListEdit && IsEnabled(control) && hit.subIndex >= 0)
+        {
+            control.onListEdit(static_cast<size_t>(hit.subIndex));
+            Refresh();
+        }
+        return;
+    }
+
+    case Target::ListRemove:
+    {
+        Control& control = *controls_[hit.index];
+        if (control.onListRemove && IsEnabled(control) && hit.subIndex >= 0)
+        {
+            control.onListRemove(static_cast<size_t>(hit.subIndex));
+            Refresh();
+        }
+        return;
+    }
+
+    case Target::GridItem:
+    {
+        Control& control = *controls_[hit.index];
+        if (IsEnabled(control) && hit.subIndex >= 0)
+        {
+            if (control.selectedGridIndex)
+            {
+                *control.selectedGridIndex = hit.subIndex;
+            }
+            if (control.onGridSelect)
+            {
+                control.onGridSelect(static_cast<size_t>(hit.subIndex));
+            }
+            Invalidate();
+        }
+        return;
+    }
+
+    case Target::GridRemove:
+    {
+        Control& control = *controls_[hit.index];
+        if (control.onGridRemove && IsEnabled(control) && hit.subIndex >= 0)
+        {
+            control.onGridRemove(static_cast<size_t>(hit.subIndex));
+            Refresh();
         }
         return;
     }
@@ -3639,11 +4684,59 @@ LRESULT Form::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
         Invalidate();
         return 0;
 
+    case WM_DROPFILES:
+    {
+        HDROP drop = reinterpret_cast<HDROP>(wParam);
+        std::vector<std::wstring> paths;
+        const UINT count = DragQueryFileW(drop, 0xFFFFFFFFu, nullptr, 0);
+        for (UINT i = 0; i < count; ++i)
+        {
+            const UINT len = DragQueryFileW(drop, i, nullptr, 0);
+            if (len > 0)
+            {
+                std::wstring path(len + 1, L'\0');
+                DragQueryFileW(drop, i, path.data(), len + 1);
+                path.resize(len);
+                paths.push_back(std::move(path));
+            }
+        }
+        DragFinish(drop);
+        HandleDropPaths(std::move(paths));
+        return 0;
+    }
+
     case WM_LBUTTONDOWN:
-    case WM_LBUTTONDBLCLK:
         OnMouseDown(Dip(static_cast<float>(GET_X_LPARAM(lParam))),
                     Dip(static_cast<float>(GET_Y_LPARAM(lParam))));
         return 0;
+
+    case WM_LBUTTONDBLCLK:
+    {
+        const float dx = Dip(static_cast<float>(GET_X_LPARAM(lParam)));
+        const float dy = Dip(static_cast<float>(GET_Y_LPARAM(lParam)));
+        const Hit hit = HitTest(dx, dy);
+        if (hit.target == Target::GridItem && hit.index >= 0
+            && hit.index < static_cast<int>(controls_.size())
+            && hit.subIndex >= 0)
+        {
+            Control& control = *controls_[hit.index];
+            if (control.onGridActivate)
+            {
+                if (control.selectedGridIndex)
+                {
+                    *control.selectedGridIndex = hit.subIndex;
+                }
+                if (control.onGridSelect)
+                {
+                    control.onGridSelect(static_cast<size_t>(hit.subIndex));
+                }
+                control.onGridActivate(static_cast<size_t>(hit.subIndex));
+                return 0;
+            }
+        }
+        OnMouseDown(dx, dy);
+        return 0;
+    }
 
     case WM_MOUSEMOVE:
         OnMouseMove(Dip(static_cast<float>(GET_X_LPARAM(lParam))),

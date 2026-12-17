@@ -23,6 +23,39 @@ const SpringParams kScaleSpring{6.8f, 0.78f, 0.0006f, 0.02f};
 /// Launch bounce: slow, springy, clearly visible.
 const BounceParams kBounce;
 
+constexpr double kAttentionHop1Seconds = 0.36;
+constexpr double kAttentionHop2Seconds = 0.32;
+constexpr double kAttentionSettleSeconds = 0.14;
+constexpr double kAttentionBounceDuration =
+    kAttentionHop1Seconds + kAttentionHop2Seconds + kAttentionSettleSeconds;
+
+/// Two crisp constant-gravity parabolic hops plus a tiny cushion settle.
+/// Never dips below 0 so the icon stays cleanly above the dock baseline.
+float AttentionBounceHeight(double elapsed)
+{
+    if (elapsed <= 0.0 || elapsed >= kAttentionBounceDuration)
+    {
+        return 0.0f;
+    }
+
+    if (elapsed < kAttentionHop1Seconds)
+    {
+        const float u = static_cast<float>(elapsed / kAttentionHop1Seconds);
+        return 18.0f * 4.0f * u * (1.0f - u);
+    }
+
+    elapsed -= kAttentionHop1Seconds;
+    if (elapsed < kAttentionHop2Seconds)
+    {
+        const float u = static_cast<float>(elapsed / kAttentionHop2Seconds);
+        return 13.5f * 4.0f * u * (1.0f - u);
+    }
+
+    elapsed -= kAttentionHop2Seconds;
+    const float u = static_cast<float>(elapsed / kAttentionSettleSeconds);
+    return 2.4f * 4.0f * u * (1.0f - u);
+}
+
 /// Panel width in macOS mode: quick, essentially critically damped.
 const SpringParams kPanelSpring{3.4f, 0.92f, 0.05f, 1.0f};
 const SpringParams kFullscreenSlideSpring{5.2f, 0.92f, 0.001f, 0.03f};
@@ -109,7 +142,7 @@ bool IsOrdinaryMaximizedWindow(HWND hwnd)
         && (style & WS_CAPTION) != 0;
 }
 
-std::wstring WindowProcessName(HWND hwnd)
+std::wstring WindowProcessPath(HWND hwnd)
 {
     DWORD processId = 0;
     GetWindowThreadProcessId(hwnd, &processId);
@@ -132,8 +165,129 @@ std::wstring WindowProcessName(HWND hwnd)
     CloseHandle(process);
 
     return gotPath && pathLength > 0
-        ? GetFileName(std::wstring(path, pathLength))
+        ? std::wstring(path, pathLength)
         : std::wstring();
+}
+
+std::wstring WindowProcessName(HWND hwnd)
+{
+    const std::wstring path = WindowProcessPath(hwnd);
+    return path.empty() ? std::wstring() : GetFileName(path);
+}
+
+bool StartsWithIgnoreCase(std::wstring_view text, std::wstring_view prefix)
+{
+    return text.size() >= prefix.size()
+        && _wcsnicmp(text.data(), prefix.data(), prefix.size()) == 0;
+}
+
+bool IsSpecificAppFolder(const std::wstring& folderWithTrailingSlash)
+{
+    if (folderWithTrailingSlash.empty())
+    {
+        return false;
+    }
+
+    std::wstring trimmed = folderWithTrailingSlash;
+    while (!trimmed.empty() && (trimmed.back() == L'\\' || trimmed.back() == L'/'))
+    {
+        trimmed.pop_back();
+    }
+
+    // Reject drive roots (e.g. "C:") and shared system/program root folders.
+    if (trimmed.size() <= 2 || trimmed.back() == L':')
+    {
+        return false;
+    }
+
+    const std::wstring leaf = GetFileName(trimmed);
+    return !EqualsIgnoreCase(leaf, L"Windows")
+        && !EqualsIgnoreCase(leaf, L"System32")
+        && !EqualsIgnoreCase(leaf, L"SysWOW64")
+        && !EqualsIgnoreCase(leaf, L"Program Files")
+        && !EqualsIgnoreCase(leaf, L"Program Files (x86)");
+}
+
+bool IsBottomTaskbarWindow(HWND hwnd, HMONITOR targetMonitor)
+{
+    if (!hwnd || !IsWindow(hwnd) || !targetMonitor)
+    {
+        return false;
+    }
+
+    if (MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) != targetMonitor)
+    {
+        return false;
+    }
+
+    wchar_t className[128]{};
+    if (GetClassNameW(hwnd, className, ARRAYSIZE(className)) == 0)
+    {
+        return false;
+    }
+
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(targetMonitor, &mi))
+    {
+        return false;
+    }
+    const LONG midY = (mi.rcMonitor.top + mi.rcMonitor.bottom) / 2;
+
+    if (wcscmp(className, L"Shell_TrayWnd") == 0)
+    {
+        APPBARDATA abd{};
+        abd.cbSize = sizeof(abd);
+        abd.hWnd = hwnd;
+        if (SHAppBarMessage(ABM_GETTASKBARPOS, &abd))
+        {
+            return abd.uEdge == ABE_BOTTOM;
+        }
+        RECT rc{};
+        return GetWindowRect(hwnd, &rc) && rc.top >= midY;
+    }
+
+    if (wcscmp(className, L"Shell_SecondaryTrayWnd") == 0)
+    {
+        RECT rc{};
+        return GetWindowRect(hwnd, &rc)
+            && rc.right > rc.left
+            && rc.bottom > rc.top
+            && rc.top >= midY;
+    }
+
+    return false;
+}
+
+struct BottomTaskbarSearch
+{
+    HMONITOR monitor = nullptr;
+    std::vector<HWND> windows;
+};
+
+BOOL CALLBACK CollectBottomTaskbar(HWND hwnd, LPARAM parameter)
+{
+    auto* search = reinterpret_cast<BottomTaskbarSearch*>(parameter);
+    if (search && IsBottomTaskbarWindow(hwnd, search->monitor))
+    {
+        if (std::find(search->windows.begin(), search->windows.end(), hwnd)
+            == search->windows.end())
+        {
+            search->windows.push_back(hwnd);
+        }
+    }
+    return TRUE;
+}
+
+std::vector<HWND> FindBottomTaskbarsOnMonitor(HMONITOR targetMonitor)
+{
+    BottomTaskbarSearch search;
+    search.monitor = targetMonitor;
+    if (targetMonitor)
+    {
+        EnumWindows(CollectBottomTaskbar, reinterpret_cast<LPARAM>(&search));
+    }
+    return search.windows;
 }
 
 
@@ -687,6 +841,48 @@ void ArmTimer(HANDLE timer, int milliseconds)
     SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
 }
 
+std::wstring FormatByteSize(int64_t bytes)
+{
+    if (bytes <= 0)
+    {
+        return L"0 B";
+    }
+
+    static constexpr const wchar_t* kUnits[] =
+    {
+        L"B", L"KB", L"MB", L"GB", L"TB"
+    };
+    double value = static_cast<double>(bytes);
+    size_t unit = 0;
+    while (value >= 1024.0 && unit + 1 < ARRAYSIZE(kUnits))
+    {
+        value /= 1024.0;
+        ++unit;
+    }
+
+    wchar_t buffer[32]{};
+    if (unit == 0)
+    {
+        swprintf(buffer, ARRAYSIZE(buffer), L"%lld B",
+                 static_cast<long long>(bytes));
+    }
+    else if (value >= 100.0)
+    {
+        swprintf(buffer, ARRAYSIZE(buffer), L"%.0f %ls", value, kUnits[unit]);
+    }
+    else
+    {
+        swprintf(buffer, ARRAYSIZE(buffer), L"%.1f %ls", value, kUnits[unit]);
+    }
+    return buffer;
+}
+
+DWORD WINAPI EmptyTrashWorker(LPVOID)
+{
+    SHEmptyRecycleBinW(nullptr, nullptr, 0);
+    return 0;
+}
+
 // --- dialog appearance helpers --------------------------------------------
 
 /// Default plate colour for a new icon.
@@ -704,6 +900,9 @@ enum class SystemDockGlyph
 {
     Start,
     Search,
+    Clock,
+    Collection,
+    SystemTray,
 };
 
 ComPtr<IWICBitmap> CreateSystemDockGlyph(IWICImagingFactory* wic,
@@ -800,7 +999,117 @@ ComPtr<IWICBitmap> CreateSystemDockGlyph(IWICImagingFactory* wic,
             }
         }
     }
-    else
+    else if (glyph == SystemDockGlyph::Clock)
+    {
+        // Clean anti-aliased clock face with hour/minute hands for menus.
+        constexpr BYTE r = 235;
+        constexpr BYTE g = 238;
+        constexpr BYTE b = 245;
+        constexpr float cx = 128.0f;
+        constexpr float cy = 128.0f;
+        constexpr float radius = 84.0f;
+        constexpr float ringThickness = 15.0f;
+
+        auto drawSeg = [&](float x0, float y0, float x1, float y1,
+                           float halfW, BYTE sr, BYTE sg, BYTE sb)
+        {
+            const float vx = x1 - x0;
+            const float vy = y1 - y0;
+            const float vv = vx * vx + vy * vy;
+            if (vv <= 0.001f)
+            {
+                return;
+            }
+            for (int y = 24; y < 232; ++y)
+            {
+                for (int x = 24; x < 232; ++x)
+                {
+                    const float fx = static_cast<float>(x) + 0.5f;
+                    const float fy = static_cast<float>(y) + 0.5f;
+                    const float t = ClampF(
+                        ((fx - x0) * vx + (fy - y0) * vy) / vv, 0.0f, 1.0f);
+                    const float dx = fx - (x0 + vx * t);
+                    const float dy = fy - (y0 + vy * t);
+                    const float dist = std::sqrt(dx * dx + dy * dy) - halfW;
+                    const float cov = ClampF(1.0f - dist, 0.0f, 1.0f);
+                    if (cov > 0.0f)
+                    {
+                        writePixel(x, y, sr, sg, sb, cov);
+                    }
+                }
+            }
+        };
+
+        for (int y = 24; y < 232; ++y)
+        {
+            for (int x = 24; x < 232; ++x)
+            {
+                const float fx = static_cast<float>(x) + 0.5f;
+                const float fy = static_cast<float>(y) + 0.5f;
+                const float dx = fx - cx;
+                const float dy = fy - cy;
+                const float radial = std::sqrt(dx * dx + dy * dy);
+                const float ringDist =
+                    std::fabs(radial - radius) - ringThickness * 0.5f;
+                const float cov = ClampF(1.0f - ringDist, 0.0f, 1.0f);
+                if (cov > 0.0f)
+                {
+                    writePixel(x, y, r, g, b, cov);
+                }
+            }
+        }
+
+        // 10:10-style clean hands (minute white, hour amber accent).
+        drawSeg(cx, cy, cx, cy - 48.0f, 7.5f, r, g, b);
+        drawSeg(cx, cy, cx + 36.0f, cy + 20.0f, 7.5f, 255, 159, 10);
+    }
+    else if (glyph == SystemDockGlyph::Collection)
+    {
+        // Four clean rounded tiles forming a 2x2 stack grid.
+        struct TileTint { BYTE r, g, b; };
+        constexpr TileTint tints[4] =
+        {
+            {118, 178, 255},
+            {255, 159, 89},
+            {115, 224, 168},
+            {226, 232, 242},
+        };
+        const float left = 44.0f;
+        const float top = 44.0f;
+        const float cell = 76.0f;
+        const float gap = 16.0f;
+        const float cr = 18.0f;
+        for (int row = 0; row < 2; ++row)
+        {
+            for (int col = 0; col < 2; ++col)
+            {
+                const int idx = row * 2 + col;
+                const float x0 = left + static_cast<float>(col) * (cell + gap);
+                const float y0 = top + static_cast<float>(row) * (cell + gap);
+                const float cxTile = x0 + cell * 0.5f;
+                const float cyTile = y0 + cell * 0.5f;
+                const float half = cell * 0.5f - cr;
+                for (int y = static_cast<int>(y0) - 2; y <= static_cast<int>(y0 + cell) + 2; ++y)
+                {
+                    for (int x = static_cast<int>(x0) - 2; x <= static_cast<int>(x0 + cell) + 2; ++x)
+                    {
+                        const float dx = std::fabs((x + 0.5f) - cxTile) - half;
+                        const float dy = std::fabs((y + 0.5f) - cyTile) - half;
+                        const float ox = (std::max)(dx, 0.0f);
+                        const float oy = (std::max)(dy, 0.0f);
+                        const float dist = std::sqrt(ox * ox + oy * oy)
+                            + (std::min)((std::max)(dx, dy), 0.0f) - cr;
+                        const float cov = ClampF(0.5f - dist, 0.0f, 1.0f);
+                        if (cov > 0.0f)
+                        {
+                            writePixel(x, y, tints[idx].r, tints[idx].g, tints[idx].b, cov);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    else if (glyph == SystemDockGlyph::Search)
     {
         // Anti-aliased magnifier built from a circular ring and a rounded
         // diagonal handle.
@@ -854,8 +1163,320 @@ ComPtr<IWICBitmap> CreateSystemDockGlyph(IWICImagingFactory* wic,
             }
         }
     }
+    else if (glyph == SystemDockGlyph::SystemTray)
+    {
+        // Minimal white rounded square frame with a centered white upward chevron.
+        constexpr BYTE r = 240;
+        constexpr BYTE g = 242;
+        constexpr BYTE b = 246;
+
+        constexpr float cx = 128.0f;
+        constexpr float cy = 128.0f;
+        constexpr float halfSize = 78.0f;
+        constexpr float cornerR = 34.0f;
+        constexpr float strokeHalf = 7.5f;
+
+        for (int y = 36; y <= 220; ++y)
+        {
+            for (int x = 36; x <= 220; ++x)
+            {
+                const float fx = static_cast<float>(x) + 0.5f;
+                const float fy = static_cast<float>(y) + 0.5f;
+                const float ax = std::fabs(fx - cx) - (halfSize - cornerR);
+                const float ay = std::fabs(fy - cy) - (halfSize - cornerR);
+                const float ox = (std::max)(ax, 0.0f);
+                const float oy = (std::max)(ay, 0.0f);
+                const float sdf = std::sqrt(ox * ox + oy * oy)
+                    + (std::min)((std::max)(ax, ay), 0.0f) - cornerR;
+                const float strokeDist = std::fabs(sdf) - strokeHalf;
+                if (strokeDist < 1.0f)
+                {
+                    writePixel(x, y, r, g, b,
+                               ClampF(1.0f - strokeDist, 0.0f, 1.0f));
+                }
+            }
+        }
+
+        auto drawSegment = [&](float x0, float y0, float x1, float y1,
+                               float radius)
+        {
+            const float vx = x1 - x0;
+            const float vy = y1 - y0;
+            const float vv = (std::max)(1.0f, vx * vx + vy * vy);
+            const int minX = (std::max)(0, static_cast<int>(std::floor((std::min)(x0, x1) - radius - 2.0f)));
+            const int maxX = (std::min)(static_cast<int>(kSize) - 1, static_cast<int>(std::ceil((std::max)(x0, x1) + radius + 2.0f)));
+            const int minY = (std::max)(0, static_cast<int>(std::floor((std::min)(y0, y1) - radius - 2.0f)));
+            const int maxY = (std::min)(static_cast<int>(kSize) - 1, static_cast<int>(std::ceil((std::max)(y0, y1) + radius + 2.0f)));
+            for (int y = minY; y <= maxY; ++y)
+            {
+                for (int x = minX; x <= maxX; ++x)
+                {
+                    const float fx = static_cast<float>(x) + 0.5f;
+                    const float fy = static_cast<float>(y) + 0.5f;
+                    const float t = ClampF(((fx - x0) * vx + (fy - y0) * vy) / vv, 0.0f, 1.0f);
+                    const float dx = fx - (x0 + vx * t);
+                    const float dy = fy - (y0 + vy * t);
+                    const float dist = std::sqrt(dx * dx + dy * dy) - radius;
+                    if (dist < 1.0f)
+                    {
+                        writePixel(x, y, r, g, b, ClampF(1.0f - dist, 0.0f, 1.0f));
+                    }
+                }
+            }
+        };
+
+        // Optically centered upward chevron (^).
+        drawSegment(88.0f, 146.0f, 128.0f, 104.0f, 8.5f);
+        drawSegment(128.0f, 104.0f, 168.0f, 146.0f, 8.5f);
+    }
 
     return bitmap;
+}
+
+void SendWinKeyCombo(WORD vk)
+{
+    INPUT inputs[4]{};
+    inputs[0].type = INPUT_KEYBOARD;
+    inputs[0].ki.wVk = VK_LWIN;
+    inputs[1].type = INPUT_KEYBOARD;
+    inputs[1].ki.wVk = vk;
+    inputs[2].type = INPUT_KEYBOARD;
+    inputs[2].ki.wVk = vk;
+    inputs[2].ki.dwFlags = KEYEVENTF_KEYUP;
+    inputs[3].type = INPUT_KEYBOARD;
+    inputs[3].ki.wVk = VK_LWIN;
+    inputs[3].ki.dwFlags = KEYEVENTF_KEYUP;
+    SendInput(4, inputs, sizeof(INPUT));
+}
+
+bool IsWindowCloakedSimple(HWND hwnd)
+{
+    if (!hwnd)
+    {
+        return false;
+    }
+    BOOL cloaked = FALSE;
+    return SUCCEEDED(DwmGetWindowAttribute(
+        hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != FALSE;
+}
+
+bool IsTrayShellWindowClass(HWND hwnd)
+{
+    if (!hwnd || !IsWindow(hwnd))
+    {
+        return false;
+    }
+    wchar_t cls[128]{};
+    if (GetClassNameW(hwnd, cls, ARRAYSIZE(cls)) == 0)
+    {
+        return false;
+    }
+    return wcscmp(cls, L"Shell_TrayWnd") == 0
+        || wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0
+        || wcscmp(cls, L"TopLevelWindowForOverflowXamlIsland") == 0
+        || wcscmp(cls, L"NotifyIconOverflowWindow") == 0
+        || wcscmp(cls, L"Windows.UI.Core.CoreWindow") == 0
+        || wcscmp(cls, L"XamlExplorerHostIslandWindow") == 0
+        || wcscmp(cls, L"ControlCenterWindow") == 0;
+}
+
+bool IsSystemTrayPopupOpen()
+{
+    static constexpr const wchar_t* kClasses[] =
+    {
+        L"#32768",
+        L"TopLevelWindowForOverflowXamlIsland",
+        L"NotifyIconOverflowWindow",
+        L"ControlCenterWindow",
+    };
+    for (const wchar_t* cls : kClasses)
+    {
+        HWND hwnd = FindWindowW(cls, nullptr);
+        while (hwnd)
+        {
+            if (IsWindowVisible(hwnd) && !IsWindowCloakedSimple(hwnd))
+            {
+                RECT rc{};
+                if (GetWindowRect(hwnd, &rc)
+                    && rc.right > rc.left && rc.bottom > rc.top)
+                {
+                    return true;
+                }
+            }
+            hwnd = FindWindowExW(nullptr, hwnd, cls, nullptr);
+        }
+    }
+    return false;
+}
+
+bool IsDirectoryPath(const std::wstring& path)
+{
+    if (path.empty())
+    {
+        return false;
+    }
+    const DWORD attrs = GetFileAttributesW(path.c_str());
+    return attrs != INVALID_FILE_ATTRIBUTES
+        && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+
+std::wstring NormalizeFolderPath(std::wstring path)
+{
+    while (path.size() > 3 && (path.back() == L'\\' || path.back() == L'/'))
+    {
+        path.pop_back();
+    }
+    if (path.size() == 2 && path[1] == L':')
+    {
+        path.push_back(L'\\');
+    }
+    return path;
+}
+
+ULONGLONG FolderWriteStamp(const std::wstring& folderPath)
+{
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    if (folderPath.empty()
+        || !GetFileAttributesExW(folderPath.c_str(), GetFileExInfoStandard, &data))
+    {
+        return 0;
+    }
+    ULARGE_INTEGER uli{};
+    uli.LowPart = data.ftLastWriteTime.dwLowDateTime;
+    uli.HighPart = data.ftLastWriteTime.dwHighDateTime;
+    return uli.QuadPart;
+}
+
+std::wstring FriendlyCollectionItemName(const std::wstring& fileName,
+                                        bool isDir)
+{
+    if (isDir)
+    {
+        return fileName;
+    }
+    const std::wstring ext = GetFileExtension(fileName);
+    if (EqualsIgnoreCase(ext, L".lnk") || EqualsIgnoreCase(ext, L".url"))
+    {
+        const std::wstring stem = GetFileStem(fileName);
+        if (!stem.empty())
+        {
+            return stem;
+        }
+    }
+    return fileName;
+}
+
+std::vector<CollectionEntry> EnumerateFolderCollectionEntries(
+    const std::wstring& folderPath)
+{
+    std::vector<CollectionEntry> result;
+    if (!IsDirectoryPath(folderPath))
+    {
+        return result;
+    }
+
+    std::wstring base = NormalizeFolderPath(folderPath);
+    std::wstring pattern = base;
+    if (!pattern.empty() && pattern.back() != L'\\')
+    {
+        pattern.push_back(L'\\');
+    }
+    pattern += L"*";
+
+    struct RawItem
+    {
+        CollectionEntry entry;
+        bool isDir = false;
+    };
+    std::vector<RawItem> items;
+
+    WIN32_FIND_DATAW fd{};
+    HANDLE find = FindFirstFileW(pattern.c_str(), &fd);
+    if (find == INVALID_HANDLE_VALUE)
+    {
+        return result;
+    }
+
+    do
+    {
+        const std::wstring fileName = fd.cFileName;
+        if (fileName == L"." || fileName == L"..")
+        {
+            continue;
+        }
+        if ((fd.dwFileAttributes
+             & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) != 0)
+        {
+            continue;
+        }
+
+        const bool isDir =
+            (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        std::wstring fullPath = base;
+        if (!fullPath.empty() && fullPath.back() != L'\\')
+        {
+            fullPath.push_back(L'\\');
+        }
+        fullPath += fileName;
+
+        CollectionEntry entry;
+        entry.name = FriendlyCollectionItemName(fileName, isDir);
+        entry.path = std::move(fullPath);
+        entry.resolvedPath = entry.path;
+
+        RawItem raw;
+        raw.entry = std::move(entry);
+        raw.isDir = isDir;
+        items.push_back(std::move(raw));
+    }
+    while (FindNextFileW(find, &fd));
+
+    FindClose(find);
+
+    std::sort(items.begin(), items.end(),
+              [](const RawItem& a, const RawItem& b)
+              {
+                  if (a.isDir != b.isDir)
+                  {
+                      return a.isDir > b.isDir;
+                  }
+                  return _wcsicmp(a.entry.name.c_str(), b.entry.name.c_str()) < 0;
+              });
+
+    result.reserve(items.size());
+    for (RawItem& raw : items)
+    {
+        result.push_back(std::move(raw.entry));
+    }
+    return result;
+}
+
+std::wstring MakeCollectionIconFile(const std::wstring& seed)
+{
+    return L"col_" + MakeStableId(seed) + L".png";
+}
+
+PlateStyle DefaultCollectionPlate()
+{
+    PlateStyle plate;
+    plate.enabled = true;
+    plate.iconScale = 0.0f;
+    plate.opacity = 0.80f;
+    plate.customBottom = true;
+    plate.top = L"#26324A";
+    plate.bottom = L"#1A2336";
+    plate.strokeColor.clear();
+    plate.strokeOpacity = 0.34f;
+    return plate;
+}
+
+ComPtr<IWICBitmapSource> AsBitmapSource(IWICBitmap* bitmap)
+{
+    if (bitmap)
+    {
+        bitmap->AddRef();
+    }
+    return ComPtr<IWICBitmapSource>(bitmap);
 }
 
 void SendShellShortcut(bool search)
@@ -1195,7 +1816,10 @@ bool App::Initialize(HINSTANCE instance)
             window_.Handle()));
     }
     LoadItems();
+    RefreshClock();
+    RefreshTrash(true);
     RebuildMetrics();
+    UpdateBottomTaskbarBlocking();
     PollProcesses();
 
     window_.AddTrayIcon(MakeTrayIcon(GetSystemMetrics(SM_CXSMICON)), L"LightDock");
@@ -1213,6 +1837,7 @@ bool App::Initialize(HINSTANCE instance)
 
 void App::Shutdown()
 {
+    RestoreBottomTaskbar();
     window_.RemoveTrayIcon();
 
     items_.clear();
@@ -1228,39 +1853,415 @@ void App::Shutdown()
 // Data
 // ---------------------------------------------------------------------------
 
+PlateStyle DefaultClockPlate()
+{
+    PlateStyle plate;
+    plate.enabled = true;
+    plate.iconScale = 0.0f;
+    plate.opacity = 0.82f;
+    plate.customBottom = true;
+    plate.top = L"#2B3B54";
+    plate.bottom = L"#182233";
+    plate.strokeColor.clear();
+    plate.strokeOpacity = 0.34f;
+    return plate;
+}
+
+std::unique_ptr<DockItem> App::CreateBuiltInDockItem(DockItemKind kind)
+{
+    auto item = std::make_unique<DockItem>();
+    item->kind = kind;
+    item->plate.enabled = false;
+
+    switch (kind)
+    {
+    case DockItemKind::StartButton:
+        item->id = L"__lightdock_start";
+        item->name = UiText(L"开始");
+        item->iconSource = CreateSystemDockGlyph(
+            icons_.Factory(), SystemDockGlyph::Start);
+        break;
+
+    case DockItemKind::SearchButton:
+        item->id = L"__lightdock_search";
+        item->name = UiText(L"搜索");
+        item->iconSource = CreateSystemDockGlyph(
+            icons_.Factory(), SystemDockGlyph::Search);
+        break;
+
+    case DockItemKind::TrashWidget:
+        item->id = L"__lightdock_trash";
+        item->name = UiText(L"回收站");
+        if (!trashEmptyIcon_)
+        {
+            item->iconSource = icons_.LoadRecycleBinIcon(false, 256);
+        }
+        else
+        {
+            item->iconSource = (trashItemCount_ > 0 && trashFullIcon_)
+                ? trashFullIcon_ : trashEmptyIcon_;
+        }
+        break;
+
+    case DockItemKind::SystemTray:
+        item->id = L"__lightdock_tray";
+        item->name = UiText(L"系统托盘");
+        item->iconSource = CreateSystemDockGlyph(
+            icons_.Factory(), SystemDockGlyph::SystemTray);
+        break;
+
+    case DockItemKind::ClockWidget:
+    default:
+        item->kind = DockItemKind::ClockWidget;
+        item->id = L"__lightdock_clock";
+        item->name = UiText(L"数字时钟");
+        item->plate = DefaultClockPlate();
+        item->iconSource = CreateSystemDockGlyph(
+            icons_.Factory(), SystemDockGlyph::Clock);
+        break;
+    }
+
+    item->scale = 1.0f;
+    item->scaleSpring.Reset(1.0f);
+    item->bounceSpring.Reset(0.0f);
+    return item;
+}
+
+bool App::HasBuiltInDockItem(DockItemKind kind) const
+{
+    return std::any_of(items_.begin(), items_.end(),
+                       [kind](const std::unique_ptr<DockItem>& item)
+                       {
+                           return item->kind == kind;
+                       });
+}
+
+void App::RefreshClock()
+{
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+
+    const int hour = static_cast<int>(st.wHour);
+    const int minute = static_cast<int>(st.wMinute);
+    const int day = static_cast<int>(st.wYear) * 10000
+        + static_cast<int>(st.wMonth) * 100
+        + static_cast<int>(st.wDay);
+
+    if (hour == clockHour_ && minute == clockMinute_ && day == clockDay_)
+    {
+        return;
+    }
+
+    clockHour_ = hour;
+    clockMinute_ = minute;
+    clockMonth_ = static_cast<int>(st.wMonth);
+    clockDayOfMonth_ = static_cast<int>(st.wDay);
+    clockDay_ = day;
+
+    static constexpr const wchar_t* kWeekdaysZh[] =
+    {
+        L"周日", L"周一", L"周二", L"周三", L"周四", L"周五", L"周六"
+    };
+    static constexpr const wchar_t* kWeekdaysEn[] =
+    {
+        L"Sun", L"Mon", L"Tue", L"Wed", L"Thu", L"Fri", L"Sat"
+    };
+    static constexpr const wchar_t* kMonthsEn[] =
+    {
+        L"Jan", L"Feb", L"Mar", L"Apr", L"May", L"Jun",
+        L"Jul", L"Aug", L"Sep", L"Oct", L"Nov", L"Dec"
+    };
+
+    const int dow = std::clamp(static_cast<int>(st.wDayOfWeek), 0, 6);
+    const int month = std::clamp(static_cast<int>(st.wMonth), 1, 12);
+
+    wchar_t label[64]{};
+    if (config_.settings.englishLanguage)
+    {
+        swprintf(label, ARRAYSIZE(label), L"%02d:%02d · %ls, %ls %u",
+                 hour, minute, kWeekdaysEn[dow], kMonthsEn[month - 1],
+                 static_cast<unsigned>(st.wDay));
+    }
+    else
+    {
+        swprintf(label, ARRAYSIZE(label), L"%02d:%02d · %u月%u日 %ls",
+                 hour, minute, static_cast<unsigned>(st.wMonth),
+                 static_cast<unsigned>(st.wDay), kWeekdaysZh[dow]);
+    }
+
+    bool hasClock = false;
+    for (auto& item : items_)
+    {
+        if (item->kind == DockItemKind::ClockWidget)
+        {
+            item->name = label;
+            hasClock = true;
+        }
+    }
+
+    if (hasClock)
+    {
+        needsRender_ = true;
+    }
+}
+
+void App::RefreshTrash(bool force)
+{
+    if (!trashEmptyIcon_)
+    {
+        trashEmptyIcon_ = icons_.LoadRecycleBinIcon(false, 256);
+    }
+    if (!trashFullIcon_)
+    {
+        trashFullIcon_ = icons_.LoadRecycleBinIcon(true, 256);
+    }
+
+    SHQUERYRBINFO info{};
+    info.cbSize = sizeof(info);
+    if (FAILED(SHQueryRecycleBinW(nullptr, &info)))
+    {
+        info.i64NumItems = 0;
+        info.i64Size = 0;
+    }
+
+    if (!force
+        && info.i64NumItems == trashItemCount_
+        && info.i64Size == trashTotalBytes_)
+    {
+        return;
+    }
+
+    const bool wasFull = trashItemCount_ > 0;
+    const bool isFull = info.i64NumItems > 0;
+    trashItemCount_ = info.i64NumItems;
+    trashTotalBytes_ = info.i64Size;
+
+    std::wstring label;
+    if (!isFull)
+    {
+        label = config_.settings.englishLanguage
+            ? L"Recycle Bin (Empty)" : L"回收站（空）";
+    }
+    else
+    {
+        const std::wstring sizeText = FormatByteSize(trashTotalBytes_);
+        wchar_t buffer[96]{};
+        if (config_.settings.englishLanguage)
+        {
+            swprintf(buffer, ARRAYSIZE(buffer),
+                     L"Recycle Bin (%lld items · %ls)",
+                     static_cast<long long>(trashItemCount_),
+                     sizeText.c_str());
+        }
+        else
+        {
+            swprintf(buffer, ARRAYSIZE(buffer),
+                     L"回收站（%lld 项 · %ls）",
+                     static_cast<long long>(trashItemCount_),
+                     sizeText.c_str());
+        }
+        label = buffer;
+    }
+
+    bool changed = false;
+    for (auto& item : items_)
+    {
+        if (item->kind != DockItemKind::TrashWidget)
+        {
+            continue;
+        }
+
+        if (item->name != label)
+        {
+            item->name = label;
+            changed = true;
+        }
+
+        if (force || wasFull != isFull || !item->iconSource)
+        {
+            ComPtr<IWICBitmap> chosen =
+                (isFull && trashFullIcon_) ? trashFullIcon_ : trashEmptyIcon_;
+            if (chosen)
+            {
+                item->iconSource = std::move(chosen);
+                item->icon.Reset();
+                item->iconBitmapScale = 0.0f;
+                item->iconCornerFraction = -1.0f;
+                changed = true;
+            }
+        }
+    }
+
+    if (changed)
+    {
+        needsRender_ = true;
+    }
+}
+
+void App::EmptyTrash()
+{
+    if (trashItemCount_ <= 0)
+    {
+        return;
+    }
+
+    if (!QueueUserWorkItem(EmptyTrashWorker, nullptr, WT_EXECUTELONGFUNCTION))
+    {
+        SHEmptyRecycleBinW(window_.Handle(), nullptr, 0);
+        RefreshTrash(true);
+    }
+}
+
+void App::OpenTrashProperties()
+{
+    SHELLEXECUTEINFOW info{};
+    info.cbSize = sizeof(info);
+    info.fMask = SEE_MASK_INVOKEIDLIST | SEE_MASK_ASYNCOK;
+    info.hwnd = window_.Handle();
+    info.lpVerb = L"properties";
+    info.lpFile = L"shell:::{645FF040-5081-101B-9F08-00AA002F954E}";
+    info.nShow = SW_SHOWNORMAL;
+    ShellExecuteExW(&info);
+}
+
+void App::ToggleBuiltInDockApp(DockItemKind kind)
+{
+    for (size_t i = 0; i < items_.size(); ++i)
+    {
+        if (items_[i]->kind == kind)
+        {
+            RemoveApplication(i);
+            return;
+        }
+    }
+
+    std::unique_ptr<DockItem> created = CreateBuiltInDockItem(kind);
+    auto insertPos = items_.end();
+
+    if (kind == DockItemKind::StartButton)
+    {
+        insertPos = items_.begin();
+    }
+    else if (kind == DockItemKind::SearchButton)
+    {
+        auto startIt = std::find_if(items_.begin(), items_.end(),
+            [](const std::unique_ptr<DockItem>& existing)
+            {
+                return existing->kind == DockItemKind::StartButton;
+            });
+        insertPos = (startIt != items_.end()) ? std::next(startIt) : items_.begin();
+    }
+    else
+    {
+        insertPos = std::find_if(items_.begin(), items_.end(),
+            [](const std::unique_ptr<DockItem>& existing)
+            {
+                return existing->kind == DockItemKind::RunningTransient;
+            });
+    }
+
+    items_.insert(insertPos, std::move(created));
+    RebuildItemPointers();
+
+    if (kind == DockItemKind::ClockWidget)
+    {
+        clockDay_ = -1;
+        RefreshClock();
+    }
+    else if (kind == DockItemKind::TrashWidget)
+    {
+        RefreshTrash(true);
+    }
+
+    SaveConfiguration();
+    UpdateSurfaceAndGeometry();
+    RepositionWindow();
+    WakeAnimation();
+}
+
 void App::LoadItems()
 {
     items_.clear();
 
-    auto addSystemButton = [&](DockItemKind kind,
-                               const wchar_t* id,
-                               const wchar_t* name,
-                               SystemDockGlyph glyph)
-    {
-        auto item = std::make_unique<DockItem>();
-        item->kind = kind;
-        item->id = id;
-        item->name = name;
-        item->plate.enabled = false;
-        item->iconSource = CreateSystemDockGlyph(icons_.Factory(), glyph);
-        item->scale = 1.0f;
-        item->scaleSpring.Reset(1.0f);
-        item->bounceSpring.Reset(0.0f);
-        items_.push_back(std::move(item));
-    };
-
-    addSystemButton(DockItemKind::StartButton,
-                    L"__lightdock_start", UiText(L"开始"),
-                    SystemDockGlyph::Start);
-    addSystemButton(DockItemKind::SearchButton,
-                    L"__lightdock_search", UiText(L"搜索"),
-                    SystemDockGlyph::Search);
-
     const std::wstring cacheDirectory = GetIconCacheDir();
     bool migratedPackagedPins = false;
 
+    auto addBuiltInFromEntry = [&](DockItemKind kind, const AppEntry& entry)
+    {
+        if (HasBuiltInDockItem(kind))
+        {
+            return;
+        }
+        std::unique_ptr<DockItem> builtIn = CreateBuiltInDockItem(kind);
+        if (config_.settings.builtInPlatesInitialized)
+        {
+            builtIn->plate = entry.plate;
+        }
+        if ((kind == DockItemKind::StartButton
+             || kind == DockItemKind::SearchButton
+             || kind == DockItemKind::SystemTray)
+            && !entry.iconFile.empty())
+        {
+            const std::wstring customPath = cacheDirectory + L"\\" + entry.iconFile;
+            if (ComPtr<IWICBitmap> custom = icons_.LoadFromCache(customPath))
+            {
+                builtIn->iconFile = entry.iconFile;
+                builtIn->iconSource = std::move(custom);
+            }
+        }
+        items_.push_back(std::move(builtIn));
+    };
+
     for (const AppEntry& entry : config_.apps)
     {
+        if (entry.id == L"__lightdock_start")
+        {
+            addBuiltInFromEntry(DockItemKind::StartButton, entry);
+            continue;
+        }
+        if (entry.id == L"__lightdock_search")
+        {
+            addBuiltInFromEntry(DockItemKind::SearchButton, entry);
+            continue;
+        }
+        if (entry.id == L"__lightdock_clock")
+        {
+            addBuiltInFromEntry(DockItemKind::ClockWidget, entry);
+            continue;
+        }
+        if (entry.id == L"__lightdock_trash")
+        {
+            addBuiltInFromEntry(DockItemKind::TrashWidget, entry);
+            continue;
+        }
+        if (entry.id == L"__lightdock_tray")
+        {
+            migratedPackagedPins = true;
+            continue;
+        }
+        if (entry.isCollection)
+        {
+            auto item = std::make_unique<DockItem>();
+            item->kind = DockItemKind::Collection;
+            item->id = entry.id.empty()
+                ? MakeStableId(L"collection:" + entry.targetPath + L":" + entry.name)
+                : entry.id;
+            item->name = entry.name.empty()
+                ? std::wstring(UiText(L"合集")) : entry.name;
+            item->targetPath = entry.targetPath;
+            item->resolvedPath = entry.targetPath;
+            item->collectionIsFolder = entry.collectionIsFolder;
+            item->collectionEntries = entry.collectionItems;
+            item->plate = entry.plate;
+            item->iconSource = CreateSystemDockGlyph(
+                icons_.Factory(), SystemDockGlyph::Collection);
+            item->scale = 1.0f;
+            item->scaleSpring.Reset(1.0f);
+            item->bounceSpring.Reset(0.0f);
+            RefreshCollectionPreview(*item, true);
+            items_.push_back(std::move(item));
+            continue;
+        }
         auto item = std::make_unique<DockItem>();
         item->kind = DockItemKind::Pinned;
 
@@ -1315,6 +2316,51 @@ void App::LoadItems()
         items_.push_back(std::move(item));
     }
 
+    if (!config_.settings.dockAppsInitialized)
+    {
+        if (!HasBuiltInDockItem(DockItemKind::StartButton))
+        {
+            items_.insert(items_.begin(),
+                          CreateBuiltInDockItem(DockItemKind::StartButton));
+        }
+        if (!HasBuiltInDockItem(DockItemKind::SearchButton))
+        {
+            auto startIt = std::find_if(items_.begin(), items_.end(),
+                [](const std::unique_ptr<DockItem>& existing)
+                {
+                    return existing->kind == DockItemKind::StartButton;
+                });
+            auto insertPos = (startIt != items_.end())
+                ? std::next(startIt) : items_.begin();
+            items_.insert(insertPos,
+                          CreateBuiltInDockItem(DockItemKind::SearchButton));
+        }
+        if (!HasBuiltInDockItem(DockItemKind::ClockWidget))
+        {
+            items_.push_back(CreateBuiltInDockItem(DockItemKind::ClockWidget));
+        }
+
+        config_.settings.dockAppsInitialized = true;
+        migratedPackagedPins = true;
+    }
+
+    if (!config_.settings.trashAppInitialized)
+    {
+        if (!HasBuiltInDockItem(DockItemKind::TrashWidget))
+        {
+            items_.push_back(CreateBuiltInDockItem(DockItemKind::TrashWidget));
+        }
+
+        config_.settings.trashAppInitialized = true;
+        migratedPackagedPins = true;
+    }
+
+    if (!config_.settings.builtInPlatesInitialized)
+    {
+        config_.settings.builtInPlatesInitialized = true;
+        migratedPackagedPins = true;
+    }
+
     RebuildItemPointers();
     if (migratedPackagedPins)
     {
@@ -1343,7 +2389,7 @@ void App::SaveConfiguration() const
 
     for (const auto& item : items_)
     {
-        if (item->kind != DockItemKind::Pinned
+        if (!IsPersistentDockKind(item->kind)
             || item->id == kExternalDragPreviewId)
         {
             continue;
@@ -1359,6 +2405,12 @@ void App::SaveConfiguration() const
         entry.appUserModelId = item->appUserModelId;
         entry.iconFile = item->iconFile;
         entry.plate = item->plate;
+        if (item->kind == DockItemKind::Collection)
+        {
+            entry.isCollection = true;
+            entry.collectionIsFolder = item->collectionIsFolder;
+            entry.collectionItems = item->collectionEntries;
+        }
 
         snapshot.apps.push_back(std::move(entry));
     }
@@ -1546,19 +2598,33 @@ void App::AddApplication(const std::wstring& path,
 void App::RemoveApplication(size_t index)
 {
     if (index >= items_.size()
-        || items_[index]->kind != DockItemKind::Pinned)
+        || !IsPersistentDockKind(items_[index]->kind))
     {
         return;
     }
 
+    const DockItemKind removedKind = items_[index]->kind;
     const std::wstring iconFile = items_[index]->iconFile;
+    std::vector<CollectionEntry> removedCollectionEntries;
+    if (removedKind == DockItemKind::Collection
+        && !items_[index]->collectionIsFolder)
+    {
+        removedCollectionEntries = items_[index]->collectionEntries;
+    }
 
     items_.erase(items_.begin() + static_cast<ptrdiff_t>(index));
     RebuildItemPointers();
 
-    if (!iconFile.empty())
+    if (removedKind == DockItemKind::Pinned && !iconFile.empty())
     {
         DeleteFileIfExists(GetIconCacheDir() + L"\\" + iconFile);
+    }
+    for (const CollectionEntry& sub : removedCollectionEntries)
+    {
+        if (!sub.iconFile.empty())
+        {
+            DeleteFileIfExists(GetIconCacheDir() + L"\\" + sub.iconFile);
+        }
     }
 
     SaveConfiguration();
@@ -1567,7 +2633,7 @@ void App::RemoveApplication(size_t index)
     WakeAnimation();
 }
 
-void App::LaunchApplication(size_t index)
+void App::LaunchApplication(size_t index, bool forceNewInstance)
 {
     if (index >= items_.size())
     {
@@ -1575,6 +2641,10 @@ void App::LaunchApplication(size_t index)
     }
 
     DockItem& item = *items_[index];
+    if (item.hasAttention)
+    {
+        ClearItemAttention(item);
+    }
 
     // Windows 11 never lets its Start menu / search flyout be moved next to
     // the Dock, so both buttons open LightDock's own launcher instead. It
@@ -1591,9 +2661,41 @@ void App::LaunchApplication(size_t index)
         return;
     }
 
+    if (item.kind == DockItemKind::ClockWidget)
+    {
+        HINSTANCE res = ShellExecuteW(
+            nullptr, L"open", L"ms-clock:", nullptr, nullptr, SW_SHOWNORMAL);
+        if (reinterpret_cast<intptr_t>(res) <= 32)
+        {
+            ShellExecuteW(nullptr, L"open", L"ms-settings:dateandtime",
+                          nullptr, nullptr, SW_SHOWNORMAL);
+        }
+        return;
+    }
+
+    if (item.kind == DockItemKind::TrashWidget)
+    {
+        ShellExecuteW(nullptr, L"open", L"explorer.exe",
+                      L"shell:RecycleBinFolder", nullptr, SW_SHOWNORMAL);
+        return;
+    }
+
+    if (item.kind == DockItemKind::SystemTray)
+    {
+        ToggleSystemTrayPeek();
+        return;
+    }
+
+    if (item.kind == DockItemKind::Collection)
+    {
+        OpenCollectionMenu(index);
+        return;
+    }
+
     if (item.kind == DockItemKind::RunningTransient)
     {
-        if (!item.windows.empty()
+        if (!forceNewInstance
+            && !item.windows.empty()
             && AppLauncher::ActivateWindow(item.windows.front().hwnd))
         {
             return;
@@ -1614,30 +2716,46 @@ void App::LaunchApplication(size_t index)
         }
         else
         {
-            AppLauncher::Open(path);
+            const std::wstring args =
+                (forceNewInstance
+                 && EqualsIgnoreCase(GetFileName(path), L"Code.exe"))
+                ? L"--new-window" : L"";
+            AppLauncher::Launch(path, args);
         }
         return;
     }
 
-    if (!item.windows.empty()
-        && AppLauncher::ActivateWindow(item.windows.front().hwnd))
+    if (!forceNewInstance)
     {
-        return;
+        if (!item.windows.empty()
+            && AppLauncher::ActivateWindow(item.windows.front().hwnd))
+        {
+            return;
+        }
+
+        if (item.running
+            && AppLauncher::ActivateRunningWindow(item.processName))
+        {
+            return;
+        }
     }
 
-    if (item.running
-        && AppLauncher::ActivateRunningWindow(item.processName))
+    const bool shouldBounce = !(forceNewInstance && item.running);
+    if (shouldBounce)
     {
-        return;
+        item.launching = true;
+        item.launchElapsed = 0.0;
+        item.bounceTimer = 0.0f;
+        item.bounceSpring.Reset(0.0f);
     }
-
-    item.launching = true;
-    item.launchElapsed = 0.0;
-    item.bounceTimer = 0.0f;
-    item.bounceSpring.Reset(0.0f);
 
     const std::wstring& launchPath = item.resolvedPath.empty()
         ? item.targetPath : item.resolvedPath;
+    const std::wstring effectiveArgs = !item.arguments.empty()
+        ? item.arguments
+        : ((forceNewInstance
+            && EqualsIgnoreCase(item.processName, L"Code.exe"))
+           ? std::wstring(L"--new-window") : std::wstring());
     bool launched = false;
     if (AppLauncher::IsPackagedApplicationPath(launchPath))
     {
@@ -1655,7 +2773,7 @@ void App::LaunchApplication(size_t index)
         if (!item.appUserModelId.empty())
         {
             launched = AppLauncher::LaunchPackagedApp(
-                item.appUserModelId, item.arguments);
+                item.appUserModelId, effectiveArgs);
         }
 
         if (!launched)
@@ -1670,7 +2788,7 @@ void App::LaunchApplication(size_t index)
     }
     else
     {
-        launched = AppLauncher::Launch(item.targetPath, item.arguments);
+        launched = AppLauncher::Launch(item.targetPath, effectiveArgs);
     }
 
     if (!launched)
@@ -1680,6 +2798,1226 @@ void App::LaunchApplication(size_t index)
     }
 
     WakeAnimation();
+}
+
+void App::RefreshCollectionPreview(DockItem& item, bool forceFolderRescan)
+{
+    if (item.kind != DockItemKind::Collection)
+    {
+        return;
+    }
+
+    const std::wstring cacheDir = GetIconCacheDir();
+    if (item.collectionIsFolder)
+    {
+        const ULONGLONG stamp = FolderWriteStamp(item.targetPath);
+        if (!forceFolderRescan && stamp != 0 && stamp == item.collectionFolderStamp
+            && !item.collectionEntries.empty())
+        {
+            return;
+        }
+        item.collectionFolderStamp = stamp;
+        item.collectionEntries = EnumerateFolderCollectionEntries(item.targetPath);
+
+        for (size_t i = 0; i < 4; ++i)
+        {
+            item.collectionPreviewSources[i].Reset();
+            if (i < item.collectionEntries.size())
+            {
+                AppInfo info = icons_.Inspect(item.collectionEntries[i].path, 128);
+                item.collectionPreviewSources[i] = std::move(info.icon);
+            }
+        }
+    }
+    else
+    {
+        for (size_t i = 0; i < 4; ++i)
+        {
+            item.collectionPreviewSources[i].Reset();
+            if (i >= item.collectionEntries.size())
+            {
+                continue;
+            }
+            CollectionEntry& entry = item.collectionEntries[i];
+            ComPtr<IWICBitmap> bmp;
+            if (!entry.iconFile.empty())
+            {
+                bmp = icons_.LoadFromCache(cacheDir + L"\\" + entry.iconFile);
+            }
+            if (!bmp)
+            {
+                const std::wstring& inspectPath = !entry.path.empty()
+                    ? entry.path : entry.resolvedPath;
+                if (!inspectPath.empty())
+                {
+                    bmp = icons_.Inspect(inspectPath, 128).icon;
+                    if (bmp)
+                    {
+                        if (entry.iconFile.empty())
+                        {
+                            entry.iconFile = MakeCollectionIconFile(inspectPath);
+                        }
+                        icons_.SaveToCache(bmp.Get(),
+                                           cacheDir + L"\\" + entry.iconFile);
+                    }
+                }
+            }
+            item.collectionPreviewSources[i] = std::move(bmp);
+        }
+    }
+
+    item.ResetCollectionBitmaps();
+    needsRender_ = true;
+}
+
+bool App::ShowCreateCollectionDialog()
+{
+    if (!window_.Handle())
+    {
+        return false;
+    }
+
+    std::wstring base = UiText(L"新建合集");
+    std::wstring defaultName = base;
+    int suffix = 2;
+    auto existsName = [&](const std::wstring& test)
+    {
+        return std::any_of(items_.begin(), items_.end(),
+            [&](const std::unique_ptr<DockItem>& existing)
+            {
+                return existing->kind == DockItemKind::Collection
+                    && EqualsIgnoreCase(existing->name, test);
+            });
+    };
+    while (existsName(defaultName))
+    {
+        defaultName = base + L" " + std::to_wstring(suffix++);
+    }
+
+    struct DraftEntry
+    {
+        CollectionEntry entry;
+        ComPtr<IWICBitmap> icon;
+        bool iconDirty = false;
+    };
+
+    std::wstring name = defaultName;
+    std::wstring folderPath;
+    int mode = 0; // 0 = custom, 1 = folder
+    bool userEditedName = false;
+    bool closed = false;
+    bool created = false;
+    std::vector<DraftEntry> customEntries;
+    std::vector<DraftEntry> folderPreviewEntries;
+
+    ComPtr<IWICBitmap> headerGlyph = CreateSystemDockGlyph(
+        icons_.Factory(), SystemDockGlyph::Collection);
+
+    auto cleanSubtitlePath = [](const std::wstring& filePath) -> std::wstring
+    {
+        std::wstring parent = GetParentDirectory(filePath);
+        while (parent.size() > 3
+               && (parent.back() == L'\\' || parent.back() == L'/'))
+        {
+            parent.pop_back();
+        }
+        return parent;
+    };
+
+    auto loadFolderPreview = [&](const std::wstring& dir)
+    {
+        folderPreviewEntries.clear();
+        if (!IsDirectoryPath(dir))
+        {
+            return;
+        }
+        std::vector<CollectionEntry> scanned =
+            EnumerateFolderCollectionEntries(dir);
+        const size_t limit = (std::min)(
+            scanned.size(), static_cast<size_t>(30));
+        folderPreviewEntries.reserve(limit);
+        for (size_t i = 0; i < limit; ++i)
+        {
+            DraftEntry d;
+            d.entry = std::move(scanned[i]);
+            d.icon = icons_.Inspect(d.entry.path, 48).icon;
+            folderPreviewEntries.push_back(std::move(d));
+        }
+    };
+
+    auto addDraftPaths = [&](const std::vector<std::wstring>& paths)
+    {
+        for (const std::wstring& rawPath : paths)
+        {
+            if (rawPath.empty())
+            {
+                continue;
+            }
+            const bool isDir = IsDirectoryPath(rawPath);
+            const std::wstring normalized = isDir
+                ? NormalizeFolderPath(rawPath) : rawPath;
+
+            const bool duplicate = std::any_of(
+                customEntries.begin(), customEntries.end(),
+                [&](const DraftEntry& existing)
+                {
+                    return EqualsIgnoreCase(existing.entry.path, normalized);
+                });
+            if (duplicate)
+            {
+                continue;
+            }
+
+            DraftEntry draft;
+            draft.entry.path = normalized;
+            if (isDir)
+            {
+                draft.entry.resolvedPath = normalized;
+                draft.entry.name = GetFileName(normalized);
+                if (draft.entry.name.empty())
+                {
+                    draft.entry.name = GetShellDisplayName(normalized);
+                }
+                if (draft.entry.name.empty())
+                {
+                    draft.entry.name = normalized;
+                }
+                draft.icon = icons_.Inspect(normalized, 128).icon;
+            }
+            else
+            {
+                AppInfo info = icons_.Inspect(normalized, 128);
+                draft.entry.resolvedPath = info.resolvedPath.empty()
+                    ? normalized : info.resolvedPath;
+                draft.entry.arguments = GetFileExtension(normalized) == L".lnk"
+                    ? std::wstring() : info.arguments;
+                draft.entry.name = info.name;
+                if (draft.entry.name.empty())
+                {
+                    draft.entry.name = FriendlyCollectionItemName(
+                        GetFileName(normalized), false);
+                }
+                draft.icon = std::move(info.icon);
+            }
+            customEntries.push_back(std::move(draft));
+        }
+    };
+
+    ui::Form form;
+    form.AddPage(UiText(L"合集"));
+    form.AddSection();
+    form.AddHeader(
+        [&]() -> IWICBitmapSource* { return headerGlyph.Get(); },
+        [&]() { return name.empty() ? std::wstring(UiText(L"新建合集")) : name; },
+        [&]() -> std::wstring
+        {
+            if (mode == 1)
+            {
+                return folderPath.empty()
+                    ? std::wstring(UiText(L"文件夹合集（未选择目录）"))
+                    : folderPath;
+            }
+            return std::wstring(UiText(L"自定义合集 · "))
+                + std::to_wstring(customEntries.size())
+                + UiText(L" 项");
+        },
+        48.0f);
+
+    form.AddSection(UiText(L"合集设置"));
+    ui::Form::Control& nameField = form.AddEdit(UiText(L"名称"), &name);
+    ui::Form::Control& typeChoice = form.AddChoice(
+        UiText(L"合集类型"), &mode,
+        {
+            UiText(L"自定义合集（多来源手动添加）"),
+            UiText(L"监控文件夹（自动同步目录变化）"),
+        });
+
+    ui::Form::Control* pathControl = nullptr;
+    pathControl = &form.AddEdit(
+        UiText(L"监控文件夹"), &folderPath, UiText(L"浏览…"),
+        [&]()
+        {
+            const std::wstring picked = PickFolder(UiText(L"选择文件夹"));
+            if (picked.empty())
+            {
+                return;
+            }
+            const std::wstring norm = NormalizeFolderPath(picked);
+            form.SetText(*pathControl, norm);
+            if (!userEditedName || name.empty())
+            {
+                const std::wstring leaf = GetFileName(norm);
+                if (!leaf.empty())
+                {
+                    form.SetText(nameField, leaf);
+                }
+            }
+            loadFolderPreview(norm);
+            form.Refresh();
+        });
+    pathControl->enabled = [&]() { return mode == 1; };
+
+    form.AddSection(
+        UiText(L"添加条目"),
+        UiText(L"自定义合集支持修改每项的名称与图标；如需自动同步整个目录，请在上方选择“监控文件夹”"));
+    form.AddAction(
+        UiText(L"添加文件"), UiText(L"添加文件…"),
+        [&]()
+        {
+            const std::vector<std::wstring> files = PickCollectionFiles();
+            if (!files.empty())
+            {
+                addDraftPaths(files);
+                form.Refresh();
+            }
+        }).enabled = [&]() { return mode == 0; };
+
+    form.AddSection(UiText(L"合集内容"));
+    ui::Form::Control& listCtrl = form.AddItemList(
+        UiText(L"暂无条目：可拖入文件到这里"),
+        [&]()
+        {
+            std::vector<ui::Form::ListItem> out;
+            const std::vector<DraftEntry>& src =
+                (mode == 1) ? folderPreviewEntries : customEntries;
+            out.reserve(src.size());
+            for (const DraftEntry& d : src)
+            {
+                ui::Form::ListItem li;
+                li.title = d.entry.name;
+                li.subtitle = cleanSubtitlePath(d.entry.path);
+                li.icon = AsBitmapSource(d.icon.Get());
+                out.push_back(std::move(li));
+            }
+            return out;
+        },
+        [&](size_t idx)
+        {
+            if (mode == 0 && idx < customEntries.size())
+            {
+                customEntries.erase(
+                    customEntries.begin() + static_cast<ptrdiff_t>(idx));
+            }
+        });
+    listCtrl.dynamicEmptyText = [&]() -> std::wstring
+    {
+        return mode == 1
+            ? std::wstring(UiText(L"暂无目录：可选择或拖入文件夹到这里"))
+            : std::wstring(UiText(L"暂无条目：可拖入文件到这里"));
+    };
+    listCtrl.dynamicEmptySubtext = [&]() -> std::wstring
+    {
+        return mode == 1
+            ? std::wstring(UiText(L"此模式自动监控整个文件夹内容并实时同步，不是批量导入"))
+            : std::wstring(UiText(L"支持程序、快捷方式、网址或文件，或点击上方「添加文件…」"));
+    };
+    listCtrl.dynamicDropFooter = [&]() -> std::wstring
+    {
+        return mode == 1
+            ? std::wstring(UiText(L"拖入其他文件夹可切换监控目录"))
+            : std::wstring(UiText(L"可继续拖入文件到这里添加"));
+    };
+    listCtrl.listEditable = [&]() { return mode == 0; };
+    listCtrl.editButtonText = UiText(L"编辑");
+    listCtrl.onListEdit = [&](size_t idx)
+    {
+        if (mode == 0 && idx < customEntries.size())
+        {
+            ShowEditCollectionEntryDialog(
+                form.Handle(),
+                customEntries[idx].entry,
+                customEntries[idx].icon,
+                customEntries[idx].iconDirty);
+        }
+    };
+
+    form.onDropFiles = [&](const std::vector<std::wstring>& dropped)
+    {
+        if (mode == 1)
+        {
+            std::wstring chosenDir;
+            std::wstring chosenLeaf;
+            for (const std::wstring& raw : dropped)
+            {
+                if (IsDirectoryPath(raw))
+                {
+                    chosenDir = NormalizeFolderPath(raw);
+                    break;
+                }
+                if (GetFileExtension(raw) == L".lnk")
+                {
+                    std::wstring resolved;
+                    std::wstring args;
+                    if (ResolveShortcut(raw, resolved, args)
+                        && IsDirectoryPath(resolved))
+                    {
+                        chosenDir = NormalizeFolderPath(resolved);
+                        chosenLeaf = GetFileStem(raw);
+                        break;
+                    }
+                }
+            }
+            if (!chosenDir.empty())
+            {
+                form.SetText(*pathControl, chosenDir);
+                if (!userEditedName || name.empty())
+                {
+                    const std::wstring label = !chosenLeaf.empty()
+                        ? chosenLeaf : GetFileName(chosenDir);
+                    if (!label.empty())
+                    {
+                        form.SetText(nameField, label);
+                    }
+                }
+                loadFolderPreview(chosenDir);
+            }
+        }
+        else
+        {
+            addDraftPaths(dropped);
+        }
+    };
+
+    constexpr int kBtnCreate = 1;
+    constexpr int kBtnCancel = 2;
+    constexpr int kBtnClear = 3;
+
+    form.AddButton(kBtnClear, UiText(L"清空列表"), ui::ButtonRole::Normal, true);
+    form.AddButton(kBtnCancel, UiText(L"取消"));
+    form.AddButton(kBtnCreate, UiText(L"创建合集"), ui::ButtonRole::Primary);
+
+    form.onChange = [&](ui::Form::Control& c)
+    {
+        if (&c == &nameField)
+        {
+            userEditedName = true;
+        }
+        else if (&c == &typeChoice)
+        {
+            if (mode == 1 && !folderPath.empty())
+            {
+                loadFolderPreview(NormalizeFolderPath(folderPath));
+            }
+            form.Refresh();
+        }
+        else if (&c == pathControl && mode == 1)
+        {
+            loadFolderPreview(NormalizeFolderPath(folderPath));
+            form.Refresh();
+        }
+    };
+    form.onClose = [&]() { closed = true; };
+    form.onButton = [&](int id)
+    {
+        if (id == kBtnCancel)
+        {
+            closed = true;
+            return;
+        }
+        if (id == kBtnClear)
+        {
+            if (mode == 0)
+            {
+                customEntries.clear();
+                form.Refresh();
+            }
+            return;
+        }
+        if (id == kBtnCreate)
+        {
+            if (mode == 1)
+            {
+                const std::wstring norm = NormalizeFolderPath(folderPath);
+                if (!IsDirectoryPath(norm))
+                {
+                    ShowAlert(UiText(L"请选择有效文件夹"),
+                              UiText(L"文件夹合集需要指定一个存在的本地目录。"),
+                              L"好", nullptr);
+                    return;
+                }
+                std::wstring finalName = name;
+                if (finalName.empty())
+                {
+                    finalName = GetFileName(norm);
+                }
+                AddFolderCollection(norm, finalName);
+                created = true;
+                closed = true;
+                return;
+            }
+
+            std::wstring finalName = name;
+            if (finalName.empty())
+            {
+                finalName = defaultName;
+            }
+
+            const std::wstring seed = L"custom_collection_"
+                + std::to_wstring(GetTickCount64()) + L"_" + finalName;
+            const std::wstring cacheDir = GetIconCacheDir();
+
+            auto item = std::make_unique<DockItem>();
+            item->kind = DockItemKind::Collection;
+            item->id = MakeStableId(seed);
+            item->name = finalName;
+            item->collectionIsFolder = false;
+            item->plate = DefaultCollectionPlate();
+            item->iconSource = CreateSystemDockGlyph(
+                icons_.Factory(), SystemDockGlyph::Collection);
+            item->scale = 1.0f;
+            item->scaleSpring.Reset(1.0f);
+            item->bounceSpring.Reset(0.0f);
+            item->bounceSpring.AddImpulse(-8.0f * dockScale_);
+
+            for (DraftEntry& draft : customEntries)
+            {
+                if (draft.icon)
+                {
+                    if (draft.iconDirty || draft.entry.iconFile.empty())
+                    {
+                        const std::wstring stamp = draft.iconDirty
+                            ? (L"_" + std::to_wstring(GetTickCount64()))
+                            : std::wstring();
+                        draft.entry.iconFile =
+                            MakeCollectionIconFile(draft.entry.path + stamp);
+                    }
+                    icons_.SaveToCache(
+                        draft.icon.Get(),
+                        cacheDir + L"\\" + draft.entry.iconFile);
+                }
+                item->collectionEntries.push_back(std::move(draft.entry));
+            }
+            RefreshCollectionPreview(*item, false);
+
+            auto transientBegin = std::find_if(
+                items_.begin(), items_.end(),
+                [](const std::unique_ptr<DockItem>& existing)
+                {
+                    return existing->kind == DockItemKind::RunningTransient;
+                });
+            items_.insert(transientBegin, std::move(item));
+            RebuildItemPointers();
+
+            SaveConfiguration();
+            UpdateSurfaceAndGeometry();
+            RepositionWindow();
+            WakeAnimation();
+
+            created = true;
+            closed = true;
+        }
+    };
+
+    ui::Form::Options options;
+    options.owner = window_.Handle();
+    options.instance = instance_;
+    options.title = UiText(L"添加合集");
+    options.width = 560.0f;
+    options.height = 580.0f;
+    options.navigation = ui::Navigation::None;
+    options.icon = AppIconHandle();
+    options.center = CurrentWorkArea();
+
+    if (!form.Create(options))
+    {
+        return false;
+    }
+
+    RunModal(form.Handle(), closed);
+    form.Destroy();
+    return created;
+}
+
+bool App::ShowEditCollectionEntryDialog(HWND parentOwner,
+                                        CollectionEntry& entry,
+                                        ComPtr<IWICBitmap>& icon,
+                                        bool& iconDirty)
+{
+    HWND owner = (parentOwner && IsWindow(parentOwner))
+        ? parentOwner : window_.Handle();
+    if (!owner)
+    {
+        return false;
+    }
+
+    std::wstring name = entry.name;
+    ComPtr<IWICBitmap> draftIcon = icon;
+    bool localIconDirty = false;
+    std::wstring iconLabel = draftIcon
+        ? std::wstring(UiText(L"当前图标"))
+        : std::wstring(UiText(L"默认图标"));
+    bool saved = false;
+    bool closed = false;
+
+    ui::Form form;
+    form.AddPage(UiText(L"编辑条目"));
+    form.AddSection();
+    form.AddHeader(
+        [&]() -> IWICBitmapSource* { return draftIcon.Get(); },
+        [&]() { return name.empty() ? entry.name : name; },
+        [&]() { return entry.path; },
+        44.0f);
+
+    form.AddSection(UiText(L"条目设置"));
+    form.AddEdit(UiText(L"名称"), &name);
+
+    ui::Form::Control* iconControl = nullptr;
+    iconControl = &form.AddEdit(
+        UiText(L"图标"), &iconLabel, UiText(L"浏览…"),
+        [&]()
+        {
+        const COMDLG_FILTERSPEC filters[] =
+        {
+            {L"图片或程序 (*.png; *.ico; *.jpg; *.jpeg; *.bmp; *.webp; *.gif; *.exe; *.lnk)",
+             L"*.png;*.ico;*.jpg;*.jpeg;*.bmp;*.webp;*.gif;*.exe;*.lnk"},
+            {L"图片或 ICO (*.png; *.ico; *.jpg; *.bmp)",
+             L"*.png;*.ico;*.jpg;*.jpeg;*.bmp;*.webp;*.gif"},
+            {L"所有文件 (*.*)", L"*.*"},
+        };
+        const std::wstring path = PickFile(
+            UiText(L"选择图标"), filters, ARRAYSIZE(filters));
+        if (path.empty())
+        {
+            return;
+        }
+
+        ComPtr<IWICBitmap> chosen;
+        const std::wstring ext = GetFileExtension(path);
+        if (EqualsIgnoreCase(ext, L".png")
+            || EqualsIgnoreCase(ext, L".ico")
+            || EqualsIgnoreCase(ext, L".jpg")
+            || EqualsIgnoreCase(ext, L".jpeg")
+            || EqualsIgnoreCase(ext, L".bmp")
+            || EqualsIgnoreCase(ext, L".webp")
+            || EqualsIgnoreCase(ext, L".gif"))
+        {
+            chosen = icons_.LoadImageFile(path, 256);
+        }
+        if (!chosen)
+        {
+            chosen = icons_.Inspect(path, 256).icon;
+        }
+
+        if (chosen)
+        {
+            draftIcon = std::move(chosen);
+            localIconDirty = true;
+            form.SetText(*iconControl, GetFileName(path));
+            form.Refresh();
+        }
+    });
+    iconControl->readOnly = true;
+    iconControl->secondaryButtonText = UiText(L"从图标库选择");
+    iconControl->onSecondaryButton = [&]()
+    {
+        ComPtr<IWICBitmap> chosen;
+        std::wstring label;
+        if (ShowIconLibraryPicker(form.Handle(), chosen, label) && chosen)
+        {
+            draftIcon = std::move(chosen);
+            localIconDirty = true;
+            form.SetText(*iconControl,
+                         std::wstring(UiText(L"图标库：")) + label);
+            form.Refresh();
+        }
+    };
+
+    constexpr int kBtnOk = 1;
+    constexpr int kBtnCancel = 2;
+    constexpr int kBtnResetIcon = 3;
+
+    form.AddButton(kBtnResetIcon, UiText(L"恢复默认图标"),
+                   ui::ButtonRole::Normal, true);
+    form.AddButton(kBtnCancel, UiText(L"取消"));
+    form.AddButton(kBtnOk, UiText(L"确定"), ui::ButtonRole::Primary);
+
+    form.onClose = [&]() { closed = true; };
+    form.onButton = [&](int id)
+    {
+        if (id == kBtnCancel)
+        {
+            closed = true;
+            return;
+        }
+        if (id == kBtnResetIcon)
+        {
+            draftIcon = icons_.Inspect(entry.path, 128).icon;
+            localIconDirty = true;
+            form.SetText(*iconControl, UiText(L"默认图标"));
+            form.Refresh();
+            return;
+        }
+        if (id == kBtnOk)
+        {
+            if (!name.empty())
+            {
+                entry.name = name;
+            }
+            if (localIconDirty)
+            {
+                icon = std::move(draftIcon);
+                iconDirty = true;
+            }
+            saved = true;
+            closed = true;
+        }
+    };
+
+    ui::Form::Options options;
+    options.owner = owner;
+    options.instance = instance_;
+    options.title = UiText(L"编辑合集条目");
+    options.width = 520.0f;
+    options.height = 300.0f;
+    options.navigation = ui::Navigation::None;
+    options.icon = AppIconHandle();
+    options.center = CurrentWorkArea();
+
+    if (!form.Create(options))
+    {
+        return false;
+    }
+
+    const bool hadParentEnabled =
+        (parentOwner && IsWindow(parentOwner))
+            ? (EnableWindow(parentOwner, FALSE) == FALSE)
+            : false;
+    RunModal(form.Handle(), closed);
+    if (parentOwner && IsWindow(parentOwner))
+    {
+        EnableWindow(parentOwner, hadParentEnabled ? TRUE : FALSE);
+        SetForegroundWindow(parentOwner);
+    }
+    form.Destroy();
+    return saved;
+}
+
+void App::AddFolderCollection(const std::wstring& folderPath,
+                              const std::wstring& customName,
+                              int insertIndex)
+{
+    const std::wstring normalized = NormalizeFolderPath(folderPath);
+    if (!IsDirectoryPath(normalized))
+    {
+        return;
+    }
+
+    for (const auto& existing : items_)
+    {
+        if (existing->kind == DockItemKind::Collection
+            && existing->collectionIsFolder
+            && EqualsIgnoreCase(existing->targetPath, normalized))
+        {
+            existing->bounceSpring.AddImpulse(-8.0f * dockScale_);
+            WakeAnimation();
+            return;
+        }
+    }
+
+    std::wstring label = customName;
+    if (label.empty())
+    {
+        label = GetFileName(normalized);
+        if (label.empty())
+        {
+            label = GetShellDisplayName(normalized);
+        }
+        if (label.empty())
+        {
+            label = normalized;
+        }
+    }
+
+    auto item = std::make_unique<DockItem>();
+    item->kind = DockItemKind::Collection;
+    item->id = MakeStableId(L"folder_collection:" + normalized);
+    item->name = label;
+    item->targetPath = normalized;
+    item->resolvedPath = normalized;
+    item->collectionIsFolder = true;
+    item->plate = DefaultCollectionPlate();
+    item->iconSource = CreateSystemDockGlyph(
+        icons_.Factory(), SystemDockGlyph::Collection);
+    item->scale = 1.0f;
+    item->scaleSpring.Reset(1.0f);
+    item->bounceSpring.Reset(0.0f);
+    item->bounceSpring.AddImpulse(-8.0f * dockScale_);
+    RefreshCollectionPreview(*item, true);
+
+    auto transientBegin = std::find_if(
+        items_.begin(), items_.end(),
+        [](const std::unique_ptr<DockItem>& existing)
+        {
+            return existing->kind == DockItemKind::RunningTransient;
+        });
+    const int maxInsert = static_cast<int>(
+        std::distance(items_.begin(), transientBegin));
+    auto insertPos = (insertIndex >= 0)
+        ? items_.begin() + std::clamp(insertIndex, 0, maxInsert)
+        : transientBegin;
+    items_.insert(insertPos, std::move(item));
+    RebuildItemPointers();
+
+    SaveConfiguration();
+    UpdateSurfaceAndGeometry();
+    RepositionWindow();
+    WakeAnimation();
+}
+
+void App::AddPathsToCollection(size_t collectionIndex,
+                               const std::vector<std::wstring>& paths)
+{
+    if (collectionIndex >= items_.size()
+        || items_[collectionIndex]->kind != DockItemKind::Collection
+        || items_[collectionIndex]->collectionIsFolder
+        || paths.empty())
+    {
+        return;
+    }
+
+    DockItem& collection = *items_[collectionIndex];
+    const std::wstring cacheDir = GetIconCacheDir();
+    bool addedAny = false;
+
+    for (const std::wstring& rawPath : paths)
+    {
+        if (rawPath.empty())
+        {
+            continue;
+        }
+
+        const bool isDir = IsDirectoryPath(rawPath);
+        const std::wstring normalized = isDir
+            ? NormalizeFolderPath(rawPath) : rawPath;
+
+        const bool duplicate = std::any_of(
+            collection.collectionEntries.begin(),
+            collection.collectionEntries.end(),
+            [&](const CollectionEntry& existing)
+            {
+                return EqualsIgnoreCase(existing.path, normalized);
+            });
+        if (duplicate)
+        {
+            continue;
+        }
+
+        CollectionEntry entry;
+        entry.path = normalized;
+
+        if (isDir)
+        {
+            entry.resolvedPath = normalized;
+            entry.name = GetFileName(normalized);
+            if (entry.name.empty())
+            {
+                entry.name = GetShellDisplayName(normalized);
+            }
+            if (entry.name.empty())
+            {
+                entry.name = normalized;
+            }
+            AppInfo info = icons_.Inspect(normalized, 128);
+            if (info.icon)
+            {
+                entry.iconFile = MakeCollectionIconFile(normalized);
+                icons_.SaveToCache(info.icon.Get(),
+                                   cacheDir + L"\\" + entry.iconFile);
+            }
+        }
+        else
+        {
+            AppInfo info = icons_.Inspect(normalized, 128);
+            entry.resolvedPath = info.resolvedPath.empty()
+                ? normalized : info.resolvedPath;
+            entry.arguments = GetFileExtension(normalized) == L".lnk"
+                ? std::wstring() : info.arguments;
+            entry.name = info.name;
+            if (entry.name.empty())
+            {
+                entry.name = FriendlyCollectionItemName(
+                    GetFileName(normalized), false);
+            }
+            if (info.icon)
+            {
+                entry.iconFile = MakeCollectionIconFile(normalized);
+                icons_.SaveToCache(info.icon.Get(),
+                                   cacheDir + L"\\" + entry.iconFile);
+            }
+        }
+
+        collection.collectionEntries.push_back(std::move(entry));
+        addedAny = true;
+    }
+
+    if (addedAny)
+    {
+        RefreshCollectionPreview(collection, false);
+        collection.bounceSpring.AddImpulse(-8.0f * dockScale_);
+        SaveConfiguration();
+        needsRender_ = true;
+        WakeAnimation();
+    }
+}
+
+void App::MovePinnedItemIntoCollection(size_t pinnedIndex,
+                                       size_t collectionIndex)
+{
+    if (pinnedIndex >= items_.size()
+        || collectionIndex >= items_.size()
+        || pinnedIndex == collectionIndex
+        || items_[pinnedIndex]->kind != DockItemKind::Pinned
+        || items_[collectionIndex]->kind != DockItemKind::Collection
+        || items_[collectionIndex]->collectionIsFolder)
+    {
+        return;
+    }
+
+    DockItem& pinned = *items_[pinnedIndex];
+    DockItem& collection = *items_[collectionIndex];
+    const std::wstring targetId = collection.id;
+
+    const std::wstring entryPath = !pinned.targetPath.empty()
+        ? pinned.targetPath : pinned.resolvedPath;
+    const bool duplicate = std::any_of(
+        collection.collectionEntries.begin(),
+        collection.collectionEntries.end(),
+        [&](const CollectionEntry& existing)
+        {
+            return EqualsIgnoreCase(existing.path, entryPath)
+                || (!pinned.resolvedPath.empty()
+                    && EqualsIgnoreCase(existing.resolvedPath,
+                                        pinned.resolvedPath));
+        });
+
+    if (!duplicate)
+    {
+        CollectionEntry entry;
+        entry.name = pinned.name;
+        entry.path = entryPath;
+        entry.resolvedPath = pinned.resolvedPath.empty()
+            ? entryPath : pinned.resolvedPath;
+        entry.arguments = pinned.arguments;
+        if (!pinned.iconFile.empty()
+            && FileExists(GetIconCacheDir() + L"\\" + pinned.iconFile))
+        {
+            entry.iconFile = pinned.iconFile;
+            pinned.iconFile.clear();
+        }
+        else if (pinned.iconSource)
+        {
+            entry.iconFile = MakeCollectionIconFile(entryPath);
+            icons_.SaveToCache(pinned.iconSource.Get(),
+                               GetIconCacheDir() + L"\\" + entry.iconFile);
+        }
+        collection.collectionEntries.push_back(std::move(entry));
+    }
+    else if (!pinned.iconFile.empty())
+    {
+        DeleteFileIfExists(GetIconCacheDir() + L"\\" + pinned.iconFile);
+        pinned.iconFile.clear();
+    }
+
+    items_.erase(items_.begin() + static_cast<ptrdiff_t>(pinnedIndex));
+    RebuildItemPointers();
+
+    for (auto& candidate : items_)
+    {
+        if (candidate->id == targetId)
+        {
+            RefreshCollectionPreview(*candidate, false);
+            candidate->bounceSpring.AddImpulse(-8.0f * dockScale_);
+            break;
+        }
+    }
+
+    SaveConfiguration();
+    UpdateSurfaceAndGeometry();
+    RepositionWindow();
+    WakeAnimation();
+}
+
+void App::RemoveEntryFromCollection(size_t collectionIndex, size_t entryIndex)
+{
+    if (collectionIndex >= items_.size()
+        || items_[collectionIndex]->kind != DockItemKind::Collection
+        || items_[collectionIndex]->collectionIsFolder)
+    {
+        return;
+    }
+
+    DockItem& collection = *items_[collectionIndex];
+    if (entryIndex >= collection.collectionEntries.size())
+    {
+        return;
+    }
+
+    const std::wstring iconFile = collection.collectionEntries[entryIndex].iconFile;
+    collection.collectionEntries.erase(
+        collection.collectionEntries.begin() + static_cast<ptrdiff_t>(entryIndex));
+
+    if (!iconFile.empty())
+    {
+        const bool stillReferenced = std::any_of(
+            collection.collectionEntries.begin(),
+            collection.collectionEntries.end(),
+            [&](const CollectionEntry& other)
+            {
+                return EqualsIgnoreCase(other.iconFile, iconFile);
+            });
+        if (!stillReferenced)
+        {
+            DeleteFileIfExists(GetIconCacheDir() + L"\\" + iconFile);
+        }
+    }
+
+    RefreshCollectionPreview(collection, false);
+    SaveConfiguration();
+    needsRender_ = true;
+    WakeAnimation();
+}
+
+void App::LaunchCollectionEntry(const CollectionEntry& entry)
+{
+    if (entry.path.empty())
+    {
+        return;
+    }
+
+    if (IsDirectoryPath(entry.path))
+    {
+        AppLauncher::Open(entry.path);
+        return;
+    }
+
+    const std::wstring& resolved = entry.resolvedPath.empty()
+        ? entry.path : entry.resolvedPath;
+    if (AppLauncher::IsPackagedApplicationPath(resolved))
+    {
+        const std::wstring appId = AppLauncher::ResolvePackagedAppId(resolved);
+        if (!appId.empty()
+            && AppLauncher::LaunchPackagedApp(appId, entry.arguments))
+        {
+            return;
+        }
+    }
+
+    if (!entry.arguments.empty())
+    {
+        AppLauncher::Launch(entry.path, entry.arguments);
+    }
+    else
+    {
+        AppLauncher::Open(entry.path);
+    }
+}
+
+void App::OpenCollectionMenu(size_t index)
+{
+    if (index >= items_.size()
+        || items_[index]->kind != DockItemKind::Collection)
+    {
+        return;
+    }
+
+    DockItem& item = *items_[index];
+    const std::wstring itemId = item.id;
+
+    if (GetTickCount64() - lastCollectionMenuClosedAt_ < 180
+        && lastCollectionMenuId_ == itemId)
+    {
+        return;
+    }
+
+    if (item.collectionIsFolder)
+    {
+        RefreshCollectionPreview(item, true);
+    }
+
+    std::vector<CollectionEntry> entries = item.collectionEntries;
+    const bool isFolder = item.collectionIsFolder;
+    const std::wstring folderPath = item.targetPath;
+
+    using ui::MenuItem;
+    std::vector<MenuItem> menu;
+    menu.push_back(MenuItem::Header(item.name));
+
+    const std::wstring cacheDir = GetIconCacheDir();
+    auto iconForEntry = [&](const CollectionEntry& entry) -> ComPtr<IWICBitmap>
+    {
+        if (!isFolder && !entry.iconFile.empty())
+        {
+            if (ComPtr<IWICBitmap> cached =
+                    icons_.LoadFromCache(cacheDir + L"\\" + entry.iconFile))
+            {
+                return cached;
+            }
+        }
+        return icons_.Inspect(entry.path, 48).icon;
+    };
+
+    if (entries.empty())
+    {
+        menu.push_back(MenuItem::Command(
+            kMenuCollectionItemBase,
+            UiText(isFolder ? L"文件夹为空" : L"合集为空（可拖入文件或图标）"),
+            false));
+    }
+    else
+    {
+        constexpr size_t kMaxDirectItems = 24;
+        const size_t directCount = (std::min)(entries.size(), kMaxDirectItems);
+        for (size_t i = 0; i < directCount; ++i)
+        {
+            MenuItem row = MenuItem::Command(
+                kMenuCollectionItemBase + static_cast<UINT>(i),
+                entries[i].name);
+            ComPtr<IWICBitmap> bmp = iconForEntry(entries[i]);
+            row.icon = AsBitmapSource(bmp.Get());
+            menu.push_back(std::move(row));
+        }
+
+        if (entries.size() > kMaxDirectItems)
+        {
+            std::vector<MenuItem> overflow;
+            const size_t overflowLimit =
+                (std::min)(entries.size(), static_cast<size_t>(100));
+            for (size_t i = kMaxDirectItems; i < overflowLimit; ++i)
+            {
+                MenuItem row = MenuItem::Command(
+                    kMenuCollectionItemBase + static_cast<UINT>(i),
+                    entries[i].name);
+                ComPtr<IWICBitmap> bmp = iconForEntry(entries[i]);
+                row.icon = AsBitmapSource(bmp.Get());
+                overflow.push_back(std::move(row));
+            }
+            menu.push_back(MenuItem::Submenu(
+                UiText(L"更多项目"), std::move(overflow)));
+        }
+    }
+
+    menu.push_back(MenuItem::Separator());
+    if (isFolder)
+    {
+        std::wstring openLabel = UiText(L"在资源管理器中打开");
+        if (entries.size() > 100)
+        {
+            openLabel = config_.settings.englishLanguage
+                ? L"Open in Explorer ("
+                    + std::to_wstring(entries.size() - 100) + L" more)..."
+                : L"在资源管理器中打开（还有 "
+                    + std::to_wstring(entries.size() - 100) + L" 项）…";
+        }
+        menu.push_back(MenuItem::Command(kMenuCollectionOpenFolder, openLabel));
+    }
+    else
+    {
+        menu.push_back(MenuItem::Command(
+            kMenuCollectionAddFiles, UiText(L"添加文件到合集…")));
+    }
+
+    const RECT iconRect = ItemScreenRect(item);
+    POINT anchor{};
+    ui::MenuOptions options;
+    options.largeIcons = true;
+    options.minWidth = 210;
+
+    switch (config_.settings.dockEdge)
+    {
+    case DockEdge::Top:
+        anchor.x = (iconRect.left + iconRect.right) / 2;
+        anchor.y = iconRect.bottom + 8;
+        options.alignCenterX = true;
+        break;
+    case DockEdge::Left:
+        anchor.x = iconRect.right + 8;
+        anchor.y = iconRect.top;
+        break;
+    case DockEdge::Right:
+        anchor.x = iconRect.left - 8;
+        anchor.y = iconRect.top;
+        options.alignRight = true;
+        break;
+    case DockEdge::Bottom:
+    default:
+        anchor.x = (iconRect.left + iconRect.right) / 2;
+        anchor.y = iconRect.top - 8;
+        options.alignCenterX = true;
+        options.alignBottom = true;
+        break;
+    }
+
+    const UINT cmd = RunMenu(menu, anchor, options);
+    lastCollectionMenuClosedAt_ = GetTickCount64();
+    lastCollectionMenuId_ = itemId;
+
+    if (cmd == 0)
+    {
+        return;
+    }
+
+    const int currentIndex = FindItemIndex(items_, itemId.c_str());
+    if (cmd == kMenuCollectionOpenFolder)
+    {
+        AppLauncher::Open(folderPath);
+    }
+    else if (cmd == kMenuCollectionAddFiles)
+    {
+        if (currentIndex >= 0)
+        {
+            const std::vector<std::wstring> picked = PickCollectionFiles();
+            const int resolvedIndex = FindItemIndex(items_, itemId.c_str());
+            if (resolvedIndex >= 0 && !picked.empty())
+            {
+                AddPathsToCollection(static_cast<size_t>(resolvedIndex), picked);
+            }
+        }
+    }
+    else if (cmd >= kMenuCollectionItemBase)
+    {
+        const size_t entryIndex = static_cast<size_t>(cmd - kMenuCollectionItemBase);
+        if (entryIndex < entries.size())
+        {
+            LaunchCollectionEntry(entries[entryIndex]);
+        }
+    }
+}
+
+void App::QuitApplication(size_t index)
+{
+    if (index >= items_.size() || IsBuiltInDockKind(items_[index]->kind))
+    {
+        return;
+    }
+
+    DockItem& item = *items_[index];
+    if (item.hasAttention)
+    {
+        ClearItemAttention(item);
+    }
+
+    std::vector<HWND> targetWindows;
+    targetWindows.reserve(item.windows.size() + 1);
+    for (const DockWindowEntry& entry : item.windows)
+    {
+        if (entry.hwnd && IsWindow(entry.hwnd))
+        {
+            targetWindows.push_back(entry.hwnd);
+        }
+    }
+    if (item.windowHandle && IsWindow(item.windowHandle)
+        && std::find(targetWindows.begin(), targetWindows.end(),
+                     item.windowHandle) == targetWindows.end())
+    {
+        targetWindows.push_back(item.windowHandle);
+    }
+
+    const std::wstring fallbackPath = !item.resolvedPath.empty()
+        ? item.resolvedPath : item.targetPath;
+    const std::wstring procName = !item.processName.empty()
+        ? item.processName : GetFileName(fallbackPath);
+
+    AppLauncher::QuitApplication(targetWindows, procName);
 }
 
 RECT App::ItemScreenRect(const DockItem& item) const
@@ -1975,6 +4313,7 @@ void App::UpdateSurfaceAndGeometry()
     for (auto& item : items_)
     {
         item->icon.Reset();
+        item->ResetCollectionBitmaps();
     }
 
     renderer_.SetPanelStyle(
@@ -2372,6 +4711,11 @@ void App::CheckFullscreen()
         SetFullscreenVisibilityTarget(0.0f);
         WakeAnimation();
     }
+
+    if (config_.settings.blockBottomTaskbar)
+    {
+        UpdateBottomTaskbarBlocking();
+    }
 }
 
 bool App::RefreshMonitors()
@@ -2511,6 +4855,7 @@ void App::SelectMonitor(int index)
     // Query the destination display before moving the window there.
     window_.SetDpi(DockWindow::QueryMonitorDpi(
         monitors_[static_cast<size_t>(index)].handle, window_.Handle()));
+    UpdateBottomTaskbarBlocking();
     RebuildMetrics();
     WakeAnimation();
 
@@ -2612,6 +4957,317 @@ void App::CheckDisplayChange()
             // Retry on the existing 1Hz monitor check, not each frame.
             RepositionWindow();
         }
+    }
+
+    if (config_.settings.blockBottomTaskbar)
+    {
+        UpdateBottomTaskbarBlocking();
+    }
+}
+
+void App::RestoreBottomTaskbar()
+{
+    trayPeekActive_ = false;
+    trayPeekHovered_ = false;
+    trayPeekLeaving_ = false;
+    trayHotzoneTracking_ = false;
+
+    for (HWND hwnd : hiddenTaskbars_)
+    {
+        if (hwnd && IsWindow(hwnd))
+        {
+            ShowWindow(hwnd, SW_SHOWNA);
+        }
+    }
+    hiddenTaskbars_.clear();
+
+    if (weEnabledTaskbarAutoHide_)
+    {
+        APPBARDATA abd{};
+        abd.cbSize = sizeof(abd);
+        abd.hWnd = FindWindowW(L"Shell_TrayWnd", nullptr);
+        if (abd.hWnd)
+        {
+            abd.lParam = static_cast<LPARAM>(originalTaskbarState_);
+            SHAppBarMessage(ABM_SETSTATE, &abd);
+        }
+        weEnabledTaskbarAutoHide_ = false;
+        if (!exitRequested_)
+        {
+            displayResyncPending_ = true;
+        }
+    }
+}
+
+void App::UpdateBottomTaskbarBlocking()
+{
+    if (!config_.settings.blockBottomTaskbar || exitRequested_)
+    {
+        RestoreBottomTaskbar();
+        return;
+    }
+
+    if (trayPeekActive_)
+    {
+        return;
+    }
+
+    HMONITOR targetMonitor = (monitorIndex_ >= 0
+        && monitorIndex_ < static_cast<int>(monitors_.size()))
+        ? monitors_[static_cast<size_t>(monitorIndex_)].handle
+        : MonitorFromWindow(window_.Handle(), MONITOR_DEFAULTTOPRIMARY);
+
+    if (!weEnabledTaskbarAutoHide_)
+    {
+        APPBARDATA abd{};
+        abd.cbSize = sizeof(abd);
+        abd.hWnd = FindWindowW(L"Shell_TrayWnd", nullptr);
+        if (abd.hWnd)
+        {
+            const UINT_PTR state = SHAppBarMessage(ABM_GETSTATE, &abd);
+            if ((state & ABS_AUTOHIDE) == 0)
+            {
+                originalTaskbarState_ = state;
+                abd.lParam = static_cast<LPARAM>(state | ABS_AUTOHIDE);
+                SHAppBarMessage(ABM_SETSTATE, &abd);
+                weEnabledTaskbarAutoHide_ = true;
+                displayResyncPending_ = true;
+            }
+        }
+    }
+
+    const std::vector<HWND> targets = FindBottomTaskbarsOnMonitor(targetMonitor);
+
+    for (HWND oldHwnd : hiddenTaskbars_)
+    {
+        if (std::find(targets.begin(), targets.end(), oldHwnd) == targets.end())
+        {
+            if (oldHwnd && IsWindow(oldHwnd))
+            {
+                ShowWindow(oldHwnd, SW_SHOWNA);
+            }
+        }
+    }
+
+    std::vector<HWND> nextHidden;
+    nextHidden.reserve(targets.size());
+    for (HWND hwnd : targets)
+    {
+        if (IsWindowVisible(hwnd))
+        {
+            ShowWindow(hwnd, SW_HIDE);
+        }
+        nextHidden.push_back(hwnd);
+    }
+    hiddenTaskbars_ = std::move(nextHidden);
+}
+
+void App::BeginSystemTrayPeek(bool focusTray)
+{
+    if (!config_.settings.blockBottomTaskbar)
+    {
+        if (focusTray)
+        {
+            SendWinKeyCombo('B');
+        }
+        return;
+    }
+
+    HMONITOR targetMonitor = (monitorIndex_ >= 0
+        && monitorIndex_ < static_cast<int>(monitors_.size()))
+        ? monitors_[static_cast<size_t>(monitorIndex_)].handle
+        : MonitorFromWindow(window_.Handle(), MONITOR_DEFAULTTOPRIMARY);
+
+    if (hiddenTaskbars_.empty())
+    {
+        hiddenTaskbars_ = FindBottomTaskbarsOnMonitor(targetMonitor);
+    }
+
+    trayPeekActive_ = true;
+    trayPeekHovered_ = false;
+    trayPeekLeaving_ = false;
+    trayPeekStartedAt_ = std::chrono::steady_clock::now();
+    trayHotzoneTracking_ = false;
+
+    for (HWND hwnd : hiddenTaskbars_)
+    {
+        if (hwnd && IsWindow(hwnd))
+        {
+            ShowWindow(hwnd, SW_SHOWNA);
+            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+
+    if (focusTray)
+    {
+        SendWinKeyCombo('B');
+    }
+
+    if (config_.settings.dockEdge == DockEdge::Bottom && !fullscreenActive_)
+    {
+        autoHideHidePending_ = false;
+        SetFullscreenVisibilityTarget(0.0f);
+        WakeAnimation();
+    }
+}
+
+void App::EndSystemTrayPeek()
+{
+    if (!trayPeekActive_)
+    {
+        return;
+    }
+
+    trayPeekActive_ = false;
+    trayPeekHovered_ = false;
+    trayPeekLeaving_ = false;
+    UpdateBottomTaskbarBlocking();
+
+    if (config_.settings.dockEdge == DockEdge::Bottom
+        && !fullscreenActive_ && !config_.settings.autoHide)
+    {
+        SetFullscreenVisibilityTarget(1.0f);
+        WakeAnimation();
+    }
+}
+
+void App::ToggleSystemTrayPeek()
+{
+    if (trayPeekActive_)
+    {
+        EndSystemTrayPeek();
+    }
+    else
+    {
+        BeginSystemTrayPeek(true);
+    }
+}
+
+void App::UpdateSystemTrayPeek()
+{
+    const RECT monitorRect = monitorIndex_ >= 0
+            && monitorIndex_ < static_cast<int>(monitors_.size())
+        ? monitors_[static_cast<size_t>(monitorIndex_)].rect
+        : RECT{0, 0, GetSystemMetrics(SM_CXSCREEN),
+               GetSystemMetrics(SM_CYSCREEN)};
+
+    POINT cursor{};
+    if (!GetCursorPos(&cursor))
+    {
+        return;
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+
+    if (!trayPeekActive_)
+    {
+        if (config_.settings.blockBottomTaskbar
+            && config_.settings.trayCornerHotzone
+            && !fullscreenActive_ && !modal_ && !settingsWindowOpen_
+            && !launcher_.Visible())
+        {
+            const bool mouseButtonDown =
+                (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0
+                || (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+            const LONG hotW = (std::max)(12L, static_cast<LONG>(
+                std::lround(24.0f * dpiScale_)));
+            const LONG hotH = (std::max)(4L, static_cast<LONG>(
+                std::lround(8.0f * dpiScale_)));
+            const bool inHotzone = !mouseButtonDown
+                && cursor.x >= monitorRect.right - hotW
+                && cursor.x <= monitorRect.right
+                && cursor.y >= monitorRect.bottom - hotH
+                && cursor.y <= monitorRect.bottom;
+
+            if (inHotzone)
+            {
+                if (!trayHotzoneTracking_)
+                {
+                    trayHotzoneTracking_ = true;
+                    trayHotzoneSince_ = now;
+                }
+                else if (std::chrono::duration_cast<std::chrono::milliseconds>(
+                             now - trayHotzoneSince_).count() >= 220)
+                {
+                    trayHotzoneTracking_ = false;
+                    BeginSystemTrayPeek(true);
+                }
+            }
+            else
+            {
+                trayHotzoneTracking_ = false;
+            }
+        }
+        else
+        {
+            trayHotzoneTracking_ = false;
+        }
+        return;
+    }
+
+    if (!config_.settings.blockBottomTaskbar || exitRequested_)
+    {
+        EndSystemTrayPeek();
+        return;
+    }
+
+    bool overTaskbar = PtInRect(&monitorRect, cursor) != FALSE
+        && cursor.y >= monitorRect.bottom
+            - static_cast<LONG>(std::lround(68.0f * dpiScale_));
+    if (!overTaskbar)
+    {
+        for (HWND hwnd : hiddenTaskbars_)
+        {
+            if (hwnd && IsWindow(hwnd) && IsWindowVisible(hwnd))
+            {
+                RECT rc{};
+                if (GetWindowRect(hwnd, &rc) && PtInRect(&rc, cursor))
+                {
+                    overTaskbar = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (overTaskbar)
+    {
+        trayPeekHovered_ = true;
+        trayPeekLeaving_ = false;
+        return;
+    }
+
+    if (IsSystemTrayPopupOpen())
+    {
+        trayPeekLeaving_ = false;
+        return;
+    }
+
+    const HWND fg = GetForegroundWindow();
+    const bool fgIsShell = IsTrayShellWindowClass(fg);
+    const auto sinceStartMs =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            now - trayPeekStartedAt_).count();
+
+    if (!trayPeekHovered_ && fgIsShell && sinceStartMs < 2500)
+    {
+        trayPeekLeaving_ = false;
+        return;
+    }
+
+    if (!trayPeekLeaving_)
+    {
+        trayPeekLeaving_ = true;
+        trayPeekLeaveSince_ = now;
+        return;
+    }
+
+    const int rehideDelayMs = fgIsShell ? 900 : 450;
+    if (std::chrono::duration_cast<std::chrono::milliseconds>(
+            now - trayPeekLeaveSince_).count() >= rehideDelayMs)
+    {
+        EndSystemTrayPeek();
     }
 }
 
@@ -2727,6 +5383,8 @@ void App::Tick(double dt)
     bool moving = hoverPresence_ != wanted
         || std::fabs(dragLift_ - wantedLift) > 0.001f;
 
+    const float bounceDir = metrics_.anchorIconsAtTop ? 1.0f : -1.0f;
+
     for (auto& item : items_)
     {
         if (config_.settings.panelMode == PanelMode::Static)
@@ -2736,38 +5394,84 @@ void App::Tick(double dt)
             item->bounceSpring.Reset(0.0f);
             item->scale = 1.0f;
             item->bounceOffset = 0.0f;
-            continue;
         }
-
-        item->scaleSpring.Update(dt, kScaleSpring);
-        item->scale = ClampF(item->scaleSpring.value,
-                             0.5f, metrics_.magnification + 0.1f);
-
-        if (item->launching)
+        else
         {
-            item->launchElapsed += dt;
-            item->bounceTimer -= static_cast<float>(dt);
+            item->scaleSpring.Update(dt, kScaleSpring);
+            item->scale = ClampF(item->scaleSpring.value,
+                                 0.5f, metrics_.magnification + 0.1f);
 
-            if (item->bounceTimer <= 0.0f)
+            if (item->launching)
             {
-                item->bounceSpring.AddImpulse(-kBounce.impulse * dockScale_);
-                item->bounceTimer = kBounce.interval;
+                item->launchElapsed += dt;
+                item->bounceTimer -= static_cast<float>(dt);
+
+                if (item->bounceTimer <= 0.0f)
+                {
+                    item->bounceSpring.AddImpulse(-kBounce.impulse * dockScale_);
+                    item->bounceTimer = kBounce.interval;
+                }
+
+                if (item->launchElapsed > static_cast<double>(kBounce.timeout))
+                {
+                    item->launching = false;
+                }
             }
 
-            if (item->launchElapsed > static_cast<double>(kBounce.timeout))
+            item->bounceSpring.Update(dt, kBounce.spring);
+            item->bounceOffset = item->bounceSpring.value;
+
+            if (item->launching
+                || !item->scaleSpring.Settled(kScaleSpring)
+                || !item->bounceSpring.Settled(kBounce.spring))
             {
-                item->launching = false;
+                moving = true;
             }
         }
 
-        item->bounceSpring.Update(dt, kBounce.spring);
-        item->bounceOffset = item->bounceSpring.value;
-
-        if (item->launching
-            || !item->scaleSpring.Settled(kScaleSpring)
-            || !item->bounceSpring.Settled(kBounce.spring))
+        if (item->attentionBounceActive)
         {
+            if (item->launching)
+            {
+                item->attentionBounceActive = false;
+                item->attentionBounceElapsed = 0.0;
+            }
+            else
+            {
+                item->attentionBounceElapsed += dt;
+                if (item->attentionBounceElapsed >= kAttentionBounceDuration)
+                {
+                    item->attentionBounceActive = false;
+                    item->attentionBounceElapsed = 0.0;
+                }
+                else
+                {
+                    item->bounceOffset = bounceDir
+                        * AttentionBounceHeight(item->attentionBounceElapsed)
+                        * dockScale_;
+                }
+                moving = true;
+            }
+        }
+
+        const float badgeTarget =
+            (item->hasAttention && config_.settings.notifyAttention) ? 1.0f : 0.0f;
+        if (std::fabs(item->attentionBadgePresence - badgeTarget) > 0.005f)
+        {
+            const float speed =
+                badgeTarget > item->attentionBadgePresence ? 9.0f : 11.0f;
+            item->attentionBadgePresence = badgeTarget
+                + (item->attentionBadgePresence - badgeTarget)
+                  * static_cast<float>(std::exp(-dt * speed));
+            if (std::fabs(item->attentionBadgePresence - badgeTarget) <= 0.005f)
+            {
+                item->attentionBadgePresence = badgeTarget;
+            }
             moving = true;
+        }
+        else
+        {
+            item->attentionBadgePresence = badgeTarget;
         }
     }
 
@@ -2814,7 +5518,7 @@ void App::Tick(double dt)
 
         for (int i = 0; i < static_cast<int>(items_.size()); ++i)
         {
-            if (items_[static_cast<size_t>(i)]->kind != DockItemKind::Pinned)
+            if (!IsPersistentDockKind(items_[static_cast<size_t>(i)]->kind))
             {
                 continue;
             }
@@ -2833,7 +5537,41 @@ void App::Tick(double dt)
         }
 
         int target = from;
-        if (firstPinned >= 0 && pinnedCount > 0)
+        dragCollectionTargetIndex_ = -1;
+
+        const bool canDropIntoCollection = draggingIndex_ >= 0
+            && (externalDragActive_
+                || items_[static_cast<size_t>(from)]->kind == DockItemKind::Pinned)
+            && HitTest(mousePhysicalX_, mousePhysicalY_);
+        if (canDropIntoCollection)
+        {
+            for (int i = 0; i < static_cast<int>(items_.size()); ++i)
+            {
+                if (i == from)
+                {
+                    continue;
+                }
+                const DockItem& candidate = *items_[static_cast<size_t>(i)];
+                if (candidate.kind != DockItemKind::Collection
+                    || candidate.collectionIsFolder)
+                {
+                    continue;
+                }
+                if (mouseX_ >= candidate.x + candidate.size * 0.12f
+                    && mouseX_ <= candidate.x + candidate.size * 0.88f)
+                {
+                    dragCollectionTargetIndex_ = i;
+                    break;
+                }
+            }
+        }
+
+        if (dragCollectionTargetIndex_ >= 0)
+        {
+            target = from;
+            dragVisualTargetIndex_ = from;
+        }
+        else if (firstPinned >= 0 && pinnedCount > 0)
         {
             target = firstPinned + beforePointer;
             target = std::clamp(
@@ -2860,7 +5598,8 @@ void App::Tick(double dt)
         }
 
         const int visualTarget = dragVisualTargetIndex_;
-        if (visualTarget >= 0
+        if (dragCollectionTargetIndex_ < 0
+            && visualTarget >= 0
             && visualTarget != from
             && dragPlaceholderAmount_ > 0.001f)
         {
@@ -2886,6 +5625,10 @@ void App::Tick(double dt)
                 }
             }
         }
+    }
+    else
+    {
+        dragCollectionTargetIndex_ = -1;
     }
 
     int tooltipIndex = -1;
@@ -3293,12 +6036,201 @@ void App::Render()
         const float iconFill = plateOn
             ? ClampF(own.iconScale > 0.0f ? own.iconScale : backdrop.iconScale,
                      0.4f, 1.5f)
-            : 1.0f;
+            : (item->kind == DockItemKind::TrashWidget ? 0.85f : 1.0f);
 
         // Clip against the plate, independent of the artwork's fill ratio.
         // The artwork itself stays unmasked so shrinking it does not shrink
         // the clipping boundary along with it.
         const float baseRadius = backdrop.cornerRadius * dockScale_;
+
+        if (item->kind == DockItemKind::ClockWidget)
+        {
+            const float size = item->size;
+            const float bottom = item->baselineBottom + item->bounceOffset;
+            const D2D1_RECT_F plate = D2D1::RectF(
+                item->centerX - size * 0.5f,
+                bottom - size,
+                item->centerX + size * 0.5f,
+                bottom);
+
+            const float plateOpacity = ClampF(
+                own.opacity >= 0.0f ? own.opacity : backdrop.opacity,
+                0.0f, 1.0f);
+            const D2D1_COLOR_F top = plateColor(own.top, kDefaultPlateTop);
+            const D2D1_COLOR_F bottomColor = own.customBottom
+                ? plateColor(own.bottom, DerivedPlateBottom(top))
+                : DerivedPlateBottom(top);
+
+            if (plateOn)
+            {
+                renderer_.DrawIconBackdrop(
+                    plate,
+                    baseRadius * item->scale,
+                    plateOpacity,
+                    true,
+                    top,
+                    bottomColor);
+            }
+
+            const float clockFill = ClampF(
+                own.iconScale > 0.0f ? own.iconScale : 1.0f,
+                0.5f, 1.5f);
+            const float faceSize = size * clockFill;
+            const float faceTop = plate.top + (size - faceSize) * 0.5f;
+            const D2D1_RECT_F faceRect = D2D1::RectF(
+                item->centerX - faceSize * 0.5f,
+                faceTop,
+                item->centerX + faceSize * 0.5f,
+                faceTop + faceSize);
+
+            const float topLuma =
+                0.2126f * top.r + 0.7152f * top.g + 0.0722f * top.b;
+            const float botLuma =
+                0.2126f * bottomColor.r + 0.7152f * bottomColor.g
+                + 0.0722f * bottomColor.b;
+            const bool lightPlate =
+                (0.5f * (topLuma + botLuma) > 0.58f) && (plateOpacity >= 0.35f);
+
+            const bool clipped = plateOn && renderer_.PushRoundedClip(
+                D2D1::RoundedRect(plate, baseRadius * item->scale,
+                                  baseRadius * item->scale));
+            renderer_.DrawClockIcon(
+                faceRect,
+                clockHour_,
+                clockMinute_,
+                config_.settings.clockAnalog,
+                plateOn,
+                lightPlate);
+            if (clipped)
+            {
+                renderer_.PopClip();
+            }
+
+            if (plateOn)
+            {
+                renderer_.DrawPlateRim(
+                    plate,
+                    baseRadius * item->scale,
+                    own.strokeOpacity >= 0.0f
+                        ? own.strokeOpacity
+                        : backdrop.strokeOpacity,
+                    config_.settings.backdrop.strokeWidth
+                        * dockScale_ * item->scale,
+                    [&]()
+                    {
+                        float r = 1.0f, g = 1.0f, b = 1.0f, a = 1.0f;
+                        if (ParseHexColor(own.strokeColor, r, g, b, a))
+                        {
+                            return D2D1::ColorF(r, g, b, a);
+                        }
+                        return D2D1::ColorF(1, 1, 1, 1);
+                    }());
+            }
+            continue;
+        }
+
+        if (item->kind == DockItemKind::Collection)
+        {
+            const float size = item->size;
+            const float bottom = item->baselineBottom + item->bounceOffset;
+            const D2D1_RECT_F plate = D2D1::RectF(
+                item->centerX - size * 0.5f,
+                bottom - size,
+                item->centerX + size * 0.5f,
+                bottom);
+
+            const float plateOpacity = ClampF(
+                own.opacity >= 0.0f ? own.opacity : backdrop.opacity,
+                0.0f, 1.0f);
+            const D2D1_COLOR_F top = plateColor(own.top, kDefaultPlateTop);
+            const D2D1_COLOR_F bottomColor = own.customBottom
+                ? plateColor(own.bottom, DerivedPlateBottom(top))
+                : DerivedPlateBottom(top);
+
+            if (plateOn)
+            {
+                renderer_.DrawIconBackdrop(
+                    plate,
+                    baseRadius * item->scale,
+                    plateOpacity,
+                    true,
+                    top,
+                    bottomColor);
+            }
+
+            const float gridFill = ClampF(
+                own.iconScale > 0.0f ? own.iconScale : 1.0f,
+                0.5f, 1.5f);
+            const unsigned int miniSize = (std::max)(
+                32u,
+                static_cast<unsigned int>(std::ceil(displaySize * 0.44f)));
+            item->EnsureCollectionBitmaps(
+                renderer_.Target(), renderer_.Wic(), miniSize);
+
+            ID2D1Bitmap* bitmaps[4] =
+            {
+                item->collectionPreviewBitmaps[0].Get(),
+                item->collectionPreviewBitmaps[1].Get(),
+                item->collectionPreviewBitmaps[2].Get(),
+                item->collectionPreviewBitmaps[3].Get(),
+            };
+
+            const float gridSize = size * gridFill;
+            const float gridTop = plate.top + (size - gridSize) * 0.5f;
+            const D2D1_RECT_F gridRect = D2D1::RectF(
+                item->centerX - gridSize * 0.5f,
+                gridTop,
+                item->centerX + gridSize * 0.5f,
+                gridTop + gridSize);
+
+            const float topLuma =
+                0.2126f * top.r + 0.7152f * top.g + 0.0722f * top.b;
+            const float botLuma =
+                0.2126f * bottomColor.r + 0.7152f * bottomColor.g
+                + 0.0722f * bottomColor.b;
+            const bool lightPlate = plateOn
+                ? ((0.5f * (topLuma + botLuma) > 0.58f) && (plateOpacity >= 0.35f))
+                : false;
+
+            const bool clipped = plateOn && renderer_.PushRoundedClip(
+                D2D1::RoundedRect(plate, baseRadius * item->scale,
+                                  baseRadius * item->scale));
+            renderer_.DrawCollectionIcon(gridRect, bitmaps, lightPlate);
+            if (clipped)
+            {
+                renderer_.PopClip();
+            }
+
+            if (plateOn)
+            {
+                renderer_.DrawPlateRim(
+                    plate,
+                    baseRadius * item->scale,
+                    own.strokeOpacity >= 0.0f
+                        ? own.strokeOpacity
+                        : backdrop.strokeOpacity,
+                    config_.settings.backdrop.strokeWidth
+                        * dockScale_ * item->scale,
+                    [&]()
+                    {
+                        float r = 1.0f, g = 1.0f, b = 1.0f, a = 1.0f;
+                        if (ParseHexColor(own.strokeColor, r, g, b, a))
+                        {
+                            return D2D1::ColorF(r, g, b, a);
+                        }
+                        return D2D1::ColorF(1, 1, 1, 1);
+                    }());
+            }
+
+            if (dragCollectionTargetIndex_ >= 0
+                && static_cast<size_t>(dragCollectionTargetIndex_) < items_.size()
+                && items_[static_cast<size_t>(dragCollectionTargetIndex_)].get() == item.get())
+            {
+                renderer_.DrawDropTargetRing(
+                    plate, baseRadius * item->scale, dockScale_);
+            }
+            continue;
+        }
 
         if (!item->EnsureIconBitmap(renderer_.Target(), renderer_.Wic(),
                                     displaySize, 0.0f, iconFill))
@@ -3375,6 +6307,12 @@ void App::Render()
                                        }
                                        return D2D1::ColorF(1, 1, 1, 1);
                                    }());
+        }
+
+        if (item->attentionBadgePresence > 0.005f)
+        {
+            renderer_.DrawAttentionBadge(
+                plate, dockScale_, item->attentionBadgePresence);
         }
     }
 
@@ -3692,6 +6630,19 @@ void App::Render()
 
 void App::PollProcesses()
 {
+    RefreshClock();
+    RefreshTrash();
+    for (auto& item : items_)
+    {
+        if (item->kind == DockItemKind::Collection && item->collectionIsFolder)
+        {
+            const ULONGLONG stamp = FolderWriteStamp(item->targetPath);
+            if (stamp != 0 && stamp != item->collectionFolderStamp)
+            {
+                RefreshCollectionPreview(*item, true);
+            }
+        }
+    }
     RefreshRunningApplications();
 
     std::vector<DockItem*> pinned;
@@ -3754,10 +6705,36 @@ void App::PollProcesses()
             item.launching = false;
         }
 
+        if (!isRunning && item.hasAttention)
+        {
+            ClearItemAttention(item);
+        }
+
         if (isRunning != item.running)
         {
             item.running = isRunning;
             needsRender_ = true;
+        }
+    }
+
+    HWND foreground = GetForegroundWindow();
+    DockItem* activeItem = foreground ? FindItemForWindow(foreground) : nullptr;
+    for (auto& item : items_)
+    {
+        if (!item->hasAttention)
+        {
+            continue;
+        }
+
+        const bool anyWindowActive = item.get() == activeItem
+            || std::any_of(item->windows.begin(), item->windows.end(),
+                           [](const DockWindowEntry& entry)
+                           {
+                               return entry.active;
+                           });
+        if (anyWindowActive)
+        {
+            ClearItemAttention(*item);
         }
     }
 }
@@ -4214,6 +7191,8 @@ void App::CheckPointer()
         return;
     }
 
+    UpdateSystemTrayPeek();
+
     const RECT bounds = window_.GetBounds();
     const float physicalX = static_cast<float>(cursor.x - bounds.left);
     const float physicalY = static_cast<float>(cursor.y - bounds.top);
@@ -4261,7 +7240,13 @@ void App::CheckPointer()
         const float previousTarget = fullscreenVisibility_.target;
         const auto now = std::chrono::steady_clock::now();
 
-        if (settingsWindowOpen_ || launcher_.Visible())
+        if (trayPeekActive_ && config_.settings.dockEdge == DockEdge::Bottom)
+        {
+            autoHideHidePending_ = false;
+            SetFullscreenVisibilityTarget(0.0f);
+        }
+        else if (settingsWindowOpen_ || launcher_.Visible()
+            || (config_.settings.autoHide && now < attentionPeekUntil_))
         {
             autoHideHidePending_ = false;
             SetFullscreenVisibilityTarget(1.0f);
@@ -4615,8 +7600,8 @@ void App::OnMouseMove(float x, float y)
 
         if (dx * dx + dy * dy >= threshold * threshold
             && pressedIndex_ < static_cast<int>(items_.size())
-            && items_[static_cast<size_t>(pressedIndex_)]->kind
-                == DockItemKind::Pinned)
+            && IsPersistentDockKind(
+                items_[static_cast<size_t>(pressedIndex_)]->kind))
         {
             draggingIndex_ = pressedIndex_;
             pressedIndex_ = -1;
@@ -4661,6 +7646,11 @@ void App::OnPreviewWindowActivated(int row)
 
     const HWND target =
         (*item)->windows[static_cast<size_t>(row)].hwnd;
+
+    if ((*item)->hasAttention)
+    {
+        ClearItemAttention(**item);
+    }
 
     // Close the menu state first so the preview popup cannot immediately
     // reappear on the next render while the activation request is in flight.
@@ -4829,9 +7819,25 @@ void App::FinishIconDrag(float x, float y)
 {
     const int from = draggingIndex_;
     if (from < 0 || from >= static_cast<int>(items_.size())
-        || items_[static_cast<size_t>(from)]->kind
-            != DockItemKind::Pinned)
+        || !IsPersistentDockKind(items_[static_cast<size_t>(from)]->kind))
     {
+        dragCollectionTargetIndex_ = -1;
+        return;
+    }
+
+    const int dropCollection = dragCollectionTargetIndex_;
+    dragCollectionTargetIndex_ = -1;
+
+    if (dropCollection >= 0
+        && dropCollection < static_cast<int>(items_.size())
+        && dropCollection != from
+        && items_[static_cast<size_t>(from)]->kind == DockItemKind::Pinned
+        && items_[static_cast<size_t>(dropCollection)]->kind == DockItemKind::Collection
+        && !items_[static_cast<size_t>(dropCollection)]->collectionIsFolder)
+    {
+        MovePinnedItemIntoCollection(
+            static_cast<size_t>(from),
+            static_cast<size_t>(dropCollection));
         return;
     }
 
@@ -4863,7 +7869,7 @@ void App::FinishIconDrag(float x, float y)
 
     for (int i = 0; i < static_cast<int>(items_.size()); ++i)
     {
-        if (items_[static_cast<size_t>(i)]->kind != DockItemKind::Pinned)
+        if (!IsPersistentDockKind(items_[static_cast<size_t>(i)]->kind))
         {
             continue;
         }
@@ -4901,6 +7907,240 @@ void App::FinishIconDrag(float x, float y)
     RebuildItemPointers();
     SaveConfiguration();
     UpdateSurfaceAndGeometry();
+}
+
+DockItem* App::FindItemForWindow(HWND hwnd) const
+{
+    if (!hwnd || hwnd == window_.Handle() || !IsWindow(hwnd))
+    {
+        return nullptr;
+    }
+
+    HWND root = GetAncestor(hwnd, GA_ROOTOWNER);
+    if (!root)
+    {
+        root = hwnd;
+    }
+
+    auto eligible = [](const DockItem& item)
+    {
+        return !IsBuiltInDockKind(item.kind)
+            && item.kind != DockItemKind::Collection;
+    };
+
+    // Pass 1: exact HWND match against tracked taskbar windows.
+    for (const auto& item : items_)
+    {
+        if (!eligible(*item))
+        {
+            continue;
+        }
+
+        if (item->windowHandle == hwnd || item->windowHandle == root)
+        {
+            return item.get();
+        }
+
+        for (const DockWindowEntry& entry : item->windows)
+        {
+            if (entry.hwnd == hwnd || entry.hwnd == root)
+            {
+                return item.get();
+            }
+        }
+    }
+
+    // Pass 2: packaged/UWP AUMID match.
+    const std::wstring aumid = ApplicationUserModelIdFromWindow(root);
+    if (!aumid.empty())
+    {
+        for (const auto& item : items_)
+        {
+            if (!eligible(*item))
+            {
+                continue;
+            }
+
+            if ((!item->appUserModelId.empty()
+                    && EqualsIgnoreCase(item->appUserModelId, aumid))
+                || (!item->runtimeAppUserModelId.empty()
+                    && EqualsIgnoreCase(item->runtimeAppUserModelId, aumid)))
+            {
+                return item.get();
+            }
+        }
+    }
+
+    // Pass 3: exact executable path match.
+    const std::wstring path = WindowProcessPath(root);
+    if (!path.empty())
+    {
+        for (const auto& item : items_)
+        {
+            if (!eligible(*item))
+            {
+                continue;
+            }
+
+            if (EqualsIgnoreCase(item->resolvedPath, path)
+                || EqualsIgnoreCase(item->targetPath, path))
+            {
+                return item.get();
+            }
+        }
+    }
+
+    // Pass 4: process name match (excluding shared shell hosts).
+    const std::wstring procName = path.empty()
+        ? std::wstring() : GetFileName(path);
+    if (!procName.empty()
+        && !EqualsIgnoreCase(procName, L"ApplicationFrameHost.exe")
+        && !EqualsIgnoreCase(procName, L"explorer.exe"))
+    {
+        for (const auto& item : items_)
+        {
+            if (!eligible(*item))
+            {
+                continue;
+            }
+
+            if (!item->processName.empty()
+                && EqualsIgnoreCase(item->processName, procName))
+            {
+                return item.get();
+            }
+        }
+    }
+
+    // Pass 5: launcher-wrapped apps (e.g. DingtalkLauncher.exe spawning
+    // main\current\DingTalk.exe inside the same install folder).
+    if (!path.empty())
+    {
+        for (const auto& item : items_)
+        {
+            if (item->kind != DockItemKind::Pinned)
+            {
+                continue;
+            }
+
+            const std::wstring& pinnedExe = !item->resolvedPath.empty()
+                ? item->resolvedPath : item->targetPath;
+            const std::wstring folder = GetParentDirectory(pinnedExe);
+            if (IsSpecificAppFolder(folder)
+                && StartsWithIgnoreCase(path, folder))
+            {
+                return item.get();
+            }
+        }
+    }
+
+    return nullptr;
+}
+
+void App::ClearItemAttention(DockItem& item)
+{
+    const bool changed = item.hasAttention;
+    item.hasAttention = false;
+
+    if (changed || item.attentionBadgePresence > 0.0f)
+    {
+        needsRender_ = true;
+        WakeAnimation();
+    }
+}
+
+void App::OnWindowFlashed(HWND hwnd)
+{
+    if (!config_.settings.notifyAttention || !hwnd || hwnd == window_.Handle())
+    {
+        return;
+    }
+
+    HWND root = GetAncestor(hwnd, GA_ROOTOWNER);
+    if (!root)
+    {
+        root = hwnd;
+    }
+
+    if (HWND fg = GetForegroundWindow())
+    {
+        HWND fgRoot = GetAncestor(fg, GA_ROOTOWNER);
+        if (!fgRoot)
+        {
+            fgRoot = fg;
+        }
+        if (fg == hwnd || fg == root || fgRoot == root)
+        {
+            return;
+        }
+    }
+
+    DockItem* item = FindItemForWindow(hwnd);
+    if (!item)
+    {
+        RefreshRunningApplications();
+        item = FindItemForWindow(hwnd);
+    }
+
+    if (!item)
+    {
+        return;
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    const bool wasAttention = item->hasAttention;
+    const bool hasPreviousFlash =
+        item->lastFlashAt.time_since_epoch().count() != 0;
+    const bool newFlashBurst = !hasPreviousFlash
+        || (now - item->lastFlashAt) >= std::chrono::milliseconds(2500);
+    const bool bounceCooldownReady =
+        item->lastBounceStartedAt.time_since_epoch().count() == 0
+        || (now - item->lastBounceStartedAt) >= std::chrono::milliseconds(4000);
+
+    item->hasAttention = true;
+    item->lastFlashAt = now;
+
+    const bool shouldBounce = !item->launching
+        && !item->attentionBounceActive
+        && (!wasAttention || (newFlashBurst && bounceCooldownReady));
+
+    if (shouldBounce)
+    {
+        item->attentionBounceActive = true;
+        item->attentionBounceElapsed = 0.0;
+        item->lastBounceStartedAt = now;
+
+        if (config_.settings.autoHide && !fullscreenActive_)
+        {
+            attentionPeekUntil_ = now + std::chrono::milliseconds(1600);
+            autoHideHidePending_ = false;
+            SetFullscreenVisibilityTarget(1.0f);
+        }
+    }
+
+    needsRender_ = true;
+    WakeAnimation();
+
+    if (config_.settings.blockBottomTaskbar)
+    {
+        UpdateBottomTaskbarBlocking();
+    }
+}
+
+void App::OnWindowActivated(HWND hwnd)
+{
+    if (!hwnd)
+    {
+        return;
+    }
+
+    if (DockItem* item = FindItemForWindow(hwnd))
+    {
+        if (item->hasAttention)
+        {
+            ClearItemAttention(*item);
+        }
+    }
 }
 
 void App::OnDisplayConfigurationChanged()
@@ -4967,7 +8207,28 @@ void App::OnDropFiles(HDROP drop)
             std::wstring path(length + 1, L'\0');
             DragQueryFileW(drop, i, path.data(), length + 1);
             path.resize(length);
-            AddApplication(path);
+            if (IsDirectoryPath(path))
+            {
+                AddFolderCollection(path);
+            }
+            else if (GetFileExtension(path) == L".lnk")
+            {
+                std::wstring resolved;
+                std::wstring linkArgs;
+                if (ResolveShortcut(path, resolved, linkArgs)
+                    && IsDirectoryPath(resolved))
+                {
+                    AddFolderCollection(resolved, GetFileStem(path));
+                }
+                else
+                {
+                    AddApplication(path);
+                }
+            }
+            else
+            {
+                AddApplication(path);
+            }
         }
     }
 
@@ -5098,6 +8359,20 @@ void App::FinishExternalDrag(bool commit, float x, float y)
     // reset the index, leave the preview stuck in the Dock and eventually
     // save it to config.json as a real pin.
     int insertion = dragTargetIndex_;
+    std::wstring targetCollectionId;
+    if (dragCollectionTargetIndex_ >= 0
+        && dragCollectionTargetIndex_ < static_cast<int>(items_.size()))
+    {
+        const DockItem& candidate =
+            *items_[static_cast<size_t>(dragCollectionTargetIndex_)];
+        if (candidate.kind == DockItemKind::Collection
+            && !candidate.collectionIsFolder)
+        {
+            targetCollectionId = candidate.id;
+        }
+    }
+    dragCollectionTargetIndex_ = -1;
+
     const int previewIndex = FindItemIndex(items_, kExternalDragPreviewId);
     if (previewIndex >= 0)
     {
@@ -5117,12 +8392,47 @@ void App::FinishExternalDrag(bool commit, float x, float y)
 
     if (commit && !externalDragPaths_.empty())
     {
+        const int targetCollectionIndex = targetCollectionId.empty()
+            ? -1 : FindItemIndex(items_, targetCollectionId.c_str());
+        if (targetCollectionIndex >= 0)
+        {
+            AddPathsToCollection(
+                static_cast<size_t>(targetCollectionIndex),
+                externalDragPaths_);
+            externalDragPaths_.clear();
+            RebuildItemPointers();
+            WakeAnimation();
+            return;
+        }
+
         insertion = std::clamp(insertion, 0, originalCount);
 
         for (size_t pathIndex = 0;
              pathIndex < externalDragPaths_.size(); ++pathIndex)
         {
             const std::wstring path = externalDragPaths_[pathIndex];
+            const int desiredSlot = std::clamp(
+                insertion + static_cast<int>(pathIndex),
+                0, static_cast<int>(items_.size()));
+
+            if (IsDirectoryPath(path))
+            {
+                AddFolderCollection(path, {}, desiredSlot);
+                continue;
+            }
+
+            if (GetFileExtension(path) == L".lnk")
+            {
+                std::wstring resolved;
+                std::wstring linkArgs;
+                if (ResolveShortcut(path, resolved, linkArgs)
+                    && IsDirectoryPath(resolved))
+                {
+                    AddFolderCollection(resolved, GetFileStem(path), desiredSlot);
+                    continue;
+                }
+            }
+
             const std::wstring id = MakeStableId(path);
             AddApplication(path);
 
@@ -5278,6 +8588,7 @@ HICON App::MakeTrayIcon(int size)
 
 void App::OnDestroy()
 {
+    RestoreBottomTaskbar();
     running_ = false;
     PostQuitMessage(0);
 }
@@ -5295,6 +8606,7 @@ void App::RequestExit()
     }
 
     exitRequested_ = true;
+    RestoreBottomTaskbar();
     initialAppBarRecoveryPending_ = false;
     // Return the reserved desktop strip before the exit animation; when
     // rebuilding, Explorer must not keep an allocation owned by the old Dock.
@@ -5326,15 +8638,33 @@ const wchar_t* App::UiText(const wchar_t* chinese) const
     static constexpr Translation translations[] =
     {
         {L"打开", L"Open"},
+        {L"打开新窗口", L"Open new window"},
         {L"开始", L"Start"},
         {L"搜索", L"Search"},
         {L"固定到 Dock", L"Pin to Dock"},
         {L"图标配置…", L"Icon settings..."},
         {L"图标配置 — ", L"Icon settings — "},
         {L"从 Dock 移除", L"Remove from Dock"},
+        {L"退出应用", L"Quit app"},
         {L"添加应用", L"Add application"},
         {L"没有可添加的运行应用", L"No running apps to add"},
         {L"添加正在运行的应用", L"Add running applications"},
+        {L"添加Dock应用", L"Add Dock apps"},
+        {L"开始（Win 图标）", L"Start (Win icon)"},
+        {L"数字时钟", L"Digital clock"},
+        {L"回收站", L"Recycle Bin"},
+        {L"打开回收站", L"Open Recycle Bin"},
+        {L"清空回收站", L"Empty Recycle Bin"},
+        {L"存储清理…", L"Storage cleanup..."},
+        {L"回收站属性…", L"Recycle Bin properties..."},
+        {L"系统托盘", L"System tray"},
+        {L"呼出系统托盘", L"Show system tray"},
+        {L"隐藏系统托盘", L"Hide system tray"},
+        {L"快捷设置（网络/音量/蓝牙）", L"Quick settings (Network/Volume/Bluetooth)"},
+        {L"通知中心", L"Notification Center"},
+        {L"系统托盘设置…", L"System tray settings..."},
+        {L"右下角呼出托盘", L"Bottom-right corner tray peek"},
+        {L"阻止底部任务栏时，鼠标移至屏幕右下角自动临时显示托盘", L"When hiding the taskbar, move pointer to the bottom-right corner to peek the tray"},
         {L"Dock 设置…", L"Dock settings..."},
         {L"退出", L"Quit"},
         {L"显示器", L"Display"},
@@ -5361,6 +8691,10 @@ const wchar_t* App::UiText(const wchar_t* chinese) const
         {L"自动隐藏/覆盖模式", L"Auto-hide/overlay mode"},
         {L"收回延迟", L"Hide delay"},
         {L"自动隐藏动画时长", L"Auto-hide animation duration"},
+        {L"消息提醒", L"Message alerts"},
+        {L"有新消息时图标弹跳 2 下并显示未读红点", L"Bounce icon twice and show unread dot on new messages"},
+        {L"阻止底部任务栏浮现", L"Block bottom taskbar"},
+        {L"隐藏当前屏幕底部的 Windows 任务栏，退出后自动恢复", L"Hide the bottom Windows taskbar on this display; restores on exit"},
         {L"整体大小", L"Overall size"},
         {L"背景栏外观", L"Dock background appearance"},
         {L"自定义背景渐变", L"Custom background gradient"},
@@ -5486,6 +8820,95 @@ const wchar_t* App::UiText(const wchar_t* chinese) const
         {L"取消隐藏", L"Unhide"},
         {L"设置", L"Settings"},
         {L"电源", L"Power"},
+        {L"内置 Dock 应用", L"Built-in Dock app"},
+        {L"时钟显示", L"Clock display"},
+        {L"显示样式", L"Display style"},
+        {L"数字显示", L"Digital"},
+        {L"表盘显示", L"Analog watch face"},
+        {L"使用默认图标", L"Default built-in icon"},
+        {L"合集", L"Collection"},
+        {L"合集设置", L"Collection settings"},
+        {L"添加合集", L"Add collection"},
+        {L"新建自定义合集", L"New custom collection"},
+        {L"添加文件夹合集…", L"Add folder collection..."},
+        {L"新建合集", L"New Collection"},
+        {L"打开菜单", L"Open menu"},
+        {L"在资源管理器中打开", L"Open in Explorer"},
+        {L"刷新预览", L"Refresh preview"},
+        {L"添加文件…", L"Add files..."},
+        {L"添加文件夹…", L"Add folder..."},
+        {L"添加文件到合集…", L"Add files to collection..."},
+        {L"移除条目", L"Remove entry"},
+        {L"文件夹为空", L"Folder is empty"},
+        {L"合集为空（可拖入文件或图标）", L"Collection is empty (drag files or Dock icons here)"},
+        {L"更多项目", L"More items"},
+        {L"选择文件夹", L"Select folder"},
+        {L"添加到合集", L"Add to collection"},
+        {L"文件夹", L"Folder"},
+        {L"类型", L"Type"},
+        {L"自定义合集（支持拖入不同来源项目）", L"Custom collection (accepts dragged files or apps)"},
+        {L"已收录条目", L"Items"},
+        {L" 项", L" items"},
+        {L"添加合集…", L"Add collection..."},
+        {L"编辑合集…", L"Edit collection..."},
+        {L"文件夹合集（未选择目录）", L"Folder collection (no directory chosen)"},
+        {L"自定义合集 · ", L"Custom collection · "},
+        {L"合集类型", L"Collection type"},
+        {L"自定义合集（多来源汇总）", L"Custom collection (items from anywhere)"},
+        {L"文件夹合集（自动同步目录）", L"Folder collection (mirrors folder)"},
+        {L"绑定文件夹", L"Linked folder"},
+        {L"添加条目", L"Add items"},
+        {L"提示：也可以直接把文件、快捷方式或文件夹拖入此窗口", L"Tip: You can also drag files, shortcuts, or folders into this window"},
+        {L"从文件添加", L"Add from files"},
+        {L"从文件夹添加", L"Add from folder"},
+        {L"合集内容", L"Collection items"},
+        {L"暂无条目：点击上方按钮或直接把文件拖入此窗口", L"No items yet: click a button above or drag files here"},
+        {L"清空列表", L"Clear list"},
+        {L"创建合集", L"Create collection"},
+        {L"请选择有效文件夹", L"Select a valid folder"},
+        {L"文件夹合集需要指定一个存在的本地目录。", L"A folder collection requires an existing local directory."},
+        {L"自定义合集（多来源手动添加）", L"Custom collection (add items manually)"},
+        {L"监控文件夹（自动同步目录变化）", L"Monitored folder (auto-sync directory)"},
+        {L"监控文件夹", L"Monitored folder"},
+        {L"自定义合集支持修改每项的名称与图标；如需自动同步整个目录，请在上方选择“监控文件夹”", L"Edit each item's name and icon below, or switch type above to monitor an entire folder"},
+        {L"添加文件", L"Add files"},
+        {L"暂无目录：可选择或拖入文件夹到这里", L"No folder linked: browse or drop a folder here"},
+        {L"暂无条目：可拖入文件到这里", L"No items yet: drag and drop files here"},
+        {L"此模式自动监控整个文件夹内容并实时同步，不是批量导入", L"Automatically mirrors the folder contents in real time (not a batch import)"},
+        {L"支持程序、快捷方式、网址或文件，或点击上方「添加文件…」", L"Drop apps, shortcuts, URLs, or files, or click \"Add files...\" above"},
+        {L"拖入其他文件夹可切换监控目录", L"Drop another folder here to switch directory"},
+        {L"可继续拖入文件到这里添加", L"Drop more files here to add"},
+        {L"编辑", L"Edit"},
+        {L"编辑条目", L"Edit item"},
+        {L"编辑合集条目", L"Edit collection item"},
+        {L"当前图标", L"Current icon"},
+        {L"默认图标", L"Default icon"},
+        {L"条目设置", L"Item settings"},
+        {L"图标", L"Icon"},
+        {L"恢复默认图标", L"Reset icon"},
+        {L"确定", L"OK"},
+        {L"图标库", L"Icon Library"},
+        {L"自定义图标", L"Custom icons"},
+        {L"内置 Emoji 图标", L"Built-in Emoji icons"},
+        {L"添加图片 / ICO", L"Add image / ICO"},
+        {L"图标库目录", L"Library folder"},
+        {L"打开文件夹", L"Open folder"},
+        {L"暂无自定义图标", L"No custom icons yet"},
+        {L"点击上方「添加文件…」或直接将图片、ICO 拖入此处", L"Click \"Add files...\" above or drop image / ICO files here"},
+        {L"暂无 Emoji 图标", L"No Emoji icons"},
+        {L"打开图标库", L"Open library"},
+        {L"支持 PNG、ICO、JPG、BMP、WebP，可直接拖入添加；悬停图标右上角可删除。", L"Supports PNG, ICO, JPG, BMP, WebP. Drop to add; hover top-right to remove."},
+        {L"在任意应用、内置图标或合集条目的图标设置中，均可从图标库直接选用。", L"Available when picking an icon for any app, built-in item, or collection entry."},
+        {L"内置图标库", L"Icon library"},
+        {L"选择图标…", L"Choose icon..."},
+        {L"更改图标", L"Change icon"},
+        {L"从图标库选择", L"Choose from Icon Library"},
+        {L"Emoji 图标", L"Emoji"},
+        {L"点击选择 Emoji（双击立即应用）", L"Click an Emoji to select (double-click to apply)"},
+        {L"搜集的图片与 ICO", L"Collected images & ICO files"},
+        {L"使用所选图标", L"Use Selected"},
+        {L"图标库：", L"Library: "},
+        {L"添加图标到图标库", L"Add icons to library"},
     };
 
     for (const Translation& entry : translations)
@@ -5497,20 +8920,6 @@ const wchar_t* App::UiText(const wchar_t* chinese) const
     }
     return chinese;
 }
-
-namespace
-{
-
-ComPtr<IWICBitmapSource> AsBitmapSource(IWICBitmap* bitmap)
-{
-    if (bitmap)
-    {
-        bitmap->AddRef();
-    }
-    return ComPtr<IWICBitmapSource>(bitmap);
-}
-
-} // namespace
 
 UINT App::RunMenu(const std::vector<ui::MenuItem>& items, POINT anchor,
                   ui::MenuOptions options)
@@ -5547,7 +8956,8 @@ void App::ShowContextMenu(int index, float x, float y)
 
         if (item.kind == DockItemKind::Pinned)
         {
-            menu.push_back(MenuItem::Command(kMenuOpen, UiText(L"打开")));
+            menu.push_back(MenuItem::Command(
+                kMenuOpen, UiText(item.running ? L"打开新窗口" : L"打开")));
             menu.push_back(MenuItem::Separator());
             menu.push_back(MenuItem::Command(kMenuOpenFolder,
                                              UiText(L"打开所在文件夹")));
@@ -5555,19 +8965,88 @@ void App::ShowContextMenu(int index, float x, float y)
             menu.push_back(MenuItem::Separator());
             menu.push_back(MenuItem::Command(kMenuRemove,
                                              UiText(L"从 Dock 移除")));
+            if (item.running)
+            {
+                menu.push_back(MenuItem::Separator());
+                menu.push_back(MenuItem::Command(kMenuQuitApp,
+                                                 UiText(L"退出应用")));
+            }
         }
         else if (item.kind == DockItemKind::RunningTransient)
         {
-            menu.push_back(MenuItem::Command(kMenuOpen, UiText(L"打开")));
+            menu.push_back(MenuItem::Command(kMenuOpen, UiText(L"打开新窗口")));
             menu.push_back(MenuItem::Separator());
             menu.push_back(MenuItem::Command(kMenuOpenFolder,
                                              UiText(L"打开所在文件夹")));
             menu.push_back(MenuItem::Command(kMenuPinRunning,
                                              UiText(L"固定到 Dock")));
+            menu.push_back(MenuItem::Separator());
+            menu.push_back(MenuItem::Command(kMenuQuitApp,
+                                             UiText(L"退出应用")));
+        }
+        else if (item.kind == DockItemKind::Collection)
+        {
+            menu.push_back(MenuItem::Command(
+                kMenuOpen, UiText(L"打开菜单")));
+            if (item.collectionIsFolder)
+            {
+                menu.push_back(MenuItem::Command(
+                    kMenuCollectionOpenFolder, UiText(L"在资源管理器中打开")));
+                menu.push_back(MenuItem::Command(
+                    kMenuCollectionRefresh, UiText(L"刷新预览")));
+            }
+            menu.push_back(MenuItem::Separator());
+            menu.push_back(MenuItem::Command(
+                kMenuEditCollection, UiText(L"编辑合集…")));
+            menu.push_back(MenuItem::Command(kMenuEdit, UiText(L"图标配置…")));
+            menu.push_back(MenuItem::Separator());
+            menu.push_back(MenuItem::Command(
+                kMenuRemove, UiText(L"从 Dock 移除")));
+        }
+        else if (item.kind == DockItemKind::TrashWidget)
+        {
+            menu.push_back(MenuItem::Command(
+                kMenuOpen, UiText(L"打开回收站")));
+            menu.push_back(MenuItem::Command(
+                kMenuEmptyTrash, UiText(L"清空回收站"),
+                trashItemCount_ > 0));
+            menu.push_back(MenuItem::Separator());
+            menu.push_back(MenuItem::Command(
+                kMenuTrashStorage, UiText(L"存储清理…")));
+            menu.push_back(MenuItem::Command(
+                kMenuTrashProperties, UiText(L"回收站属性…")));
+            menu.push_back(MenuItem::Separator());
+            menu.push_back(MenuItem::Command(kMenuEdit, UiText(L"图标配置…")));
+            menu.push_back(MenuItem::Separator());
+            menu.push_back(MenuItem::Command(
+                kMenuRemove, UiText(L"从 Dock 移除")));
+        }
+        else if (item.kind == DockItemKind::SystemTray)
+        {
+            menu.push_back(MenuItem::Command(
+                kMenuOpen,
+                UiText(trayPeekActive_ ? L"隐藏系统托盘" : L"呼出系统托盘")));
+            menu.push_back(MenuItem::Command(
+                kMenuTrayQuickSettings,
+                UiText(L"快捷设置（网络/音量/蓝牙）")));
+            menu.push_back(MenuItem::Command(
+                kMenuTrayNotifications, UiText(L"通知中心")));
+            menu.push_back(MenuItem::Separator());
+            menu.push_back(MenuItem::Command(
+                kMenuTraySettings, UiText(L"系统托盘设置…")));
+            menu.push_back(MenuItem::Separator());
+            menu.push_back(MenuItem::Command(kMenuEdit, UiText(L"图标配置…")));
+            menu.push_back(MenuItem::Separator());
+            menu.push_back(MenuItem::Command(
+                kMenuRemove, UiText(L"从 Dock 移除")));
         }
         else
         {
             menu.push_back(MenuItem::Command(kMenuOpen, UiText(L"打开")));
+            menu.push_back(MenuItem::Command(kMenuEdit, UiText(L"图标配置…")));
+            menu.push_back(MenuItem::Separator());
+            menu.push_back(MenuItem::Command(kMenuRemove,
+                                             UiText(L"从 Dock 移除")));
         }
     }
     else
@@ -5598,7 +9077,56 @@ void App::ShowContextMenu(int index, float x, float y)
         }
         menu.push_back(MenuItem::Submenu(UiText(L"添加正在运行的应用"),
                                          std::move(running)));
+
+        std::vector<MenuItem> dockApps;
+        auto addBuiltInMenu = [&](UINT cmdId, const wchar_t* label,
+                                  DockItemKind kind, SystemDockGlyph glyph)
+        {
+            MenuItem entry = MenuItem::Command(
+                cmdId, UiText(label), true, HasBuiltInDockItem(kind));
+            ComPtr<IWICBitmap> bmp = CreateSystemDockGlyph(
+                icons_.Factory(), glyph);
+            entry.icon = AsBitmapSource(bmp.Get());
+            dockApps.push_back(std::move(entry));
+        };
+        addBuiltInMenu(kMenuToggleDockStart, L"开始（Win 图标）",
+                       DockItemKind::StartButton, SystemDockGlyph::Start);
+        addBuiltInMenu(kMenuToggleDockSearch, L"搜索",
+                       DockItemKind::SearchButton, SystemDockGlyph::Search);
+        addBuiltInMenu(kMenuToggleDockClock, L"数字时钟",
+                       DockItemKind::ClockWidget, SystemDockGlyph::Clock);
+        {
+            MenuItem trashEntry = MenuItem::Command(
+                kMenuToggleDockTrash, UiText(L"回收站"), true,
+                HasBuiltInDockItem(DockItemKind::TrashWidget));
+            ComPtr<IWICBitmap> trashBmp =
+                (trashItemCount_ > 0 && trashFullIcon_)
+                ? trashFullIcon_ : trashEmptyIcon_;
+            trashEntry.icon = AsBitmapSource(trashBmp.Get());
+            dockApps.push_back(std::move(trashEntry));
+        }
+        menu.push_back(MenuItem::Submenu(UiText(L"添加Dock应用"),
+                                         std::move(dockApps)));
+
+        {
+            MenuItem addCol = MenuItem::Command(
+                kMenuAddCollection, UiText(L"添加合集…"));
+            ComPtr<IWICBitmap> colBmp = CreateSystemDockGlyph(
+                icons_.Factory(), SystemDockGlyph::Collection);
+            addCol.icon = AsBitmapSource(colBmp.Get());
+            menu.push_back(std::move(addCol));
+        }
+
         menu.push_back(MenuItem::Separator());
+        {
+            MenuItem trayCmd = MenuItem::Command(
+                kMenuSystemTrayPeek,
+                UiText(trayPeekActive_ ? L"隐藏系统托盘" : L"系统托盘"));
+            ComPtr<IWICBitmap> trayBmp = CreateSystemDockGlyph(
+                icons_.Factory(), SystemDockGlyph::SystemTray);
+            trayCmd.icon = AsBitmapSource(trayBmp.Get());
+            menu.push_back(std::move(trayCmd));
+        }
         menu.push_back(MenuItem::Command(kMenuSettings, UiText(L"Dock 设置…")));
     }
 
@@ -5656,10 +9184,23 @@ void App::ShowTrayMenu()
 void App::HandleMenuCommand(UINT id)
 {
     if (id >= kMenuAddRunningBase
-        && id < kMenuMonitorBase)
+        && id < kMenuCollectionRemoveEntryBase)
     {
         AddRunningApplication(static_cast<size_t>(id - kMenuAddRunningBase));
         menuRunningCandidates_.clear();
+        menuIndex_ = -1;
+        return;
+    }
+
+    if (id >= kMenuCollectionRemoveEntryBase
+        && id < kMenuCollectionItemBase)
+    {
+        if (menuIndex_ >= 0)
+        {
+            RemoveEntryFromCollection(
+                static_cast<size_t>(menuIndex_),
+                static_cast<size_t>(id - kMenuCollectionRemoveEntryBase));
+        }
         menuIndex_ = -1;
         return;
     }
@@ -5669,9 +9210,74 @@ void App::HandleMenuCommand(UINT id)
     case kMenuOpen:
         if (menuIndex_ >= 0)
         {
-            LaunchApplication(static_cast<size_t>(menuIndex_));
+            LaunchApplication(static_cast<size_t>(menuIndex_), true);
         }
 
+        break;
+
+    case kMenuAddCollection:
+        ShowCreateCollectionDialog();
+        break;
+
+    case kMenuEditCollection:
+        if (menuIndex_ >= 0
+            && EditItem(static_cast<size_t>(menuIndex_), 0))
+        {
+            SaveConfiguration();
+            UpdateSurfaceAndGeometry();
+            WakeAnimation();
+        }
+        break;
+
+    case kMenuCollectionOpenFolder:
+        if (menuIndex_ >= 0
+            && menuIndex_ < static_cast<int>(items_.size()))
+        {
+            AppLauncher::Open(
+                items_[static_cast<size_t>(menuIndex_)]->targetPath);
+        }
+        break;
+
+    case kMenuCollectionRefresh:
+        if (menuIndex_ >= 0
+            && menuIndex_ < static_cast<int>(items_.size()))
+        {
+            RefreshCollectionPreview(
+                *items_[static_cast<size_t>(menuIndex_)], true);
+            SaveConfiguration();
+            WakeAnimation();
+        }
+        break;
+
+    case kMenuCollectionAddFiles:
+        if (menuIndex_ >= 0
+            && menuIndex_ < static_cast<int>(items_.size()))
+        {
+            const std::wstring targetId =
+                items_[static_cast<size_t>(menuIndex_)]->id;
+            const std::vector<std::wstring> files = PickCollectionFiles();
+            const int resolvedIndex = FindItemIndex(items_, targetId.c_str());
+            if (resolvedIndex >= 0 && !files.empty())
+            {
+                AddPathsToCollection(static_cast<size_t>(resolvedIndex), files);
+            }
+        }
+        break;
+
+    case kMenuCollectionAddFolderEntry:
+        if (menuIndex_ >= 0
+            && menuIndex_ < static_cast<int>(items_.size()))
+        {
+            const std::wstring targetId =
+                items_[static_cast<size_t>(menuIndex_)]->id;
+            const std::wstring folder = PickFolder(UiText(L"选择文件夹"));
+            const int resolvedIndex = FindItemIndex(items_, targetId.c_str());
+            if (resolvedIndex >= 0 && !folder.empty())
+            {
+                AddPathsToCollection(
+                    static_cast<size_t>(resolvedIndex), {folder});
+            }
+        }
         break;
 
     case kMenuOpenFolder:
@@ -5702,6 +9308,52 @@ void App::HandleMenuCommand(UINT id)
 
         break;
 
+    case kMenuToggleDockStart:
+        ToggleBuiltInDockApp(DockItemKind::StartButton);
+        break;
+
+    case kMenuToggleDockSearch:
+        ToggleBuiltInDockApp(DockItemKind::SearchButton);
+        break;
+
+    case kMenuToggleDockClock:
+        ToggleBuiltInDockApp(DockItemKind::ClockWidget);
+        break;
+
+    case kMenuToggleDockTrash:
+        ToggleBuiltInDockApp(DockItemKind::TrashWidget);
+        break;
+
+    case kMenuSystemTrayPeek:
+        ToggleSystemTrayPeek();
+        break;
+
+    case kMenuTrayQuickSettings:
+        SendWinKeyCombo('A');
+        break;
+
+    case kMenuTrayNotifications:
+        SendWinKeyCombo('N');
+        break;
+
+    case kMenuTraySettings:
+        ShellExecuteW(nullptr, L"open", L"ms-settings:taskbar",
+                      nullptr, nullptr, SW_SHOWNORMAL);
+        break;
+
+    case kMenuEmptyTrash:
+        EmptyTrash();
+        break;
+
+    case kMenuTrashStorage:
+        ShellExecuteW(nullptr, L"open", L"ms-settings:storagesense",
+                      nullptr, nullptr, SW_SHOWNORMAL);
+        break;
+
+    case kMenuTrashProperties:
+        OpenTrashProperties();
+        break;
+
     case kMenuRemove:
         if (menuIndex_ >= 0)
         {
@@ -5710,13 +9362,26 @@ void App::HandleMenuCommand(UINT id)
 
         break;
 
-    case kMenuEdit:
-        if (menuIndex_ >= 0
-            && EditItem(static_cast<size_t>(menuIndex_)))
+    case kMenuQuitApp:
+        if (menuIndex_ >= 0)
         {
-            SaveConfiguration();
-            UpdateSurfaceAndGeometry();
-            WakeAnimation();
+            QuitApplication(static_cast<size_t>(menuIndex_));
+        }
+
+        break;
+
+    case kMenuEdit:
+        if (menuIndex_ >= 0)
+        {
+            const int page = items_[static_cast<size_t>(menuIndex_)]->kind
+                    == DockItemKind::Collection
+                ? 1 : 0;
+            if (EditItem(static_cast<size_t>(menuIndex_), page))
+            {
+                SaveConfiguration();
+                UpdateSurfaceAndGeometry();
+                WakeAnimation();
+            }
         }
 
         break;
@@ -5743,6 +9408,9 @@ void App::HandleMenuCommand(UINT id)
                 item->name = UiText(L"搜索");
             }
         }
+        clockDay_ = -1;
+        RefreshClock();
+        RefreshTrash(true);
         SaveConfiguration();
         needsRender_ = true;
         break;
@@ -5999,7 +9667,8 @@ std::wstring App::PickFile(const wchar_t* title,
 
 std::vector<std::wstring> App::PickFiles(
     const wchar_t* title, const COMDLG_FILTERSPEC* filters,
-    UINT filterCount, bool allowMultiSelect)
+    UINT filterCount, bool allowMultiSelect,
+    const std::wstring& initialDir)
 {
     std::vector<std::wstring> paths;
     ComPtr<IFileOpenDialog> dialog;
@@ -6027,6 +9696,19 @@ std::vector<std::wstring> App::PickFiles(
     dialog->SetFileTypes(filterCount, filters);
     dialog->SetFileTypeIndex(1);
     dialog->SetTitle(title);
+
+    if (!initialDir.empty())
+    {
+        EnsureDirectoryExists(initialDir);
+        ComPtr<IShellItem> folderItem;
+        if (SUCCEEDED(SHCreateItemFromParsingName(
+                initialDir.c_str(), nullptr,
+                IID_PPV_ARGS(folderItem.AddressOf())))
+            && folderItem)
+        {
+            dialog->SetFolder(folderItem.Get());
+        }
+    }
 
     if (FAILED(dialog->Show(nullptr)))
     {
@@ -6077,6 +9759,520 @@ std::vector<std::wstring> App::PickApplicationFiles()
 
     return PickFiles(L"添加应用到 LightDock", filters,
                      ARRAYSIZE(filters), true);
+}
+
+std::wstring App::PickFolder(const wchar_t* title)
+{
+    ComPtr<IFileOpenDialog> dialog;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_ALL,
+                                IID_PPV_ARGS(dialog.AddressOf()))))
+    {
+        return {};
+    }
+
+    DWORD options = 0;
+    if (SUCCEEDED(dialog->GetOptions(&options)))
+    {
+        dialog->SetOptions(options
+                           | FOS_PICKFOLDERS
+                           | FOS_FORCEFILESYSTEM
+                           | FOS_PATHMUSTEXIST
+                           | FOS_NOCHANGEDIR
+                           | FOS_DONTADDTORECENT);
+    }
+    if (title)
+    {
+        dialog->SetTitle(title);
+    }
+    if (FAILED(dialog->Show(nullptr)))
+    {
+        return {};
+    }
+
+    ComPtr<IShellItem> result;
+    if (FAILED(dialog->GetResult(result.AddressOf())) || !result)
+    {
+        return {};
+    }
+
+    wchar_t* path = nullptr;
+    std::wstring folder;
+    if (SUCCEEDED(result->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path)
+    {
+        folder = path;
+        CoTaskMemFree(path);
+    }
+    return folder;
+}
+
+std::vector<std::wstring> App::PickCollectionFiles()
+{
+    const COMDLG_FILTERSPEC filters[] =
+    {
+        {L"所有文件 (*.*)", L"*.*"},
+        {L"应用与快捷方式 (*.exe; *.lnk; *.url)", L"*.exe;*.lnk;*.url"},
+    };
+
+    return PickFiles(UiText(L"添加到合集"), filters, ARRAYSIZE(filters), true);
+}
+
+void App::EnsureEmojiLibraryLoaded()
+{
+    if (!emojiLibrary_.empty())
+    {
+        return;
+    }
+
+    struct EmojiSeed
+    {
+        const wchar_t* glyph;
+        const wchar_t* label;
+    };
+    static constexpr EmojiSeed seeds[] =
+    {
+        {L"\U0001F4C1", L"文件夹"},
+        {L"\U0001F4C2", L"打开文件夹"},
+        {L"\U0001F4DD", L"笔记"},
+        {L"\U0001F4CB", L"剪贴板"},
+        {L"\U0001F4CA", L"统计"},
+        {L"\U0001F4C8", L"趋势"},
+        {L"\U0001F4C5", L"日历"},
+        {L"\u23F0",     L"闹钟"},
+        {L"\u2699\uFE0F", L"设置"},
+        {L"\U0001F6E0\uFE0F", L"工具"},
+        {L"\U0001F4BB", L"笔记本"},
+        {L"\U0001F5A5\uFE0F", L"桌面电脑"},
+        {L"\u2328\uFE0F", L"键盘"},
+        {L"\U0001F310", L"网络"},
+        {L"\U0001F50D", L"搜索"},
+        {L"\U0001F512", L"安全锁"},
+        {L"\U0001F511", L"密钥"},
+        {L"\U0001F4E6", L"包裹"},
+        {L"\U0001F9F0", L"工具箱"},
+        {L"\U0001F4A1", L"灵感"},
+        {L"\U0001F3AF", L"目标"},
+        {L"\U0001F4CC", L"置顶"},
+        {L"\U0001F680", L"启动"},
+        {L"\u26A1",     L"闪电"},
+        {L"\u2B50",     L"星标"},
+        {L"\U0001F525", L"热门"},
+        {L"\u2764\uFE0F", L"收藏"},
+        {L"\U0001F4AC", L"聊天"},
+        {L"\U0001F4E7", L"邮件"},
+        {L"\U0001F4DE", L"电话"},
+        {L"\U0001F514", L"通知"},
+        {L"\U0001F3B5", L"音乐"},
+        {L"\U0001F3A7", L"耳机"},
+        {L"\U0001F3AC", L"视频"},
+        {L"\U0001F4F7", L"相机"},
+        {L"\U0001F3A8", L"调色盘"},
+        {L"\U0001F58C\uFE0F", L"画笔"},
+        {L"\U0001F3AE", L"游戏"},
+        {L"\U0001F579\uFE0F", L"街机"},
+        {L"\U0001F4FA", L"电视"},
+        {L"\U0001F4D6", L"阅读"},
+        {L"\U0001F4DA", L"书库"},
+        {L"\U0001F3E0", L"主页"},
+        {L"\U0001F6D2", L"购物"},
+        {L"\u2708\uFE0F", L"出行"},
+        {L"\U0001F697", L"汽车"},
+        {L"\U0001F381", L"礼物"},
+        {L"\U0001F3C6", L"成就"},
+        {L"\U0001F48E", L"钻石"},
+        {L"\U0001F9E0", L"思考"},
+        {L"\U0001F916", L"机器人"},
+        {L"\U0001F431", L"猫咪"},
+        {L"\U0001F436", L"小狗"},
+        {L"\U0001F340", L"四叶草"},
+        {L"\u2600\uFE0F", L"晴天"},
+        {L"\U0001F319", L"夜晚"},
+        {L"\U0001F308", L"彩虹"},
+        {L"\u2615",     L"咖啡"},
+        {L"\U0001F34E", L"苹果"},
+        {L"\U0001F9ED", L"指南针"},
+        {L"\U0001F5C2\uFE0F", L"归档"},
+        {L"\U0001F9E9", L"插件"},
+        {L"\U0001F6E1\uFE0F", L"防护"},
+        {L"\U0001F9F2", L"磁铁"},
+    };
+
+    for (const EmojiSeed& seed : seeds)
+    {
+        ComPtr<IWICBitmap> bmp = icons_.RenderEmojiIcon(seed.glyph, 256);
+        if (bmp)
+        {
+            LibraryIconEntry entry;
+            entry.label = seed.label;
+            entry.emoji = seed.glyph;
+            entry.icon = std::move(bmp);
+            emojiLibrary_.push_back(std::move(entry));
+        }
+    }
+}
+
+void App::ReloadCustomIconLibrary()
+{
+    customIconLibrary_.clear();
+    const std::wstring dir = GetIconLibraryDir();
+    EnsureDirectoryExists(dir);
+
+    struct FoundFile
+    {
+        std::wstring name;
+        std::wstring fullPath;
+        FILETIME writeTime{};
+    };
+    std::vector<FoundFile> found;
+
+    WIN32_FIND_DATAW fd{};
+    HANDLE find = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (find == INVALID_HANDLE_VALUE)
+    {
+        return;
+    }
+
+    do
+    {
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
+        {
+            continue;
+        }
+        const std::wstring ext = GetFileExtension(fd.cFileName);
+        if (!EqualsIgnoreCase(ext, L".png")
+            && !EqualsIgnoreCase(ext, L".ico")
+            && !EqualsIgnoreCase(ext, L".jpg")
+            && !EqualsIgnoreCase(ext, L".jpeg")
+            && !EqualsIgnoreCase(ext, L".bmp")
+            && !EqualsIgnoreCase(ext, L".webp")
+            && !EqualsIgnoreCase(ext, L".gif"))
+        {
+            continue;
+        }
+        FoundFile item;
+        item.name = fd.cFileName;
+        item.fullPath = dir + L"\\" + fd.cFileName;
+        item.writeTime = fd.ftLastWriteTime;
+        found.push_back(std::move(item));
+    }
+    while (FindNextFileW(find, &fd));
+
+    FindClose(find);
+
+    std::sort(found.begin(), found.end(),
+              [](const FoundFile& a, const FoundFile& b)
+              {
+                  const LONG cmp = CompareFileTime(&a.writeTime, &b.writeTime);
+                  if (cmp != 0)
+                  {
+                      return cmp > 0;
+                  }
+                  return a.name < b.name;
+              });
+
+    for (const FoundFile& f : found)
+    {
+        ComPtr<IWICBitmap> bmp = icons_.LoadImageFile(f.fullPath, 256);
+        if (bmp)
+        {
+            LibraryIconEntry entry;
+            entry.label = GetFileStem(f.name);
+            entry.filePath = f.fullPath;
+            entry.icon = std::move(bmp);
+            customIconLibrary_.push_back(std::move(entry));
+        }
+    }
+}
+
+int App::ImportFilesToIconLibrary(const std::vector<std::wstring>& paths)
+{
+    const std::wstring dir = GetIconLibraryDir();
+    EnsureDirectoryExists(dir);
+
+    int imported = 0;
+    for (const std::wstring& path : paths)
+    {
+        if (path.empty() || !FileExists(path))
+        {
+            continue;
+        }
+
+        ComPtr<IWICBitmap> bmp = icons_.LoadImageFile(path, 256);
+        if (!bmp)
+        {
+            bmp = icons_.Inspect(path, 256).icon;
+        }
+        if (!bmp)
+        {
+            continue;
+        }
+
+        std::wstring stem = GetFileStem(path);
+        for (wchar_t& ch : stem)
+        {
+            if (wcschr(L"\\/:*?\"<>|", ch) != nullptr)
+            {
+                ch = L'_';
+            }
+        }
+        if (stem.empty())
+        {
+            stem = L"icon";
+        }
+
+        std::wstring destPath = dir + L"\\" + stem + L".png";
+        for (int suffix = 2; FileExists(destPath) && suffix < 1000; ++suffix)
+        {
+            destPath = dir + L"\\" + stem + L"_"
+                + std::to_wstring(suffix) + L".png";
+        }
+
+        if (icons_.SaveToPng(bmp.Get(), destPath))
+        {
+            ++imported;
+        }
+    }
+
+    if (imported > 0)
+    {
+        ReloadCustomIconLibrary();
+    }
+    return imported;
+}
+
+void App::RemoveCustomLibraryIcon(size_t index)
+{
+    if (index >= customIconLibrary_.size())
+    {
+        return;
+    }
+    DeleteFileIfExists(customIconLibrary_[index].filePath);
+    ReloadCustomIconLibrary();
+}
+
+std::vector<std::wstring> App::PickIconLibraryFiles()
+{
+    const COMDLG_FILTERSPEC filters[] =
+    {
+        {L"图标与图片 (*.png; *.ico; *.jpg; *.jpeg; *.bmp; *.webp; *.gif)",
+         L"*.png;*.ico;*.jpg;*.jpeg;*.bmp;*.webp;*.gif"},
+        {L"ICO 图标 (*.ico)", L"*.ico"},
+        {L"PNG 图片 (*.png)", L"*.png"},
+        {L"所有文件 (*.*)", L"*.*"},
+    };
+    return PickFiles(UiText(L"添加图标到图标库"), filters,
+                     ARRAYSIZE(filters), true, GetIconCacheDir());
+}
+
+bool App::ShowIconLibraryPicker(HWND parentOwner,
+                                ComPtr<IWICBitmap>& outIcon,
+                                std::wstring& outLabel)
+{
+    HWND owner = (parentOwner && IsWindow(parentOwner))
+        ? parentOwner : window_.Handle();
+    if (!owner)
+    {
+        return false;
+    }
+
+    EnsureEmojiLibraryLoaded();
+    ReloadCustomIconLibrary();
+
+    int selectedEmoji = -1;
+    int selectedCustom = -1;
+    int activeSource = 0; // 1 = emoji, 2 = custom
+    bool confirmed = false;
+    bool closed = false;
+
+    ui::Form form;
+
+    auto commitSelection = [&]() -> bool
+    {
+        if (activeSource == 1 && selectedEmoji >= 0
+            && selectedEmoji < static_cast<int>(emojiLibrary_.size()))
+        {
+            outIcon = emojiLibrary_[static_cast<size_t>(selectedEmoji)].icon;
+            outLabel = config_.settings.englishLanguage
+                ? std::wstring(L"Emoji")
+                : emojiLibrary_[static_cast<size_t>(selectedEmoji)].label;
+            return static_cast<bool>(outIcon);
+        }
+        if (activeSource == 2 && selectedCustom >= 0
+            && selectedCustom < static_cast<int>(customIconLibrary_.size()))
+        {
+            outIcon = customIconLibrary_[static_cast<size_t>(selectedCustom)].icon;
+            outLabel = customIconLibrary_[static_cast<size_t>(selectedCustom)].label;
+            return static_cast<bool>(outIcon);
+        }
+        return false;
+    };
+
+    // --- Page 0: Emoji ---------------------------------------------------
+    auto toGridIcons = [](const std::vector<LibraryIconEntry>& entries,
+                          bool removable)
+    {
+        std::vector<ui::Form::GridIcon> items;
+        items.reserve(entries.size());
+        for (const LibraryIconEntry& e : entries)
+        {
+            ui::Form::GridIcon item;
+            item.label = e.label;
+            if (e.icon)
+            {
+                e.icon->AddRef();
+                item.icon.Reset(e.icon.Get());
+            }
+            item.removable = removable;
+            items.push_back(std::move(item));
+        }
+        return items;
+    };
+
+    form.AddPage(UiText(L"Emoji 图标"));
+    form.AddSection(UiText(L"点击选择 Emoji（双击立即应用）"));
+    auto& emojiGrid = form.AddIconGrid(
+        UiText(L"暂无 Emoji 图标"),
+        [this, toGridIcons]()
+        {
+            return toGridIcons(emojiLibrary_, false);
+        },
+        [&](size_t)
+        {
+            selectedCustom = -1;
+            activeSource = 1;
+        });
+    emojiGrid.selectedGridIndex = &selectedEmoji;
+    emojiGrid.onGridActivate = [&](size_t idx)
+    {
+        selectedEmoji = static_cast<int>(idx);
+        selectedCustom = -1;
+        activeSource = 1;
+        if (commitSelection())
+        {
+            confirmed = true;
+            closed = true;
+        }
+    };
+
+    // --- Page 1: Custom icons --------------------------------------------
+    form.AddPage(UiText(L"自定义图标"));
+    form.AddSection(UiText(L"搜集的图片与 ICO"));
+    form.AddAction(
+        UiText(L"添加图片 / ICO"), UiText(L"添加文件…"),
+        [&]()
+        {
+            const auto picked = PickIconLibraryFiles();
+            if (!picked.empty() && ImportFilesToIconLibrary(picked) > 0)
+            {
+                selectedCustom = customIconLibrary_.empty() ? -1 : 0;
+                selectedEmoji = -1;
+                activeSource = selectedCustom >= 0 ? 2 : 0;
+                form.Refresh();
+            }
+        });
+    auto& customGrid = form.AddIconGrid(
+        UiText(L"暂无自定义图标"),
+        [this, toGridIcons]()
+        {
+            return toGridIcons(customIconLibrary_, true);
+        },
+        [&](size_t)
+        {
+            selectedEmoji = -1;
+            activeSource = 2;
+        },
+        [&](size_t idx)
+        {
+            RemoveCustomLibraryIcon(idx);
+            if (selectedCustom >= static_cast<int>(customIconLibrary_.size()))
+            {
+                selectedCustom = -1;
+                if (activeSource == 2)
+                {
+                    activeSource = 0;
+                }
+            }
+        });
+    customGrid.acceptDropHighlight = true;
+    customGrid.selectedGridIndex = &selectedCustom;
+    customGrid.dynamicEmptySubtext = [this]()
+    {
+        return std::wstring(UiText(
+            L"点击上方「添加文件…」或直接将图片、ICO 拖入此处"));
+    };
+    customGrid.onGridActivate = [&](size_t idx)
+    {
+        selectedCustom = static_cast<int>(idx);
+        selectedEmoji = -1;
+        activeSource = 2;
+        if (commitSelection())
+        {
+            confirmed = true;
+            closed = true;
+        }
+    };
+
+    form.canDropFiles = [&]() { return form.CurrentPage() == 1; };
+    form.onDropFiles = [&](const std::vector<std::wstring>& dropped)
+    {
+        if (ImportFilesToIconLibrary(dropped) > 0)
+        {
+            selectedCustom = customIconLibrary_.empty() ? -1 : 0;
+            selectedEmoji = -1;
+            activeSource = selectedCustom >= 0 ? 2 : 0;
+            form.Refresh();
+        }
+    };
+
+    constexpr int kBtnUse = 1;
+    constexpr int kBtnCancel = 2;
+    form.AddButton(kBtnCancel, UiText(L"取消"));
+    form.AddButton(kBtnUse, UiText(L"使用所选图标"), ui::ButtonRole::Primary);
+
+    form.onClose = [&]() { closed = true; };
+    form.onButton = [&](int id)
+    {
+        if (id == kBtnCancel)
+        {
+            closed = true;
+            return;
+        }
+        if (id == kBtnUse)
+        {
+            if (commitSelection())
+            {
+                confirmed = true;
+                closed = true;
+            }
+        }
+    };
+
+    ui::Form::Options options;
+    options.owner = owner;
+    options.instance = instance_;
+    options.title = UiText(L"从图标库选择");
+    options.width = 560.0f;
+    options.height = 500.0f;
+    options.navigation = ui::Navigation::Segmented;
+    options.icon = AppIconHandle();
+    options.center = CurrentWorkArea();
+
+    if (!form.Create(options))
+    {
+        return false;
+    }
+
+    const bool hadParentEnabled =
+        (parentOwner && IsWindow(parentOwner))
+            ? (EnableWindow(parentOwner, FALSE) == FALSE)
+            : false;
+    RunModal(form.Handle(), closed);
+    if (parentOwner && IsWindow(parentOwner))
+    {
+        EnableWindow(parentOwner, hadParentEnabled ? TRUE : FALSE);
+        SetForegroundWindow(parentOwner);
+    }
+    form.Destroy();
+    return confirmed;
 }
 
 // ---------------------------------------------------------------------------
@@ -6173,6 +10369,7 @@ void App::RunModal(HWND window, const bool& closed)
     // Keep the dock non-interactive, but continue its frame clock while the
     // dialog owns the nested message loop. This lets the dock glide closed
     // instead of freezing in its hovered state.
+    const bool previousModal = modal_;
     modal_ = true;
     mouseActive_ = false;
     WakeAnimation();
@@ -6225,7 +10422,7 @@ void App::RunModal(HWND window, const bool& closed)
         }
     }
 
-    modal_ = false;
+    modal_ = previousModal;
     needsRender_ = true;
 }
 
@@ -6297,6 +10494,9 @@ void App::LoadSettingsModel(const DockSettings& s)
     m.autoHide = s.autoHide;
     m.autoHideDelay = s.autoHideDelayMs;
     m.autoHideSpeed = s.autoHideAnimationMs;
+    m.notifyAttention = s.notifyAttention;
+    m.blockBottomTaskbar = s.blockBottomTaskbar;
+    m.trayCornerHotzone = s.trayCornerHotzone;
 
     m.backgroundOpacity = Percent(s.backgroundOpacity);
     m.dockCorner = static_cast<int>(std::lround(s.cornerRadius));
@@ -6335,6 +10535,18 @@ void App::PreviewSettings()
     s.autoHide = m.autoHide;
     s.autoHideDelayMs = m.autoHideDelay;
     s.autoHideAnimationMs = m.autoHideSpeed;
+    s.notifyAttention = m.notifyAttention;
+    s.blockBottomTaskbar = m.blockBottomTaskbar;
+    s.trayCornerHotzone = m.trayCornerHotzone;
+    if (!s.notifyAttention)
+    {
+        for (auto& item : items_)
+        {
+            item->hasAttention = false;
+            item->attentionBounceActive = false;
+            item->attentionBounceElapsed = 0.0;
+        }
+    }
     s.magnification = static_cast<float>(m.magnify) / 10.0f;
     s.cornerRadius = static_cast<float>(m.dockCorner);
     s.tooltipScale = static_cast<float>(m.tooltipScale) / 100.0f;
@@ -6355,6 +10567,7 @@ void App::PreviewSettings()
     s.tooltipOpacity = static_cast<float>(m.tooltipOpacity) / 100.0f;
     s.tooltipFadeSeconds = static_cast<float>(m.tooltipFade) / 1000.0f;
 
+    UpdateBottomTaskbarBlocking();
     RebuildMetrics();
     CheckFullscreen();
 
@@ -6366,6 +10579,9 @@ void App::PreviewSettings()
 
 bool App::ShowSettings(int initialPage)
 {
+    EnsureEmojiLibraryLoaded();
+    ReloadCustomIconLibrary();
+
     settings_ = SettingsEditor{};
     settings_.original = config_.settings;
     LoadSettingsModel(config_.settings);
@@ -6392,6 +10608,13 @@ bool App::ShowSettings(int initialPage)
         swprintf(text, 16, L"%.1f×", static_cast<double>(value) / 10.0);
         return std::wstring(text);
     });
+    form.AddSwitch(UiText(L"消息提醒"), &m.notifyAttention,
+                   UiText(L"有新消息时图标弹跳 2 下并显示未读红点"));
+    form.AddSwitch(UiText(L"阻止底部任务栏浮现"), &m.blockBottomTaskbar,
+                   UiText(L"隐藏当前屏幕底部的 Windows 任务栏，退出后自动恢复"));
+    form.AddSwitch(UiText(L"右下角呼出托盘"), &m.trayCornerHotzone,
+                   UiText(L"阻止底部任务栏时，鼠标移至屏幕右下角自动临时显示托盘"))
+        .enabled = [this]() { return settings_.blockBottomTaskbar; };
 
     form.AddSection(UiText(L"自动隐藏"));
     form.AddSwitch(UiText(L"自动隐藏/覆盖模式"), &m.autoHide,
@@ -6436,6 +10659,91 @@ bool App::ShowSettings(int initialPage)
     });
     form.AddSlider(UiText(L"不透明度"), &m.strokeOpacity, 0, 100, FormatPercent);
 
+    // --- Icon Library ------------------------------------------------------
+    form.AddPage(UiText(L"图标库"), 0xE8B9, D2D1::ColorF(0xFF9500));
+    form.AddSection(
+        UiText(L"自定义图标"),
+        UiText(L"支持 PNG、ICO、JPG、BMP、WebP，可直接拖入添加；悬停图标右上角可删除。"));
+    auto& libAddAction = form.AddAction(
+        UiText(L"添加图片 / ICO"), UiText(L"添加文件…"),
+        [this]()
+        {
+            const auto picked = PickIconLibraryFiles();
+            if (!picked.empty() && ImportFilesToIconLibrary(picked) > 0
+                && settings_.form)
+            {
+                settings_.form->Refresh();
+            }
+        });
+    libAddAction.secondaryButtonText = UiText(L"打开图标库");
+    libAddAction.onSecondaryButton = []()
+    {
+        const std::wstring dir = GetIconLibraryDir();
+        EnsureDirectoryExists(dir);
+        ShellExecuteW(nullptr, L"open", dir.c_str(),
+                      nullptr, nullptr, SW_SHOWNORMAL);
+    };
+    auto toLibGrid = [](const std::vector<LibraryIconEntry>& entries,
+                        bool removable)
+    {
+        std::vector<ui::Form::GridIcon> items;
+        items.reserve(entries.size());
+        for (const LibraryIconEntry& e : entries)
+        {
+            ui::Form::GridIcon item;
+            item.label = e.label;
+            if (e.icon)
+            {
+                e.icon->AddRef();
+                item.icon.Reset(e.icon.Get());
+            }
+            item.removable = removable;
+            items.push_back(std::move(item));
+        }
+        return items;
+    };
+
+    auto& customLibGrid = form.AddIconGrid(
+        UiText(L"暂无自定义图标"),
+        [this, toLibGrid]()
+        {
+            return toLibGrid(customIconLibrary_, true);
+        },
+        {},
+        [this](size_t idx)
+        {
+            RemoveCustomLibraryIcon(idx);
+        });
+    customLibGrid.acceptDropHighlight = true;
+    customLibGrid.dynamicEmptySubtext = [this]()
+    {
+        return std::wstring(UiText(
+            L"点击上方「添加文件…」或直接将图片、ICO 拖入此处"));
+    };
+
+    form.AddSection(
+        UiText(L"内置 Emoji 图标"),
+        UiText(L"在任意应用、内置图标或合集条目的图标设置中，均可从图标库直接选用。"));
+    form.AddIconGrid(
+        UiText(L"暂无 Emoji 图标"),
+        [this, toLibGrid]()
+        {
+            return toLibGrid(emojiLibrary_, false);
+        });
+
+    form.canDropFiles = [this]()
+    {
+        return settings_.form
+            && settings_.form->CurrentPage() == kSettingsIconLibraryPage;
+    };
+    form.onDropFiles = [this](const std::vector<std::wstring>& dropped)
+    {
+        if (ImportFilesToIconLibrary(dropped) > 0 && settings_.form)
+        {
+            settings_.form->Refresh();
+        }
+    };
+
     // --- Tooltips ----------------------------------------------------------
     form.AddPage(UiText(L"名称气泡"), 0xE8BD, D2D1::ColorF(0x34C759));
     form.AddSection(UiText(L"外观"), UiText(L"运行应用预览沿用这些设置"));
@@ -6474,6 +10782,7 @@ bool App::ShowSettings(int initialPage)
     auto restore = [this]()
     {
         config_.settings = settings_.original;
+        UpdateBottomTaskbarBlocking();
         RebuildMetrics();
         Render();
         WakeAnimation();
@@ -6577,6 +10886,11 @@ void App::PreviewPlate()
         m.bottomColor = DerivedColor(m.topColor);
     }
 
+    if (m.item->kind == DockItemKind::ClockWidget)
+    {
+        config_.settings.clockAnalog = (m.clockStyle == 1);
+    }
+
     PlateStyle& plate = m.item->plate;
     plate.enabled = m.plateEnabled;
     plate.iconScale = static_cast<float>(m.iconScale) / 100.0f;
@@ -6592,7 +10906,7 @@ void App::PreviewPlate()
     Render();
 }
 
-bool App::EditItem(size_t index)
+bool App::EditItem(size_t index, int initialPage)
 {
     if (index >= items_.size() || !window_.Handle())
     {
@@ -6604,19 +10918,33 @@ bool App::EditItem(size_t index)
     m.item = items_[index].get();
     DockItem& item = *m.item;
 
+    const bool isBuiltIn = IsBuiltInDockKind(item.kind);
+    const bool isCollection = item.kind == DockItemKind::Collection;
+    const bool isClock = item.kind == DockItemKind::ClockWidget;
+    const bool allowCustomIconFile = item.kind == DockItemKind::StartButton
+        || item.kind == DockItemKind::SearchButton
+        || item.kind == DockItemKind::SystemTray;
+
     // Snapshot for the live preview rollback on cancel.
     m.originalPlate = item.plate;
     m.originalIconSource = item.iconSource;
+    m.originalClockAnalog = config_.settings.clockAnalog;
 
     m.name = item.name;
     m.path = item.targetPath;
     m.arguments = item.arguments;
-    m.iconLabel = item.iconFile;
+    m.iconLabel = isBuiltIn
+        ? (item.iconFile.empty() ? std::wstring(UiText(L"使用默认图标"))
+                                 : item.iconFile)
+        : item.iconFile;
+    m.clockStyle = config_.settings.clockAnalog ? 1 : 0;
 
     const PlateStyle& own = item.plate;
     const IconBackdrop& global = config_.settings.backdrop;
     m.plateEnabled = own.enabled;
-    m.iconScale = Percent(own.iconScale > 0.0f ? own.iconScale : global.iconScale);
+    m.iconScale = Percent(own.iconScale > 0.0f
+        ? own.iconScale
+        : ((isClock || isCollection) ? 1.0f : global.iconScale));
     m.customOpacity = own.opacity >= 0.0f;
     m.opacity = Percent(own.opacity >= 0.0f ? own.opacity : global.opacity);
     m.topColor = ColorRefOf(own.top, RGB(59, 66, 82));
@@ -6633,107 +10961,481 @@ bool App::EditItem(size_t index)
     m.form = std::make_unique<ui::Form>();
     ui::Form& form = *m.form;
 
-    // --- Shortcut page -------------------------------------------------------
-    form.AddPage(UiText(L"快捷方式"));
-    form.AddSection();
-    form.AddHeader(
-        [this]() -> IWICBitmapSource*
-        {
-            return editor_.item ? editor_.item->iconSource.Get() : nullptr;
-        },
-        [this]() { return editor_.name; },
-        [this]() { return editor_.path; },
-        52.0f);
-
-    form.AddSection(UiText(L"应用"));
-    ui::Form::Control& nameField = form.AddEdit(UiText(L"名称"), &m.name);
-    ui::Form::Control* nameControl = &nameField;
+    ui::Form::Control* nameControl = nullptr;
     ui::Form::Control* pathControl = nullptr;
     ui::Form::Control* iconControl = nullptr;
 
-    pathControl = &form.AddEdit(UiText(L"程序"), &m.path, UiText(L"浏览…"),
-        [this, &pathControl, nameControl, &iconControl]()
+    auto addIconPicker = [&](ui::Form& targetForm)
+    {
+        iconControl = &targetForm.AddEdit(UiText(L"图标文件"), &m.iconLabel,
+            UiText(L"浏览…"),
+            [this, &iconControl]()
+            {
+                const COMDLG_FILTERSPEC filters[] =
+                {
+                    {L"图片或程序 (*.png; *.ico; *.jpg; *.jpeg; *.bmp; *.webp; *.gif; *.exe; *.lnk)",
+                     L"*.png;*.ico;*.jpg;*.jpeg;*.bmp;*.webp;*.gif;*.exe;*.lnk"},
+                    {L"图片或 ICO (*.png; *.ico; *.jpg; *.bmp)",
+                     L"*.png;*.ico;*.jpg;*.jpeg;*.bmp;*.webp;*.gif"},
+                    {L"所有文件 (*.*)", L"*.*"},
+                };
+                const std::wstring path = PickFile(UiText(L"选择图标"), filters,
+                                                   ARRAYSIZE(filters));
+                if (path.empty())
+                {
+                    return;
+                }
+
+                ComPtr<IWICBitmap> icon;
+                const std::wstring ext = GetFileExtension(path);
+                if (EqualsIgnoreCase(ext, L".png")
+                    || EqualsIgnoreCase(ext, L".ico")
+                    || EqualsIgnoreCase(ext, L".jpg")
+                    || EqualsIgnoreCase(ext, L".jpeg")
+                    || EqualsIgnoreCase(ext, L".bmp")
+                    || EqualsIgnoreCase(ext, L".webp")
+                    || EqualsIgnoreCase(ext, L".gif"))
+                {
+                    icon = icons_.LoadImageFile(path, 256);
+                }
+                if (!icon)
+                {
+                    icon = icons_.Inspect(path, 256).icon;
+                }
+
+                if (icon)
+                {
+                    editor_.pendingIcon = icon;
+                    editor_.pendingIconPath = path;
+                    editor_.resetDefaultIcon = false;
+                    editor_.form->SetText(*iconControl, GetFileName(path));
+                    editor_.item->iconSource = editor_.pendingIcon;
+                    editor_.item->icon.Reset();
+                    Render();
+                }
+            });
+        iconControl->readOnly = true;
+        iconControl->secondaryButtonText = UiText(L"从图标库选择");
+        iconControl->onSecondaryButton = [this, &iconControl]()
         {
-            const COMDLG_FILTERSPEC filters[] =
+            ComPtr<IWICBitmap> chosen;
+            std::wstring label;
+            if (ShowIconLibraryPicker(editor_.form->Handle(), chosen, label)
+                && chosen)
             {
-                {L"应用程序 (*.exe; *.lnk)", L"*.exe;*.lnk"},
-                {L"所有文件 (*.*)", L"*.*"},
-            };
-            const std::wstring path = PickFile(UiText(L"选择程序"), filters,
-                                               ARRAYSIZE(filters));
-            if (path.empty())
-            {
-                return;
-            }
-
-            editor_.form->SetText(*pathControl, path);
-
-            // Refresh name and icon from the new target, like a shortcut.
-            AppInfo info = icons_.Inspect(path, 256);
-            if (!info.name.empty())
-            {
-                editor_.form->SetText(*nameControl, info.name);
-            }
-            if (info.icon)
-            {
-                editor_.pendingIcon = info.icon;
+                editor_.pendingIcon = chosen;
                 editor_.pendingIconPath.clear();
-                editor_.form->SetText(*iconControl, UiText(L"来自所选程序"));
+                editor_.resetDefaultIcon = false;
+                editor_.form->SetText(
+                    *iconControl,
+                    std::wstring(UiText(L"图标库：")) + label);
                 editor_.item->iconSource = editor_.pendingIcon;
                 editor_.item->icon.Reset();
                 Render();
             }
-        });
+        };
+    };
 
-    form.AddEdit(UiText(L"附加命令"), &m.arguments);
+    struct DraftColEntry
+    {
+        CollectionEntry entry;
+        ComPtr<IWICBitmap> icon;
+        bool iconDirty = false;
+    };
+    int colMode = item.collectionIsFolder ? 1 : 0;
+    ui::Form::Control* colTypeChoice = nullptr;
+    std::vector<DraftColEntry> draftColEntries;
+    std::vector<DraftColEntry> folderPreviewColEntries;
 
-    iconControl = &form.AddEdit(UiText(L"图标文件"), &m.iconLabel,
-        UiText(L"浏览…"),
-        [this, &iconControl]()
+    auto cleanColSubtitle = [](const std::wstring& filePath) -> std::wstring
+    {
+        std::wstring parent = GetParentDirectory(filePath);
+        while (parent.size() > 3
+               && (parent.back() == L'\\' || parent.back() == L'/'))
         {
-            const COMDLG_FILTERSPEC filters[] =
+            parent.pop_back();
+        }
+        return parent;
+    };
+
+    auto loadColFolderPreview = [&](const std::wstring& dir)
+    {
+        folderPreviewColEntries.clear();
+        if (!IsDirectoryPath(dir))
+        {
+            return;
+        }
+        std::vector<CollectionEntry> scanned =
+            EnumerateFolderCollectionEntries(dir);
+        const size_t limit = (std::min)(
+            scanned.size(), static_cast<size_t>(30));
+        folderPreviewColEntries.reserve(limit);
+        for (size_t i = 0; i < limit; ++i)
+        {
+            DraftColEntry d;
+            d.entry = std::move(scanned[i]);
+            d.icon = icons_.Inspect(d.entry.path, 48).icon;
+            folderPreviewColEntries.push_back(std::move(d));
+        }
+    };
+
+    auto addDraftColPaths = [&](const std::vector<std::wstring>& paths)
+    {
+        for (const std::wstring& rawPath : paths)
+        {
+            if (rawPath.empty())
             {
-                {L"图片或程序 (*.png; *.exe; *.lnk)", L"*.png;*.exe;*.lnk"},
-                {L"图片 (*.png)", L"*.png"},
-                {L"所有文件 (*.*)", L"*.*"},
-            };
-            const std::wstring path = PickFile(UiText(L"选择图标"), filters,
-                                               ARRAYSIZE(filters));
-            if (path.empty())
+                continue;
+            }
+            const bool isDir = IsDirectoryPath(rawPath);
+            const std::wstring normalized = isDir
+                ? NormalizeFolderPath(rawPath) : rawPath;
+
+            const bool duplicate = std::any_of(
+                draftColEntries.begin(), draftColEntries.end(),
+                [&](const DraftColEntry& existing)
+                {
+                    return EqualsIgnoreCase(existing.entry.path, normalized);
+                });
+            if (duplicate)
             {
-                return;
+                continue;
             }
 
-            ComPtr<IWICBitmap> icon;
-            if (GetFileExtension(path) == L".png")
+            DraftColEntry draft;
+            draft.entry.path = normalized;
+            if (isDir)
             {
-                icon = icons_.LoadFromCache(path);
+                draft.entry.resolvedPath = normalized;
+                draft.entry.name = GetFileName(normalized);
+                if (draft.entry.name.empty())
+                {
+                    draft.entry.name = GetShellDisplayName(normalized);
+                }
+                if (draft.entry.name.empty())
+                {
+                    draft.entry.name = normalized;
+                }
+                draft.icon = icons_.Inspect(normalized, 128).icon;
             }
             else
             {
-                icon = icons_.Inspect(path, 256).icon;
+                AppInfo info = icons_.Inspect(normalized, 128);
+                draft.entry.resolvedPath = info.resolvedPath.empty()
+                    ? normalized : info.resolvedPath;
+                draft.entry.arguments = GetFileExtension(normalized) == L".lnk"
+                    ? std::wstring() : info.arguments;
+                draft.entry.name = info.name;
+                if (draft.entry.name.empty())
+                {
+                    draft.entry.name = FriendlyCollectionItemName(
+                        GetFileName(normalized), false);
+                }
+                draft.icon = std::move(info.icon);
             }
+            draftColEntries.push_back(std::move(draft));
+        }
+    };
 
-            if (icon)
+    if (isCollection)
+    {
+        if (item.collectionIsFolder)
+        {
+            loadColFolderPreview(item.targetPath);
+        }
+        else
+        {
+            const std::wstring cacheDir = GetIconCacheDir();
+            draftColEntries.reserve(item.collectionEntries.size());
+            for (const CollectionEntry& sub : item.collectionEntries)
             {
-                editor_.pendingIcon = icon;
-                editor_.pendingIconPath = path;
-                editor_.form->SetText(*iconControl, GetFileName(path));
-                editor_.item->iconSource = editor_.pendingIcon;
-                editor_.item->icon.Reset();
-                Render();
+                DraftColEntry d;
+                d.entry = sub;
+                if (!sub.iconFile.empty())
+                {
+                    d.icon = icons_.LoadFromCache(cacheDir + L"\\" + sub.iconFile);
+                }
+                if (!d.icon && !sub.path.empty())
+                {
+                    d.icon = icons_.Inspect(sub.path, 128).icon;
+                }
+                draftColEntries.push_back(std::move(d));
             }
-        });
-    iconControl->readOnly = true;
+        }
+    }
+
+    if (isCollection)
+    {
+        // --- Collection page -------------------------------------------------
+        form.AddPage(UiText(L"合集"));
+        form.AddSection();
+        form.AddHeader(
+            [this]() -> IWICBitmapSource*
+            {
+                return editor_.item ? editor_.item->iconSource.Get() : nullptr;
+            },
+            [this]() { return editor_.name; },
+            [this, &colMode, &draftColEntries]()
+            {
+                return colMode == 1
+                    ? (editor_.path.empty()
+                        ? std::wstring(UiText(L"文件夹合集（未选择目录）"))
+                        : editor_.path)
+                    : (std::wstring(UiText(L"自定义合集 · "))
+                       + std::to_wstring(draftColEntries.size())
+                       + UiText(L" 项"));
+            },
+            52.0f);
+
+        form.AddSection(UiText(L"合集设置"));
+        ui::Form::Control& nameField = form.AddEdit(UiText(L"名称"), &m.name);
+        nameControl = &nameField;
+
+        colTypeChoice = &form.AddChoice(
+            UiText(L"合集类型"), &colMode,
+            {
+                UiText(L"自定义合集（多来源手动添加）"),
+                UiText(L"监控文件夹（自动同步目录变化）"),
+            });
+
+        pathControl = &form.AddEdit(
+            UiText(L"监控文件夹"), &m.path, UiText(L"浏览…"),
+            [this, &pathControl, &nameControl, &loadColFolderPreview]()
+            {
+                const std::wstring picked = PickFolder(UiText(L"选择文件夹"));
+                if (picked.empty())
+                {
+                    return;
+                }
+                const std::wstring norm = NormalizeFolderPath(picked);
+                editor_.form->SetText(*pathControl, norm);
+                if (editor_.name.empty())
+                {
+                    const std::wstring leaf = GetFileName(norm);
+                    if (!leaf.empty())
+                    {
+                        editor_.form->SetText(*nameControl, leaf);
+                    }
+                }
+                loadColFolderPreview(norm);
+                editor_.form->Refresh();
+            });
+        pathControl->enabled = [&colMode]() { return colMode == 1; };
+
+        form.AddSection(
+            UiText(L"添加条目"),
+            UiText(L"自定义合集支持修改每项的名称与图标；如需自动同步整个目录，请在上方选择“监控文件夹”"));
+        form.AddAction(
+            UiText(L"添加文件"), UiText(L"添加文件…"),
+            [this, &addDraftColPaths]()
+            {
+                const std::vector<std::wstring> files = PickCollectionFiles();
+                if (!files.empty())
+                {
+                    addDraftColPaths(files);
+                    editor_.form->Refresh();
+                }
+            }).enabled = [&colMode]() { return colMode == 0; };
+
+        form.AddSection(UiText(L"合集内容"));
+        ui::Form::Control& listCtrl = form.AddItemList(
+            UiText(L"暂无条目：可拖入文件到这里"),
+            [&]()
+            {
+                std::vector<ui::Form::ListItem> out;
+                const std::vector<DraftColEntry>& src =
+                    (colMode == 1) ? folderPreviewColEntries : draftColEntries;
+                out.reserve(src.size());
+                for (const DraftColEntry& d : src)
+                {
+                    ui::Form::ListItem li;
+                    li.title = d.entry.name;
+                    li.subtitle = cleanColSubtitle(d.entry.path);
+                    li.icon = AsBitmapSource(d.icon.Get());
+                    out.push_back(std::move(li));
+                }
+                return out;
+            },
+            [&](size_t idx)
+            {
+                if (colMode == 0 && idx < draftColEntries.size())
+                {
+                    draftColEntries.erase(
+                        draftColEntries.begin()
+                        + static_cast<ptrdiff_t>(idx));
+                }
+            });
+        listCtrl.dynamicEmptyText = [this, &colMode]() -> std::wstring
+        {
+            return colMode == 1
+                ? std::wstring(UiText(L"暂无目录：可选择或拖入文件夹到这里"))
+                : std::wstring(UiText(L"暂无条目：可拖入文件到这里"));
+        };
+        listCtrl.dynamicEmptySubtext = [this, &colMode]() -> std::wstring
+        {
+            return colMode == 1
+                ? std::wstring(UiText(L"此模式自动监控整个文件夹内容并实时同步，不是批量导入"))
+                : std::wstring(UiText(L"支持程序、快捷方式、网址或文件，或点击上方「添加文件…」"));
+        };
+        listCtrl.dynamicDropFooter = [this, &colMode]() -> std::wstring
+        {
+            return colMode == 1
+                ? std::wstring(UiText(L"拖入其他文件夹可切换监控目录"))
+                : std::wstring(UiText(L"可继续拖入文件到这里添加"));
+        };
+        listCtrl.listEditable = [&colMode]() { return colMode == 0; };
+        listCtrl.editButtonText = UiText(L"编辑");
+        listCtrl.onListEdit = [this, &colMode, &draftColEntries](size_t idx)
+        {
+            if (colMode == 0 && idx < draftColEntries.size())
+            {
+                ShowEditCollectionEntryDialog(
+                    editor_.form->Handle(),
+                    draftColEntries[idx].entry,
+                    draftColEntries[idx].icon,
+                    draftColEntries[idx].iconDirty);
+            }
+        };
+
+        form.onDropFiles = [&, pathControl](const std::vector<std::wstring>& dropped)
+        {
+            if (colMode == 1)
+            {
+                for (const std::wstring& raw : dropped)
+                {
+                    std::wstring dir;
+                    if (IsDirectoryPath(raw))
+                    {
+                        dir = NormalizeFolderPath(raw);
+                    }
+                    else if (GetFileExtension(raw) == L".lnk")
+                    {
+                        std::wstring resolved;
+                        std::wstring args;
+                        if (ResolveShortcut(raw, resolved, args)
+                            && IsDirectoryPath(resolved))
+                        {
+                            dir = NormalizeFolderPath(resolved);
+                        }
+                    }
+                    if (!dir.empty())
+                    {
+                        if (pathControl)
+                        {
+                            editor_.form->SetText(*pathControl, dir);
+                        }
+                        loadColFolderPreview(dir);
+                        break;
+                    }
+                }
+            }
+            else
+            {
+                addDraftColPaths(dropped);
+            }
+        };
+    }
+    else if (!isBuiltIn)
+    {
+        // --- Shortcut page ---------------------------------------------------
+        form.AddPage(UiText(L"快捷方式"));
+        form.AddSection();
+        form.AddHeader(
+            [this]() -> IWICBitmapSource*
+            {
+                return editor_.item ? editor_.item->iconSource.Get() : nullptr;
+            },
+            [this]() { return editor_.name; },
+            [this]() { return editor_.path; },
+            52.0f);
+
+        form.AddSection(UiText(L"应用"));
+        ui::Form::Control& nameField = form.AddEdit(UiText(L"名称"), &m.name);
+        nameControl = &nameField;
+
+        pathControl = &form.AddEdit(UiText(L"程序"), &m.path, UiText(L"浏览…"),
+            [this, &pathControl, &nameControl, &iconControl]()
+            {
+                const COMDLG_FILTERSPEC filters[] =
+                {
+                    {L"应用程序 (*.exe; *.lnk)", L"*.exe;*.lnk"},
+                    {L"所有文件 (*.*)", L"*.*"},
+                };
+                const std::wstring path = PickFile(UiText(L"选择程序"), filters,
+                                                   ARRAYSIZE(filters));
+                if (path.empty())
+                {
+                    return;
+                }
+
+                editor_.form->SetText(*pathControl, path);
+
+                // Refresh name and icon from the new target, like a shortcut.
+                AppInfo info = icons_.Inspect(path, 256);
+                if (!info.name.empty())
+                {
+                    editor_.form->SetText(*nameControl, info.name);
+                }
+                if (info.icon)
+                {
+                    editor_.pendingIcon = info.icon;
+                    editor_.pendingIconPath.clear();
+                    editor_.form->SetText(*iconControl, UiText(L"来自所选程序"));
+                    editor_.item->iconSource = editor_.pendingIcon;
+                    editor_.item->icon.Reset();
+                    Render();
+                }
+            });
+
+        form.AddEdit(UiText(L"附加命令"), &m.arguments);
+        addIconPicker(form);
+    }
 
     // --- Appearance page -----------------------------------------------------
     auto plateOn = [this]() { return editor_.plateEnabled; };
 
     form.AddPage(UiText(L"图标外观"));
+    if (isBuiltIn)
+    {
+        const std::wstring headerTitle = isClock
+            ? std::wstring(UiText(L"数字时钟"))
+            : (item.kind == DockItemKind::TrashWidget
+                ? std::wstring(UiText(L"回收站")) : item.name);
+        const std::wstring headerSubtitle = isClock
+            ? item.name
+            : std::wstring(UiText(L"内置 Dock 应用"));
+
+        form.AddSection();
+        form.AddHeader(
+            [this]() -> IWICBitmapSource*
+            {
+                return editor_.item ? editor_.item->iconSource.Get() : nullptr;
+            },
+            [headerTitle]() { return headerTitle; },
+            [headerSubtitle]() { return headerSubtitle; },
+            48.0f);
+
+        if (isClock)
+        {
+            form.AddSection(UiText(L"时钟显示"));
+            form.AddChoice(UiText(L"显示样式"), &m.clockStyle,
+                           {UiText(L"数字显示"), UiText(L"表盘显示")});
+        }
+        else if (allowCustomIconFile)
+        {
+            form.AddSection(UiText(L"图标"));
+            addIconPicker(form);
+        }
+    }
+
     form.AddSection(UiText(L"底板"));
     form.AddSwitch(UiText(L"启用圆角底板"), &m.plateEnabled);
-    form.AddSlider(UiText(L"图标比例"), &m.iconScale, 50, 150, FormatPercent)
-        .enabled = plateOn;
+    auto& scaleSlider =
+        form.AddSlider(UiText(L"图标比例"), &m.iconScale, 50, 150, FormatPercent);
+    if (!isClock && !isCollection)
+    {
+        scaleSlider.enabled = plateOn;
+    }
     form.AddSwitch(UiText(L"自定义透明度"), &m.customOpacity).enabled = plateOn;
     form.AddSlider(UiText(L"透明度"), &m.opacity, 0, 100, FormatPercent)
         .enabled = [this]()
@@ -6787,6 +11489,10 @@ bool App::EditItem(size_t index)
     {
         if (editor_.item)
         {
+            if (editor_.item->kind == DockItemKind::ClockWidget)
+            {
+                config_.settings.clockAnalog = editor_.originalClockAnalog;
+            }
             editor_.item->plate = editor_.originalPlate;
             editor_.item->iconSource = editor_.originalIconSource;
             editor_.item->icon.Reset();
@@ -6794,11 +11500,26 @@ bool App::EditItem(size_t index)
         }
     };
 
-    form.onChange = [this](ui::Form::Control& control)
+    form.onChange = [this, isCollection, colTypeChoice, pathControl, &colMode,
+                     &loadColFolderPreview](ui::Form::Control& control)
     {
+        if (isCollection && &control == colTypeChoice)
+        {
+            if (colMode == 1 && !editor_.path.empty())
+            {
+                loadColFolderPreview(NormalizeFolderPath(editor_.path));
+            }
+            editor_.form->Refresh();
+            return;
+        }
         if (control.kind != ui::Form::Kind::Edit)
         {
             PreviewPlate();
+        }
+        else if (isCollection && &control == pathControl && colMode == 1)
+        {
+            loadColFolderPreview(NormalizeFolderPath(editor_.path));
+            editor_.form->Refresh();
         }
     };
     form.onClose = [this, restorePlate]()
@@ -6809,7 +11530,9 @@ bool App::EditItem(size_t index)
         }
         editor_.closed = true;
     };
-    form.onButton = [this, restorePlate](int id)
+    form.onButton = [this, restorePlate, isBuiltIn, isCollection, isClock,
+                     allowCustomIconFile, &iconControl, &colMode,
+                     &draftColEntries](int id)
     {
         switch (id)
         {
@@ -6821,17 +11544,83 @@ bool App::EditItem(size_t index)
         case kButtonRestore:
         {
             const IconBackdrop& backdrop = config_.settings.backdrop;
-            editor_.plateEnabled = true;
-            editor_.iconScale = Percent(backdrop.iconScale);
-            editor_.customOpacity = false;
-            editor_.opacity = Percent(backdrop.opacity);
-            editor_.customBottom = false;
-            editor_.customStroke = false;
-            editor_.customStrokeOpacity = false;
-            editor_.strokeOpacity = Percent(backdrop.strokeOpacity);
-            editor_.topColor = RGB(255, 255, 255);
-            editor_.bottomColor = RGB(235, 235, 235);
-            editor_.strokeColor = RGB(255, 255, 255);
+            if (isClock)
+            {
+                editor_.clockStyle = 0;
+                editor_.plateEnabled = true;
+                editor_.iconScale = 100;
+                editor_.customOpacity = true;
+                editor_.opacity = 82;
+                editor_.customBottom = true;
+                editor_.topColor = RGB(0x2B, 0x3B, 0x54);
+                editor_.bottomColor = RGB(0x18, 0x22, 0x33);
+                editor_.customStroke = false;
+                editor_.strokeColor = RGB(255, 255, 255);
+                editor_.customStrokeOpacity = true;
+                editor_.strokeOpacity = 34;
+            }
+            else if (isCollection)
+            {
+                editor_.plateEnabled = true;
+                editor_.iconScale = 100;
+                editor_.customOpacity = true;
+                editor_.opacity = 80;
+                editor_.customBottom = true;
+                editor_.topColor = RGB(0x26, 0x32, 0x4A);
+                editor_.bottomColor = RGB(0x1A, 0x23, 0x36);
+                editor_.customStroke = false;
+                editor_.strokeColor = RGB(255, 255, 255);
+                editor_.customStrokeOpacity = true;
+                editor_.strokeOpacity = 34;
+            }
+            else if (isBuiltIn)
+            {
+                editor_.plateEnabled = false;
+                editor_.iconScale = Percent(backdrop.iconScale);
+                editor_.customOpacity = false;
+                editor_.opacity = Percent(backdrop.opacity);
+                editor_.customBottom = false;
+                editor_.customStroke = false;
+                editor_.customStrokeOpacity = false;
+                editor_.strokeOpacity = Percent(backdrop.strokeOpacity);
+                editor_.topColor = RGB(255, 255, 255);
+                editor_.bottomColor = RGB(235, 235, 235);
+                editor_.strokeColor = RGB(255, 255, 255);
+
+                if (allowCustomIconFile && editor_.item)
+                {
+                    editor_.resetDefaultIcon = true;
+                    editor_.pendingIcon = CreateSystemDockGlyph(
+                        icons_.Factory(),
+                        editor_.item->kind == DockItemKind::StartButton
+                            ? SystemDockGlyph::Start
+                            : (editor_.item->kind == DockItemKind::SystemTray
+                                   ? SystemDockGlyph::SystemTray
+                                   : SystemDockGlyph::Search));
+                    editor_.pendingIconPath.clear();
+                    editor_.item->iconSource = editor_.pendingIcon;
+                    editor_.item->icon.Reset();
+                    if (iconControl)
+                    {
+                        editor_.form->SetText(*iconControl,
+                                              UiText(L"使用默认图标"));
+                    }
+                }
+            }
+            else
+            {
+                editor_.plateEnabled = true;
+                editor_.iconScale = Percent(backdrop.iconScale);
+                editor_.customOpacity = false;
+                editor_.opacity = Percent(backdrop.opacity);
+                editor_.customBottom = false;
+                editor_.customStroke = false;
+                editor_.customStrokeOpacity = false;
+                editor_.strokeOpacity = Percent(backdrop.strokeOpacity);
+                editor_.topColor = RGB(255, 255, 255);
+                editor_.bottomColor = RGB(235, 235, 235);
+                editor_.strokeColor = RGB(255, 255, 255);
+            }
             editor_.form->Refresh();
             PreviewPlate();
             break;
@@ -6846,6 +11635,161 @@ bool App::EditItem(size_t index)
             }
 
             DockItem& target = *editor_.item;
+
+            if (isCollection)
+            {
+                std::wstring colName = editor_.name;
+                const std::wstring cacheDir = GetIconCacheDir();
+                std::vector<std::wstring> oldIconFiles;
+                if (!target.collectionIsFolder)
+                {
+                    for (const CollectionEntry& prev : target.collectionEntries)
+                    {
+                        if (!prev.iconFile.empty())
+                        {
+                            oldIconFiles.push_back(prev.iconFile);
+                        }
+                    }
+                }
+
+                if (colMode == 1)
+                {
+                    const std::wstring norm = NormalizeFolderPath(editor_.path);
+                    if (!IsDirectoryPath(norm))
+                    {
+                        ShowAlert(UiText(L"请选择有效文件夹"),
+                                  UiText(L"文件夹合集需要指定一个存在的本地目录。"),
+                                  L"好", nullptr);
+                        break;
+                    }
+                    target.collectionIsFolder = true;
+                    target.targetPath = norm;
+                    target.resolvedPath = norm;
+                    target.collectionFolderStamp = 0;
+                    for (const std::wstring& oldFile : oldIconFiles)
+                    {
+                        DeleteFileIfExists(cacheDir + L"\\" + oldFile);
+                    }
+                    RefreshCollectionPreview(target, true);
+                    if (colName.empty())
+                    {
+                        colName = GetFileName(target.targetPath);
+                    }
+                }
+                else
+                {
+                    target.collectionIsFolder = false;
+                    target.targetPath.clear();
+                    target.resolvedPath.clear();
+                    target.collectionFolderStamp = 0;
+
+                    target.collectionEntries.clear();
+                    target.collectionEntries.reserve(draftColEntries.size());
+                    for (DraftColEntry& draft : draftColEntries)
+                    {
+                        if (draft.icon)
+                        {
+                            if (draft.iconDirty || draft.entry.iconFile.empty())
+                            {
+                                const std::wstring stamp = draft.iconDirty
+                                    ? (L"_" + std::to_wstring(GetTickCount64()))
+                                    : std::wstring();
+                                draft.entry.iconFile = MakeCollectionIconFile(
+                                    draft.entry.path + stamp);
+                            }
+                            const std::wstring cachePath =
+                                cacheDir + L"\\" + draft.entry.iconFile;
+                            if (draft.iconDirty || !FileExists(cachePath))
+                            {
+                                icons_.SaveToCache(draft.icon.Get(), cachePath);
+                            }
+                        }
+                        target.collectionEntries.push_back(
+                            std::move(draft.entry));
+                    }
+
+                    for (const std::wstring& oldFile : oldIconFiles)
+                    {
+                        const bool kept = std::any_of(
+                            target.collectionEntries.begin(),
+                            target.collectionEntries.end(),
+                            [&](const CollectionEntry& cur)
+                            {
+                                return EqualsIgnoreCase(cur.iconFile, oldFile);
+                            });
+                        if (!kept)
+                        {
+                            DeleteFileIfExists(cacheDir + L"\\" + oldFile);
+                        }
+                    }
+
+                    RefreshCollectionPreview(target, false);
+                }
+
+                if (colName.empty())
+                {
+                    colName = UiText(L"合集");
+                }
+                target.name = colName;
+
+                PreviewPlate();
+                PlateStyle& plate = target.plate;
+                const float chosen =
+                    static_cast<float>(editor_.iconScale) / 100.0f;
+                plate.iconScale =
+                    std::abs(chosen - 1.0f) < 0.005f ? 0.0f : chosen;
+
+                editor_.saved = true;
+                editor_.closed = true;
+                break;
+            }
+
+            if (isBuiltIn)
+            {
+                if (allowCustomIconFile)
+                {
+                    if (editor_.resetDefaultIcon)
+                    {
+                        if (!target.iconFile.empty())
+                        {
+                            DeleteFileIfExists(GetIconCacheDir() + L"\\"
+                                               + target.iconFile);
+                            target.iconFile.clear();
+                        }
+                        if (editor_.pendingIcon)
+                        {
+                            target.iconSource = editor_.pendingIcon;
+                            target.icon.Reset();
+                        }
+                    }
+                    else if (editor_.pendingIcon)
+                    {
+                        if (target.iconFile.empty())
+                        {
+                            target.iconFile = target.id + L".png";
+                        }
+                        target.iconSource = editor_.pendingIcon;
+                        target.icon.Reset();
+                        icons_.SaveToCache(
+                            editor_.pendingIcon.Get(),
+                            GetIconCacheDir() + L"\\" + target.iconFile);
+                    }
+                }
+
+                PreviewPlate();
+                PlateStyle& plate = target.plate;
+                const float chosen =
+                    static_cast<float>(editor_.iconScale) / 100.0f;
+                const float baseScale = isClock
+                    ? 1.0f : config_.settings.backdrop.iconScale;
+                plate.iconScale =
+                    std::abs(chosen - baseScale) < 0.005f ? 0.0f : chosen;
+
+                editor_.saved = true;
+                editor_.closed = true;
+                break;
+            }
+
             std::wstring name = editor_.name;
             const std::wstring path = editor_.path;
             std::wstring arguments = editor_.arguments;
@@ -6889,6 +11833,10 @@ bool App::EditItem(size_t index)
 
             if (editor_.pendingIcon)
             {
+                if (target.iconFile.empty())
+                {
+                    target.iconFile = target.id + L".png";
+                }
                 target.iconSource = editor_.pendingIcon;
                 target.icon.Reset();
 
@@ -6922,15 +11870,26 @@ bool App::EditItem(size_t index)
         }
     };
 
+    if (!isBuiltIn && initialPage > 0)
+    {
+        form.SelectPage(initialPage);
+    }
+
+    const std::wstring titleName = isClock
+        ? std::wstring(UiText(L"数字时钟"))
+        : (item.kind == DockItemKind::TrashWidget
+            ? std::wstring(UiText(L"回收站")) : item.name);
+
     ui::Form::Options options;
     options.owner = window_.Handle();
     options.instance = instance_;
     // The title names the app being configured so the user always knows
     // which entry they are editing.
-    options.title = std::wstring(UiText(L"图标配置 — ")) + item.name;
+    options.title = std::wstring(UiText(L"图标配置 — ")) + titleName;
     options.width = 560.0f;
     options.height = 600.0f;
-    options.navigation = ui::Navigation::Segmented;
+    options.navigation = isBuiltIn
+        ? ui::Navigation::None : ui::Navigation::Segmented;
     options.icon = AppIconHandle();
     options.center = CurrentWorkArea();
 

@@ -104,6 +104,246 @@ void BoxBlurVertical(float* data, int width, int height, int radius)
     }
 }
 
+void DrawExtendedDigit(ID2D1RenderTarget* rt,
+                       ID2D1Factory* d2d,
+                       ID2D1Brush* brush,
+                       ID2D1StrokeStyle* strokeStyle,
+                       int digit,
+                       const D2D1_RECT_F& box,
+                       float strokeWidth)
+{
+    if (!rt || !d2d || !brush)
+    {
+        return;
+    }
+
+    const float half = strokeWidth * 0.5f;
+    const float L = box.left + half;
+    const float R = box.right - half;
+    const float T = box.top + half;
+    const float B = box.bottom - half;
+    const float W = R - L;
+    const float H = B - T;
+    if (W <= 1.0f || H <= 1.0f)
+    {
+        return;
+    }
+
+    const float M = (T + B) * 0.5f;
+    const float cr = (std::min)(W * 0.26f, H * 0.32f);
+    const float mr = (std::min)(W * 0.24f, (M - T) * 0.50f);
+
+    auto drawPath = [&](auto&& build)
+    {
+        ComPtr<ID2D1PathGeometry> geo;
+        ComPtr<ID2D1GeometrySink> sink;
+        if (FAILED(d2d->CreatePathGeometry(geo.AddressOf()))
+            || FAILED(geo->Open(sink.AddressOf())))
+        {
+            return;
+        }
+        build(sink.Get());
+        if (SUCCEEDED(sink->Close()))
+        {
+            rt->DrawGeometry(geo.Get(), brush, strokeWidth, strokeStyle);
+        }
+    };
+
+    switch (digit)
+    {
+    case 0:
+        rt->DrawRoundedRectangle(
+            D2D1::RoundedRect(D2D1::RectF(L, T, R, B), cr, cr),
+            brush, strokeWidth, strokeStyle);
+        break;
+
+    case 1:
+        drawPath([&](ID2D1GeometrySink* s)
+        {
+            const float stemX = L + W * 0.58f;
+            s->BeginFigure(D2D1::Point2F(stemX, box.top),
+                           D2D1_FIGURE_BEGIN_HOLLOW);
+            s->AddLine(D2D1::Point2F(stemX, box.bottom));
+            s->EndFigure(D2D1_FIGURE_END_OPEN);
+
+            s->BeginFigure(D2D1::Point2F(stemX - half * 0.15f, T + half * 0.10f),
+                           D2D1_FIGURE_BEGIN_HOLLOW);
+            s->AddLine(D2D1::Point2F(L + W * 0.16f, T + H * 0.30f));
+            s->EndFigure(D2D1_FIGURE_END_OPEN);
+        });
+        break;
+
+    case 2:
+        drawPath([&](ID2D1GeometrySink* s)
+        {
+            s->BeginFigure(D2D1::Point2F(L, T + mr),
+                           D2D1_FIGURE_BEGIN_HOLLOW);
+            s->AddArc(D2D1::ArcSegment(
+                D2D1::Point2F(L + mr, T), D2D1::SizeF(mr, mr), 0.0f,
+                D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+            s->AddLine(D2D1::Point2F(R - mr, T));
+            s->AddArc(D2D1::ArcSegment(
+                D2D1::Point2F(R, T + mr), D2D1::SizeF(mr, mr), 0.0f,
+                D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+            s->AddLine(D2D1::Point2F(R, M - mr * 0.85f));
+            s->AddArc(D2D1::ArcSegment(
+                D2D1::Point2F(R - mr, M), D2D1::SizeF(mr, mr * 0.85f), 0.0f,
+                D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+            s->AddLine(D2D1::Point2F(L + mr, M));
+            s->AddArc(D2D1::ArcSegment(
+                D2D1::Point2F(L, M + mr * 0.85f),
+                D2D1::SizeF(mr, mr * 0.85f), 0.0f,
+                D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+            s->AddLine(D2D1::Point2F(L, B));
+            s->AddLine(D2D1::Point2F(box.right, B));
+            s->EndFigure(D2D1_FIGURE_END_OPEN);
+        });
+        break;
+
+    case 3:
+        drawPath([&](ID2D1GeometrySink* s)
+        {
+            s->BeginFigure(D2D1::Point2F(box.left, T),
+                           D2D1_FIGURE_BEGIN_HOLLOW);
+            s->AddLine(D2D1::Point2F(R - mr, T));
+            s->AddArc(D2D1::ArcSegment(
+                D2D1::Point2F(R, T + mr), D2D1::SizeF(mr, mr), 0.0f,
+                D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+            s->AddLine(D2D1::Point2F(R, M - mr * 0.75f));
+            s->AddArc(D2D1::ArcSegment(
+                D2D1::Point2F(R - mr, M), D2D1::SizeF(mr, mr * 0.75f), 0.0f,
+                D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+            s->AddLine(D2D1::Point2F(L + W * 0.22f, M));
+            s->EndFigure(D2D1_FIGURE_END_OPEN);
+
+            s->BeginFigure(D2D1::Point2F(R - mr, M),
+                           D2D1_FIGURE_BEGIN_HOLLOW);
+            s->AddArc(D2D1::ArcSegment(
+                D2D1::Point2F(R, M + mr * 0.75f),
+                D2D1::SizeF(mr, mr * 0.75f), 0.0f,
+                D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+            s->AddLine(D2D1::Point2F(R, B - mr));
+            s->AddArc(D2D1::ArcSegment(
+                D2D1::Point2F(R - mr, B), D2D1::SizeF(mr, mr), 0.0f,
+                D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+            s->AddLine(D2D1::Point2F(box.left, B));
+            s->EndFigure(D2D1_FIGURE_END_OPEN);
+        });
+        break;
+
+    case 4:
+        drawPath([&](ID2D1GeometrySink* s)
+        {
+            s->BeginFigure(D2D1::Point2F(L + W * 0.64f, box.top),
+                           D2D1_FIGURE_BEGIN_HOLLOW);
+            s->AddLine(D2D1::Point2F(L, T + H * 0.66f));
+            s->AddLine(D2D1::Point2F(box.right, T + H * 0.66f));
+            s->EndFigure(D2D1_FIGURE_END_OPEN);
+
+            s->BeginFigure(D2D1::Point2F(L + W * 0.68f, box.top),
+                           D2D1_FIGURE_BEGIN_HOLLOW);
+            s->AddLine(D2D1::Point2F(L + W * 0.68f, box.bottom));
+            s->EndFigure(D2D1_FIGURE_END_OPEN);
+        });
+        break;
+
+    case 5:
+        drawPath([&](ID2D1GeometrySink* s)
+        {
+            s->BeginFigure(D2D1::Point2F(box.right, T),
+                           D2D1_FIGURE_BEGIN_HOLLOW);
+            s->AddLine(D2D1::Point2F(L, T));
+            s->AddLine(D2D1::Point2F(L, M));
+            s->AddLine(D2D1::Point2F(R - mr, M));
+            s->AddArc(D2D1::ArcSegment(
+                D2D1::Point2F(R, M + mr * 0.85f),
+                D2D1::SizeF(mr, mr * 0.85f), 0.0f,
+                D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+            s->AddLine(D2D1::Point2F(R, B - mr));
+            s->AddArc(D2D1::ArcSegment(
+                D2D1::Point2F(R - mr, B), D2D1::SizeF(mr, mr), 0.0f,
+                D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+            s->AddLine(D2D1::Point2F(box.left, B));
+            s->EndFigure(D2D1_FIGURE_END_OPEN);
+        });
+        break;
+
+    case 6:
+        drawPath([&](ID2D1GeometrySink* s)
+        {
+            s->BeginFigure(D2D1::Point2F(box.right, T),
+                           D2D1_FIGURE_BEGIN_HOLLOW);
+            s->AddLine(D2D1::Point2F(L + mr, T));
+            s->AddArc(D2D1::ArcSegment(
+                D2D1::Point2F(L, T + mr), D2D1::SizeF(mr, mr), 0.0f,
+                D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+            s->AddLine(D2D1::Point2F(L, B - mr));
+            s->AddArc(D2D1::ArcSegment(
+                D2D1::Point2F(L + mr, B), D2D1::SizeF(mr, mr), 0.0f,
+                D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+            s->AddLine(D2D1::Point2F(R - mr, B));
+            s->AddArc(D2D1::ArcSegment(
+                D2D1::Point2F(R, B - mr), D2D1::SizeF(mr, mr), 0.0f,
+                D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+            s->AddLine(D2D1::Point2F(R, M + mr * 0.85f));
+            s->AddArc(D2D1::ArcSegment(
+                D2D1::Point2F(R - mr, M), D2D1::SizeF(mr, mr * 0.85f), 0.0f,
+                D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+            s->AddLine(D2D1::Point2F(L, M));
+            s->EndFigure(D2D1_FIGURE_END_OPEN);
+        });
+        break;
+
+    case 7:
+        drawPath([&](ID2D1GeometrySink* s)
+        {
+            s->BeginFigure(D2D1::Point2F(box.left, T),
+                           D2D1_FIGURE_BEGIN_HOLLOW);
+            s->AddLine(D2D1::Point2F(R, T));
+            s->AddLine(D2D1::Point2F(R, T + H * 0.12f));
+            s->AddLine(D2D1::Point2F(L + W * 0.32f, box.bottom));
+            s->EndFigure(D2D1_FIGURE_END_OPEN);
+        });
+        break;
+
+    case 8:
+        rt->DrawRoundedRectangle(
+            D2D1::RoundedRect(D2D1::RectF(L, T, R, M), mr, mr * 0.85f),
+            brush, strokeWidth, strokeStyle);
+        rt->DrawRoundedRectangle(
+            D2D1::RoundedRect(D2D1::RectF(L, M, R, B), mr, mr * 0.85f),
+            brush, strokeWidth, strokeStyle);
+        break;
+
+    case 9:
+    default:
+        drawPath([&](ID2D1GeometrySink* s)
+        {
+            s->BeginFigure(D2D1::Point2F(box.left, B),
+                           D2D1_FIGURE_BEGIN_HOLLOW);
+            s->AddLine(D2D1::Point2F(R - mr, B));
+            s->AddArc(D2D1::ArcSegment(
+                D2D1::Point2F(R, B - mr), D2D1::SizeF(mr, mr), 0.0f,
+                D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+            s->AddLine(D2D1::Point2F(R, T + mr));
+            s->AddArc(D2D1::ArcSegment(
+                D2D1::Point2F(R - mr, T), D2D1::SizeF(mr, mr), 0.0f,
+                D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+            s->AddLine(D2D1::Point2F(L + mr, T));
+            s->AddArc(D2D1::ArcSegment(
+                D2D1::Point2F(L, T + mr), D2D1::SizeF(mr, mr), 0.0f,
+                D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+            s->AddLine(D2D1::Point2F(L, M - mr * 0.85f));
+            s->AddArc(D2D1::ArcSegment(
+                D2D1::Point2F(L + mr, M), D2D1::SizeF(mr, mr * 0.85f), 0.0f,
+                D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+            s->AddLine(D2D1::Point2F(R, M));
+            s->EndFigure(D2D1_FIGURE_END_OPEN);
+        });
+        break;
+    }
+}
+
 } // namespace
 
 DockRenderer::~DockRenderer()
@@ -136,6 +376,26 @@ bool DockRenderer::Initialize()
         return false;
     }
 
+    const D2D1_STROKE_STYLE_PROPERTIES strokeProps = D2D1::StrokeStyleProperties(
+        D2D1_CAP_STYLE_FLAT,
+        D2D1_CAP_STYLE_FLAT,
+        D2D1_CAP_STYLE_FLAT,
+        D2D1_LINE_JOIN_ROUND,
+        2.0f,
+        D2D1_DASH_STYLE_SOLID,
+        0.0f);
+    d2d_->CreateStrokeStyle(&strokeProps, nullptr, 0, clockStrokeStyle_.AddressOf());
+
+    const D2D1_STROKE_STYLE_PROPERTIES roundStrokeProps = D2D1::StrokeStyleProperties(
+        D2D1_CAP_STYLE_ROUND,
+        D2D1_CAP_STYLE_ROUND,
+        D2D1_CAP_STYLE_ROUND,
+        D2D1_LINE_JOIN_ROUND,
+        2.0f,
+        D2D1_DASH_STYLE_SOLID,
+        0.0f);
+    d2d_->CreateStrokeStyle(&roundStrokeProps, nullptr, 0, clockRoundStrokeStyle_.AddressOf());
+
     screenDC_ = GetDC(nullptr);
     return d2d_ && wic_;
 }
@@ -150,6 +410,8 @@ void DockRenderer::Shutdown()
         screenDC_ = nullptr;
     }
 
+    clockRoundStrokeStyle_.Reset();
+    clockStrokeStyle_.Reset();
     shadow_.Reset();
     rt_.Reset();
     dwrite_.Reset();
@@ -169,6 +431,7 @@ void DockRenderer::ReleaseSurface()
     edgeBrush_.Reset();
     rimBrush_.Reset();
     indicatorBrush_.Reset();
+    badgeBrush_.Reset();
     plateSolid_.Reset();
     plateGradient_.Reset();
     plateReady_ = false;
@@ -381,6 +644,7 @@ void DockRenderer::EnsureBrushes()
     edgeBrush_.Reset();
     rimBrush_.Reset();
     indicatorBrush_.Reset();
+    badgeBrush_.Reset();
 
     // Built-in look: plain white. The panel opacity (a separate knob) decides
     // how much of the wallpaper shows through.
@@ -432,6 +696,9 @@ void DockRenderer::EnsureBrushes()
 
     rt_->CreateSolidColorBrush(
         D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), rimBrush_.AddressOf());
+
+    rt_->CreateSolidColorBrush(
+        D2D1::ColorF(1.0f, 0.231f, 0.188f, 1.0f), badgeBrush_.AddressOf());
 
     brushDirty_ = false;
 }
@@ -639,6 +906,7 @@ void DockRenderer::DrawBackground(float panelX,
                                   float backgroundOpacity,
                                   float borderOpacity)
 {
+    lastBackgroundOpacity_ = ClampF(backgroundOpacity, 0.0f, 1.0f);
     if (!rt_ || !backgroundBrush_)
     {
         return;
@@ -823,6 +1091,339 @@ void DockRenderer::DrawIcon(ID2D1Bitmap* bitmap, const D2D1_RECT_F& destination)
     rt_->SetTransform(D2D1::Matrix3x2F::Identity());
     rt_->DrawBitmap(bitmap, transform.ToPhysical(destination), 1.0f,
                     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+    rt_->SetTransform(previous);
+}
+
+void DockRenderer::DrawAttentionBadge(const D2D1_RECT_F& iconLogicalRect,
+                                      float dpiScale,
+                                      float presence)
+{
+    if (!rt_ || !badgeBrush_ || presence <= 0.005f)
+    {
+        return;
+    }
+
+    presence = ClampF(presence, 0.0f, 1.0f);
+
+    const DockTransform transform(edge_, logicalWidth_, logicalHeight_);
+    const D2D1_MATRIX_3X2_F previous = transform.Matrix();
+    const D2D1_RECT_F physical = transform.ToPhysical(iconLogicalRect);
+    rt_->SetTransform(D2D1::Matrix3x2F::Identity());
+
+    const float iconW = (std::max)(0.0f, physical.right - physical.left);
+    const float baseRadius = ClampF(
+        iconW * 0.135f, 4.2f * dpiScale, 9.0f * dpiScale);
+    const float r = baseRadius * (0.45f + 0.55f * presence);
+    const float ring = 1.35f * dpiScale;
+    const float cx = physical.right - baseRadius * 0.45f;
+    const float cy = physical.top + baseRadius * 0.45f;
+
+    badgeBrush_->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.24f * presence));
+    rt_->FillEllipse(
+        D2D1::Ellipse(D2D1::Point2F(cx, cy + 1.1f * dpiScale), r + ring, r + ring),
+        badgeBrush_.Get());
+
+    badgeBrush_->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.94f * presence));
+    rt_->FillEllipse(
+        D2D1::Ellipse(D2D1::Point2F(cx, cy), r + ring, r + ring),
+        badgeBrush_.Get());
+
+    badgeBrush_->SetColor(D2D1::ColorF(1.0f, 0.231f, 0.188f, presence));
+    rt_->FillEllipse(
+        D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r),
+        badgeBrush_.Get());
+
+    rt_->SetTransform(previous);
+}
+
+void DockRenderer::DrawClockIcon(const D2D1_RECT_F& iconLogicalRect,
+                                 int hour,
+                                 int minute,
+                                 bool analog,
+                                 bool hasPlate,
+                                 bool lightPlate)
+{
+    if (!rt_ || !d2d_ || !badgeBrush_)
+    {
+        return;
+    }
+
+    const DockTransform transform(edge_, logicalWidth_, logicalHeight_);
+    const D2D1_MATRIX_3X2_F previous = transform.Matrix();
+    const D2D1_RECT_F physical = transform.ToPhysical(iconLogicalRect);
+    rt_->SetTransform(D2D1::Matrix3x2F::Identity());
+
+    const float w = physical.right - physical.left;
+    const float h = physical.bottom - physical.top;
+    if (w <= 6.0f || h <= 6.0f)
+    {
+        rt_->SetTransform(previous);
+        return;
+    }
+
+    const bool lightBackground = hasPlate
+        ? lightPlate
+        : (panelLuminance_ > 0.6f && lastBackgroundOpacity_ >= 0.45f);
+
+    const D2D1_COLOR_F primaryInk = lightBackground
+        ? D2D1::ColorF(0.11f, 0.14f, 0.18f, 0.96f)
+        : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.98f);
+    const D2D1_COLOR_F secondaryInk = lightBackground
+        ? D2D1::ColorF(0.18f, 0.22f, 0.28f, 0.90f)
+        : D2D1::ColorF(0.95f, 0.98f, 1.0f, 0.94f);
+    const D2D1_COLOR_F accentInk = lightBackground
+        ? D2D1::ColorF(0.0f, 0.47f, 0.83f, 0.95f)
+        : D2D1::ColorF(0.22f, 0.72f, 1.0f, 0.95f);
+
+    const int safeHour = std::clamp(hour, 0, 23);
+    const int safeMinute = std::clamp(minute, 0, 59);
+
+    if (!analog)
+    {
+        // Two-row layout inside the dial: HH on top, solid horizontal bar in the
+        // middle, MM on the bottom.
+        const float midY = (physical.top + physical.bottom) * 0.5f;
+        const float innerPadX = w * 0.14f;
+        const float rowW = w - innerPadX * 2.0f;
+        const float digitGap = rowW * 0.11f;
+        const float digitW = (rowW - digitGap) * 0.5f;
+
+        const float leftX = physical.left + innerPadX;
+        const float rightX = physical.right - innerPadX - digitW;
+
+        const float barThick = (std::max)(1.3f, h * 0.032f);
+        const float rowGap = h * 0.065f;
+        const float rowH = h * 0.295f;
+        const float topY = midY - barThick * 0.5f - rowGap - rowH;
+        const float botY = midY + barThick * 0.5f + rowGap;
+        const float strokeWidth = (std::max)(
+            1.5f, (std::min)(digitW * 0.165f, rowH * 0.18f));
+
+        // Top row: HH.
+        badgeBrush_->SetColor(primaryInk);
+        DrawExtendedDigit(rt_.Get(), d2d_.Get(), badgeBrush_.Get(),
+                          clockStrokeStyle_.Get(), safeHour / 10,
+                          D2D1::RectF(leftX, topY, leftX + digitW, topY + rowH),
+                          strokeWidth);
+        DrawExtendedDigit(rt_.Get(), d2d_.Get(), badgeBrush_.Get(),
+                          clockStrokeStyle_.Get(), safeHour % 10,
+                          D2D1::RectF(rightX, topY, rightX + digitW, topY + rowH),
+                          strokeWidth);
+
+        // Middle horizontal divider bar (Fluent cyan-blue accent).
+        const float barR = barThick * 0.5f;
+        badgeBrush_->SetColor(accentInk);
+        rt_->FillRoundedRectangle(
+            D2D1::RoundedRect(
+                D2D1::RectF(physical.left + w * 0.14f, midY - barThick * 0.5f,
+                            physical.right - w * 0.14f, midY + barThick * 0.5f),
+                barR, barR),
+            badgeBrush_.Get());
+
+        // Bottom row: MM.
+        badgeBrush_->SetColor(secondaryInk);
+        DrawExtendedDigit(rt_.Get(), d2d_.Get(), badgeBrush_.Get(),
+                          clockStrokeStyle_.Get(), safeMinute / 10,
+                          D2D1::RectF(leftX, botY, leftX + digitW, botY + rowH),
+                          strokeWidth);
+        DrawExtendedDigit(rt_.Get(), d2d_.Get(), badgeBrush_.Get(),
+                          clockStrokeStyle_.Get(), safeMinute % 10,
+                          D2D1::RectF(rightX, botY, rightX + digitW, botY + rowH),
+                          strokeWidth);
+    }
+    else
+    {
+        constexpr float kPi = 3.14159265358979323846f;
+        const float cx = (physical.left + physical.right) * 0.5f;
+        const float cy = (physical.top + physical.bottom) * 0.5f;
+        const float r = (std::min)(w, h) * (hasPlate ? 0.41f : 0.45f);
+        const D2D1_ELLIPSE dialEllipse = D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r);
+
+        if (hasPlate)
+        {
+            badgeBrush_->SetColor(lightBackground
+                ? D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.045f)
+                : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.08f));
+            rt_->FillEllipse(dialEllipse, badgeBrush_.Get());
+
+            badgeBrush_->SetColor(lightBackground
+                ? D2D1::ColorF(0.10f, 0.14f, 0.20f, 0.20f)
+                : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.24f));
+            rt_->DrawEllipse(dialEllipse, badgeBrush_.Get(), (std::max)(1.0f, r * 0.055f));
+        }
+        else
+        {
+            D2D1_COLOR_F ringColor = primaryInk;
+            ringColor.a = 0.88f;
+            badgeBrush_->SetColor(ringColor);
+            rt_->DrawEllipse(dialEllipse, badgeBrush_.Get(), (std::max)(1.6f, r * 0.10f));
+        }
+
+        // 12 hour tick marks.
+        ID2D1StrokeStyle* handStyle = clockRoundStrokeStyle_.Get();
+        for (int i = 0; i < 12; ++i)
+        {
+            const bool cardinal = (i % 3) == 0;
+            const float angle = (static_cast<float>(i) / 12.0f) * 2.0f * kPi - kPi * 0.5f;
+            const float cosA = std::cos(angle);
+            const float sinA = std::sin(angle);
+            const float innerR = r * (cardinal ? 0.69f : 0.78f);
+            const float outerR = r * 0.87f;
+
+            D2D1_COLOR_F tickColor = primaryInk;
+            tickColor.a = cardinal ? 0.92f : 0.48f;
+            badgeBrush_->SetColor(tickColor);
+
+            const float tickW = cardinal
+                ? (std::max)(1.5f, r * 0.095f)
+                : (std::max)(1.0f, r * 0.055f);
+            rt_->DrawLine(
+                D2D1::Point2F(cx + cosA * innerR, cy + sinA * innerR),
+                D2D1::Point2F(cx + cosA * outerR, cy + sinA * outerR),
+                badgeBrush_.Get(), tickW, handStyle);
+        }
+
+        // Hour hand.
+        const float hourValue = static_cast<float>(safeHour % 12)
+            + static_cast<float>(safeMinute) / 60.0f;
+        const float hourAngle = (hourValue / 12.0f) * 2.0f * kPi - kPi * 0.5f;
+        const float hourCos = std::cos(hourAngle);
+        const float hourSin = std::sin(hourAngle);
+        badgeBrush_->SetColor(primaryInk);
+        rt_->DrawLine(
+            D2D1::Point2F(cx - hourCos * (r * 0.08f), cy - hourSin * (r * 0.08f)),
+            D2D1::Point2F(cx + hourCos * (r * 0.46f), cy + hourSin * (r * 0.46f)),
+            badgeBrush_.Get(), (std::max)(2.0f, r * 0.125f), handStyle);
+
+        // Minute hand.
+        const float minAngle = (static_cast<float>(safeMinute) / 60.0f) * 2.0f * kPi - kPi * 0.5f;
+        const float minCos = std::cos(minAngle);
+        const float minSin = std::sin(minAngle);
+        badgeBrush_->SetColor(secondaryInk);
+        rt_->DrawLine(
+            D2D1::Point2F(cx - minCos * (r * 0.10f), cy - minSin * (r * 0.10f)),
+            D2D1::Point2F(cx + minCos * (r * 0.67f), cy + minSin * (r * 0.67f)),
+            badgeBrush_.Get(), (std::max)(1.5f, r * 0.088f), handStyle);
+
+        // Center pivot pin.
+        badgeBrush_->SetColor(accentInk);
+        rt_->FillEllipse(
+            D2D1::Ellipse(D2D1::Point2F(cx, cy), (std::max)(2.0f, r * 0.105f),
+                          (std::max)(2.0f, r * 0.105f)),
+            badgeBrush_.Get());
+
+        badgeBrush_->SetColor(lightBackground
+            ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.95f)
+            : D2D1::ColorF(0.10f, 0.14f, 0.20f, 0.95f));
+        rt_->FillEllipse(
+            D2D1::Ellipse(D2D1::Point2F(cx, cy), (std::max)(0.8f, r * 0.042f),
+                          (std::max)(0.8f, r * 0.042f)),
+            badgeBrush_.Get());
+    }
+
+    rt_->SetTransform(previous);
+}
+
+void DockRenderer::DrawCollectionIcon(const D2D1_RECT_F& iconLogicalRect,
+                                      ID2D1Bitmap* const previewBitmaps[4],
+                                      bool lightPlate)
+{
+    if (!rt_ || !d2d_ || !badgeBrush_)
+    {
+        return;
+    }
+
+    const DockTransform transform(edge_, logicalWidth_, logicalHeight_);
+    const D2D1_MATRIX_3X2_F previous = transform.Matrix();
+    const D2D1_RECT_F physical = transform.ToPhysical(iconLogicalRect);
+    rt_->SetTransform(D2D1::Matrix3x2F::Identity());
+
+    const float w = physical.right - physical.left;
+    const float h = physical.bottom - physical.top;
+    if (w <= 6.0f || h <= 6.0f)
+    {
+        rt_->SetTransform(previous);
+        return;
+    }
+
+    const float side = (std::min)(w, h);
+    const float ox = physical.left + (w - side) * 0.5f;
+    const float oy = physical.top + (h - side) * 0.5f;
+
+    const float pad = side * 0.135f;
+    const float gap = side * 0.085f;
+    const float cell = (side - pad * 2.0f - gap) * 0.5f;
+    const float miniR = (std::max)(2.0f, cell * 0.24f);
+
+    if (cell <= 2.0f)
+    {
+        rt_->SetTransform(previous);
+        return;
+    }
+
+    for (int slot = 0; slot < 4; ++slot)
+    {
+        const int col = slot % 2;
+        const int row = slot / 2;
+        const float left = ox + pad + static_cast<float>(col) * (cell + gap);
+        const float top = oy + pad + static_cast<float>(row) * (cell + gap);
+        const D2D1_RECT_F cellRect = D2D1::RectF(left, top, left + cell, top + cell);
+        const D2D1_ROUNDED_RECT miniRound = D2D1::RoundedRect(cellRect, miniR, miniR);
+
+        ID2D1Bitmap* bmp = previewBitmaps ? previewBitmaps[slot] : nullptr;
+        if (bmp)
+        {
+            badgeBrush_->SetColor(lightPlate
+                ? D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.06f)
+                : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.12f));
+            rt_->FillRoundedRectangle(miniRound, badgeBrush_.Get());
+
+            if (PushRoundedClip(miniRound))
+            {
+                rt_->DrawBitmap(bmp, cellRect, 1.0f,
+                                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                PopClip();
+            }
+        }
+        else
+        {
+            badgeBrush_->SetColor(lightPlate
+                ? D2D1::ColorF(0.10f, 0.14f, 0.20f, 0.11f)
+                : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.13f));
+            rt_->FillRoundedRectangle(miniRound, badgeBrush_.Get());
+        }
+    }
+
+    rt_->SetTransform(previous);
+}
+
+void DockRenderer::DrawDropTargetRing(const D2D1_RECT_F& iconLogicalRect,
+                                      float cornerRadius,
+                                      float dpiScale)
+{
+    if (!rt_ || !badgeBrush_)
+    {
+        return;
+    }
+
+    const DockTransform transform(edge_, logicalWidth_, logicalHeight_);
+    const D2D1_MATRIX_3X2_F previous = transform.Matrix();
+    const D2D1_RECT_F physical = transform.ToPhysical(iconLogicalRect);
+    rt_->SetTransform(D2D1::Matrix3x2F::Identity());
+
+    const float stroke = (std::max)(2.0f, 2.5f * dpiScale);
+    const float inset = stroke * 0.5f;
+    const D2D1_RECT_F ringRect = D2D1::RectF(
+        physical.left + inset,
+        physical.top + inset,
+        physical.right - inset,
+        physical.bottom - inset);
+    const float r = (std::max)(0.0f, cornerRadius - inset);
+
+    badgeBrush_->SetColor(D2D1::ColorF(0.22f, 0.72f, 1.0f, 0.94f));
+    rt_->DrawRoundedRectangle(D2D1::RoundedRect(ringRect, r, r),
+                              badgeBrush_.Get(), stroke);
+
     rt_->SetTransform(previous);
 }
 

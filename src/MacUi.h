@@ -126,6 +126,12 @@ struct MenuOptions
     bool alignRight = false;
     bool alignBottom = false;
 
+    /// Center the menu horizontally on `anchor.x`.
+    bool alignCenterX = false;
+
+    /// Larger 22px icons and roomier 32 DIP rows (for Dock collection stacks).
+    bool largeIcons = false;
+
     /// Popup-button behaviour: place the menu so this item sits on top of
     /// the button (anchor = button top-left, anchorHeight = button height).
     int alignItem = -1;
@@ -170,9 +176,26 @@ public:
         Choice,
         Color,
         Edit,
+        Action,
+        ItemList,
+        IconGrid,
         Info,
         Header,
         Paragraph,
+    };
+
+    struct ListItem
+    {
+        std::wstring title;
+        std::wstring subtitle;
+        ComPtr<IWICBitmapSource> icon;
+    };
+
+    struct GridIcon
+    {
+        std::wstring label;
+        ComPtr<IWICBitmapSource> icon;
+        bool removable = false;
     };
 
     struct Control
@@ -202,6 +225,9 @@ public:
         /// Optional trailing button next to a text field.
         std::wstring buttonText;
         std::function<void()> onButton;
+        /// Optional second trailing button placed immediately before `buttonText`.
+        std::wstring secondaryButtonText;
+        std::function<void()> onSecondaryButton;
         bool readOnly = false;
 
         /// Header image and title, queried on every paint so callers can
@@ -210,12 +236,41 @@ public:
         std::function<std::wstring()> dynamicLabel;
         float imageSize = 56.0f;
 
+        /// Dynamic list items (for Kind::ItemList).
+        std::wstring emptyText;
+        std::function<std::wstring()> dynamicEmptyText;
+        std::function<std::wstring()> dynamicEmptySubtext;
+        std::function<std::wstring()> dynamicDropFooter;
+        std::function<bool()> listEditable;
+        std::wstring editButtonText;
+        std::function<std::vector<ListItem>()> listProvider;
+        std::function<void(size_t)> onListEdit;
+        std::function<void(size_t)> onListRemove;
+        std::vector<ListItem> listCache;
+        std::vector<ComPtr<ID2D1Bitmap>> listBitmaps;
+        std::vector<IWICBitmapSource*> listBitmapKeys;
+
+        /// Dynamic icon grid (for Kind::IconGrid).
+        bool acceptDropHighlight = false;
+        float gridTileSize = 54.0f;
+        float gridGap = 8.0f;
+        int* selectedGridIndex = nullptr;
+        std::function<std::vector<GridIcon>()> gridProvider;
+        std::function<void(size_t)> onGridSelect;
+        std::function<void(size_t)> onGridActivate;
+        std::function<void(size_t)> onGridRemove;
+        std::vector<GridIcon> gridCache;
+        std::vector<ComPtr<ID2D1Bitmap>> gridBitmaps;
+        std::vector<IWICBitmapSource*> gridBitmapKeys;
+        int gridColumns = 1;
+
         // --- internal -------------------------------------------------------
         HWND edit = nullptr;
         int page = 0;
         D2D1_RECT_F row{};
         D2D1_RECT_F box{};
         D2D1_RECT_F button{};
+        D2D1_RECT_F secondaryButton{};
         float knob = 0.0f;
         IWICBitmapSource* cachedSource = nullptr;
         ComPtr<ID2D1Bitmap> cachedBitmap;
@@ -258,6 +313,16 @@ public:
     Control& AddEdit(std::wstring label, std::wstring* value,
                      std::wstring buttonText = {},
                      std::function<void()> onButton = {});
+    Control& AddAction(std::wstring label, std::wstring buttonText,
+                       std::function<void()> onButton,
+                       std::wstring sublabel = {});
+    Control& AddItemList(std::wstring emptyText,
+                         std::function<std::vector<ListItem>()> provider,
+                         std::function<void(size_t)> onRemove = {});
+    Control& AddIconGrid(std::wstring emptyText,
+                         std::function<std::vector<GridIcon>()> provider,
+                         std::function<void(size_t)> onSelect = {},
+                         std::function<void(size_t)> onRemove = {});
     Control& AddInfo(std::wstring label, std::function<std::wstring()> value);
     Control& AddHeader(std::function<IWICBitmapSource*()> image,
                        std::function<std::wstring()> title,
@@ -273,6 +338,8 @@ public:
     std::function<void(Control&)> onChange;
     std::function<void(int id)> onButton;
     std::function<void()> onClose;   // caption X / Esc
+    std::function<void(const std::vector<std::wstring>&)> onDropFiles;
+    std::function<bool()> canDropFiles;
 
     // --- lifetime ----------------------------------------------------------
     bool Create(const Options& options);
@@ -280,6 +347,7 @@ public:
     HWND Handle() const { return hwnd_; }
 
     void SelectPage(int page);
+    int CurrentPage() const { return page_; }
 
     /// Re-reads all bound values (e.g. after "restore defaults").
     void Refresh();
@@ -325,6 +393,11 @@ private:
         None,
         Control,
         ControlButton,
+        ControlSecondaryButton,
+        ListEdit,
+        ListRemove,
+        GridItem,
+        GridRemove,
         Nav,
         Footer,
         Thumb,
@@ -334,10 +407,12 @@ private:
     {
         Target target = Target::None;
         int index = -1;
+        int subIndex = -1;
 
         bool operator==(const Hit& other) const
         {
-            return target == other.target && index == other.index;
+            return target == other.target && index == other.index
+                && subIndex == other.subIndex;
         }
         bool operator!=(const Hit& other) const { return !(*this == other); }
     };
@@ -351,6 +426,13 @@ private:
 
     Control& NewControl(Kind kind, std::wstring label);
     Section& CurrentSection();
+
+    class DropTarget;
+    void SetDragHover(bool active);
+    void HandleDropPaths(std::vector<std::wstring> paths);
+
+    DropTarget* dropTarget_ = nullptr;
+    bool dragHover_ = false;
 
     void CreateTextFormats();
     void CreateEditFonts();

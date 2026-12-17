@@ -33,6 +33,8 @@ public:
         virtual void OnDpiChanged(int dpi) = 0;
         virtual void OnDisplayConfigurationChanged() = 0;
         virtual void OnAppBarChanged() = 0;
+        virtual void OnWindowFlashed(HWND hwnd) = 0;
+        virtual void OnWindowActivated(HWND hwnd) = 0;
         virtual void OnCommand(UINT id) = 0;
         virtual void OnTrayNotify(LPARAM lParam) = 0;
         virtual void OnDropFiles(HDROP drop) = 0;
@@ -121,6 +123,9 @@ private:
     bool appBarRegistered_ = false;
     bool appBarUpdating_ = false;
     bool sessionNotificationsRegistered_ = false;
+    UINT shellHookMessage_ = 0;
+    UINT taskbarCreatedMessage_ = 0;
+    bool shellHookRegistered_ = false;
     int hideIndicatorWidth_ = 0;
     int hideIndicatorHeight_ = 0;
     HDC hideIndicatorDC_ = nullptr;
