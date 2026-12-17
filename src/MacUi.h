@@ -17,6 +17,7 @@
 // Both follow the Windows light/dark app theme.
 
 #include "Common.h"
+#include "Config.h"
 
 #include <functional>
 #include <string>
@@ -131,6 +132,16 @@ struct MenuOptions
 
     /// Larger 22px icons and roomier 32 DIP rows (for Dock collection stacks).
     bool largeIcons = false;
+
+    // A live tip in screen pixels opts the root menu into Dock bubble styling.
+    std::function<POINT()> bubbleTip;
+    DockEdge bubbleEdge = DockEdge::Bottom;
+    float bubbleTail = 0.0f;
+    float bubbleBottomPadding = 0.0f;
+    float bubbleRadius = 0.0f;
+    float bubbleStroke = 1.0f;
+    D2D1_COLOR_F bubbleTop{};
+    D2D1_COLOR_F bubbleBottom{};
 
     /// Popup-button behaviour: place the menu so this item sits on top of
     /// the button (anchor = button top-left, anchorHeight = button height).

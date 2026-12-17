@@ -1326,7 +1326,7 @@ void DockRenderer::DrawClockIcon(const D2D1_RECT_F& iconLogicalRect,
 
 void DockRenderer::DrawCollectionIcon(const D2D1_RECT_F& iconLogicalRect,
                                       ID2D1Bitmap* const previewBitmaps[4],
-                                      bool lightPlate)
+                                      bool lightPlate, const D2D1_COLOR_F& placeholder)
 {
     if (!rt_ || !d2d_ || !badgeBrush_)
     {
@@ -1387,9 +1387,7 @@ void DockRenderer::DrawCollectionIcon(const D2D1_RECT_F& iconLogicalRect,
         }
         else
         {
-            badgeBrush_->SetColor(lightPlate
-                ? D2D1::ColorF(0.10f, 0.14f, 0.20f, 0.11f)
-                : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.13f));
+            badgeBrush_->SetColor(placeholder);
             rt_->FillRoundedRectangle(miniRound, badgeBrush_.Get());
         }
     }
@@ -1622,7 +1620,7 @@ void DockRenderer::DrawTooltip(const std::wstring& text,
     }
 
     ComPtr<ID2D1PathGeometry> bubble =
-        CreateBubbleGeometry(body, radius, side, tip, halfBase);
+        CreateBubbleGeometry(d2d_.Get(), body, radius, side, tip, halfBase);
     if (bubble)
     {
         FillAndStrokeBubble(bubble.Get(), fill.Get(), border.Get(),
@@ -1644,12 +1642,12 @@ void DockRenderer::DrawTooltip(const std::wstring& text,
 }
 
 ComPtr<ID2D1PathGeometry> DockRenderer::CreateBubbleGeometry(
-    const D2D1_RECT_F& body, float radius, TailSide side,
-    D2D1_POINT_2F tip, float halfBase) const
+    ID2D1Factory* factory, const D2D1_RECT_F& body, float radius, TailSide side,
+    D2D1_POINT_2F tip, float halfBase)
 {
     ComPtr<ID2D1PathGeometry> geometry;
-    if (!d2d_ || body.right <= body.left || body.bottom <= body.top
-        || FAILED(d2d_->CreatePathGeometry(geometry.AddressOf())))
+    if (!factory || body.right <= body.left || body.bottom <= body.top
+        || FAILED(factory->CreatePathGeometry(geometry.AddressOf())))
     {
         return {};
     }
@@ -1814,7 +1812,7 @@ void DockRenderer::DrawPreviewBubble(const D2D1_RECT_F& body,
     }
 
     ComPtr<ID2D1PathGeometry> bubble =
-        CreateBubbleGeometry(body, cornerRadius, side, tip, halfBase);
+        CreateBubbleGeometry(d2d_.Get(), body, cornerRadius, side, tip, halfBase);
     if (bubble && fill && border)
     {
         // Fill only the ring around the preview window, then outline the

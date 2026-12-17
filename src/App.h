@@ -178,6 +178,7 @@ private:
     void RemoveEntryFromCollection(size_t collectionIndex, size_t entryIndex);
     void RefreshCollectionPreview(DockItem& item,
                                   bool forceFolderRescan = false);
+    void AddMenuColorControls(ui::Form& form, bool& custom, COLORREF& color);
     void OpenCollectionMenu(size_t index);
     void LaunchCollectionEntry(const CollectionEntry& entry);
     void FinishExternalDrag(bool commit, float x, float y);
@@ -300,6 +301,12 @@ private:
         COLORREF topColor = RGB(255, 255, 255);
         bool customBottom = false;
         COLORREF bottomColor = RGB(235, 235, 235);
+        bool customMenuColor = false;
+        COLORREF menuColor = 0;
+        CollectionColors originalColors;
+        COLORREF placeholderColor = 0;
+        int placeholderOpacity = 0;
+        int menuOpacity = 0;
         bool customStroke = false;
         COLORREF strokeColor = RGB(255, 255, 255);
         bool customStrokeOpacity = false;
@@ -447,6 +454,7 @@ private:
     int dragVisualTargetIndex_ = -1;
     int dragCollectionTargetIndex_ = -1;
     int menuIndex_ = -1;
+    bool collectionMenuOpen_ = false;
     ULONGLONG lastCollectionMenuClosedAt_ = 0;
     std::wstring lastCollectionMenuId_;
 

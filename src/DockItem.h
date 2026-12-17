@@ -112,6 +112,7 @@ struct DockItem
 
     /// Collection (stack) state and 2x2 preview tile cache.
     bool collectionIsFolder = false;
+    CollectionColors collectionColors;
     ULONGLONG collectionFolderStamp = 0;
     std::vector<CollectionEntry> collectionEntries;
     ComPtr<IWICBitmap> collectionPreviewSources[4];
