@@ -4006,9 +4006,9 @@ void App::OpenCollectionMenu(size_t index)
         }
     }
 
-    menu.push_back(MenuItem::Separator());
     if (isFolder)
     {
+        menu.push_back(MenuItem::Separator());
         std::wstring openLabel = UiText(L"在资源管理器中打开");
         if (entries.size() > 100)
         {
@@ -4019,11 +4019,6 @@ void App::OpenCollectionMenu(size_t index)
                     + std::to_wstring(entries.size() - 100) + L" 项）…";
         }
         menu.push_back(MenuItem::Command(kMenuCollectionOpenFolder, openLabel));
-    }
-    else
-    {
-        menu.push_back(MenuItem::Command(
-            kMenuCollectionAddFiles, UiText(L"添加文件到合集…")));
     }
 
     const RECT iconRect = ItemScreenRect(item);
@@ -4066,22 +4061,9 @@ void App::OpenCollectionMenu(size_t index)
         return;
     }
 
-    const int currentIndex = FindItemIndex(items_, itemId.c_str());
     if (cmd == kMenuCollectionOpenFolder)
     {
         AppLauncher::Open(folderPath);
-    }
-    else if (cmd == kMenuCollectionAddFiles)
-    {
-        if (currentIndex >= 0)
-        {
-            const std::vector<std::wstring> picked = PickCollectionFiles();
-            const int resolvedIndex = FindItemIndex(items_, itemId.c_str());
-            if (resolvedIndex >= 0 && !picked.empty())
-            {
-                AddPathsToCollection(static_cast<size_t>(resolvedIndex), picked);
-            }
-        }
     }
     else if (cmd >= kMenuCollectionItemBase)
     {
@@ -9089,7 +9071,6 @@ const wchar_t* App::UiText(const wchar_t* chinese) const
         {L"刷新预览", L"Refresh preview"},
         {L"添加文件…", L"Add files..."},
         {L"添加文件夹…", L"Add folder..."},
-        {L"添加文件到合集…", L"Add files to collection..."},
         {L"移除条目", L"Remove entry"},
         {L"文件夹为空", L"Folder is empty"},
         {L"合集为空（可拖入文件或图标）", L"Collection is empty (drag files or Dock icons here)"},
