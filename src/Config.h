@@ -51,6 +51,14 @@ struct CollectionEntry
     std::wstring iconFile;
 };
 
+struct CollectionColors
+{
+    std::wstring placeholder = L"#FFFFFF";
+    float placeholderOpacity = 0.13f;
+    std::wstring menu; // Empty inherits the icon plate.
+    float menuOpacity = 0.92f;
+};
+
 struct AppEntry
 {
     std::wstring id;
@@ -75,6 +83,7 @@ struct AppEntry
     /// Collection (stack) metadata: a folder mirror or custom grouped entries.
     bool isCollection = false;
     bool collectionIsFolder = false;
+    CollectionColors collectionColors;
     std::vector<CollectionEntry> collectionItems;
 
     /// Look overrides for this entry's icon plate.

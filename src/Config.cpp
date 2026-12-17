@@ -366,6 +366,23 @@ DockConfig Config::Load()
                 ? entry.Find("isCollection")->AsBool(false) : false;
             item.collectionIsFolder = entry.Find("collectionIsFolder")
                 ? entry.Find("collectionIsFolder")->AsBool(false) : false;
+            if (item.isCollection)
+            {
+                auto& colors = item.collectionColors;
+                if (const auto* color = entry.Find("collectionMenuColor"))
+                    colors.menu = Utf8ToWide(color->AsString());
+                if (const auto* color = entry.Find("collectionPlaceholderColor"))
+                    colors.placeholder = Utf8ToWide(color->AsString());
+                auto opacity = [&entry](const char* key, float fallback)
+                {
+                    const auto* value = entry.Find(key);
+                    return value ? ClampF(static_cast<float>(value->AsDouble(fallback)),
+                                          0.0f, 1.0f) : fallback;
+                };
+                colors.menuOpacity = opacity("collectionMenuOpacity", colors.menuOpacity);
+                colors.placeholderOpacity = opacity("collectionPlaceholderOpacity",
+                                                    colors.placeholderOpacity);
+            }
             if (const json::Value* colItems = entry.Find("collectionItems"))
             {
                 for (const json::Value& sub : colItems->Items())
@@ -637,6 +654,14 @@ bool Config::Save(const DockConfig& config)
         {
             entry.Set("isCollection", json::Value(true));
             entry.Set("collectionIsFolder", json::Value(item.collectionIsFolder));
+            const auto& colors = item.collectionColors;
+            if (!colors.menu.empty())
+            {
+                entry.Set("collectionMenuColor", json::Value(WideToUtf8(colors.menu)));
+            }
+            entry.Set("collectionMenuOpacity", json::Value(static_cast<double>(colors.menuOpacity)));
+            entry.Set("collectionPlaceholderColor", json::Value(WideToUtf8(colors.placeholder)));
+            entry.Set("collectionPlaceholderOpacity", json::Value(static_cast<double>(colors.placeholderOpacity)));
             json::Value colItems(json::Value::Type::Array);
             for (const CollectionEntry& sub : item.collectionItems)
             {

@@ -925,6 +925,21 @@ DWORD WINAPI EmptyTrashWorker(LPVOID)
 
 /// Default plate colour for a new icon.
 const D2D1_COLOR_F kDefaultPlateTop{1.0f, 1.0f, 1.0f, 1.0f};
+constexpr float kNameBubbleVisualBaseline = 1.25f;
+constexpr float kBubbleGap = 12.0f;
+std::wstring HexOf(COLORREF color);
+
+D2D1_COLOR_F PlateColor(const std::wstring& text, const D2D1_COLOR_F& fallback)
+{
+    float r = fallback.r, g = fallback.g, b = fallback.b, a = 1.0f;
+
+    if (ParseHexColor(text, r, g, b, a))
+    {
+        return D2D1::ColorF(r, g, b, 1.0f);
+    }
+
+    return fallback;
+}
 
 /// The automatically derived gradient partner stays close to the selected
 /// colour; white therefore fades to #EBEBEB instead of a dark gray.
@@ -1500,9 +1515,8 @@ PlateStyle DefaultCollectionPlate()
     plate.enabled = true;
     plate.iconScale = 0.0f;
     plate.opacity = 0.80f;
-    plate.customBottom = true;
-    plate.top = L"#26324A";
-    plate.bottom = L"#1A2336";
+    plate.customBottom = false;
+    plate.top = L"#323745";
     plate.strokeColor.clear();
     plate.strokeOpacity = 0.34f;
     return plate;
@@ -2330,8 +2344,17 @@ void App::LoadItems()
             item->targetPath = entry.targetPath;
             item->resolvedPath = entry.targetPath;
             item->collectionIsFolder = entry.collectionIsFolder;
+            item->collectionColors = entry.collectionColors;
             item->collectionEntries = entry.collectionItems;
             item->plate = entry.plate;
+            auto& plate = item->plate;
+            if (plate.top.empty() || (plate.customBottom && plate.top == L"#26324A"
+                                      && plate.bottom == L"#1A2336"))
+            {
+                plate.top = DefaultCollectionPlate().top;
+                plate.bottom.clear();
+                plate.customBottom = false;
+            }
             item->iconSource = CreateSystemDockGlyph(
                 icons_.Factory(), SystemDockGlyph::Collection);
             item->scale = 1.0f;
@@ -2488,6 +2511,7 @@ void App::SaveConfiguration() const
         {
             entry.isCollection = true;
             entry.collectionIsFolder = item->collectionIsFolder;
+            entry.collectionColors = item->collectionColors;
             entry.collectionItems = item->collectionEntries;
         }
 
@@ -3922,6 +3946,15 @@ void App::LaunchCollectionEntry(const CollectionEntry& entry)
     }
 }
 
+void App::AddMenuColorControls(ui::Form& form, bool& custom, COLORREF& color)
+{
+    form.AddSwitch(UiText(L"自定义菜单背景色"), &custom);
+    form.AddColor(UiText(L"菜单背景色"), &color, [this, &custom, &color]()
+    {
+        return custom ? HexOf(color) : std::wstring(UiText(L"跟随图标底板"));
+    }).enabled = [&custom]() { return custom; };
+}
+
 void App::OpenCollectionMenu(size_t index)
 {
     if (index >= items_.size()
@@ -3947,6 +3980,31 @@ void App::OpenCollectionMenu(size_t index)
     std::vector<CollectionEntry> entries = item.collectionEntries;
     const bool isFolder = item.collectionIsFolder;
     const std::wstring folderPath = item.targetPath;
+
+    ui::MenuOptions options;
+    options.largeIcons = true;
+    options.minWidth = static_cast<int>(std::lround(210.0f * dpiScale_));
+    const DockEdge edge = config_.settings.dockEdge;
+    const bool vertical = edge == DockEdge::Left || edge == DockEdge::Right;
+    const float scale = kNameBubbleVisualBaseline * config_.settings.tooltipScale;
+    const float unit = dockScale_ * ClampF(scale, 0.5f, 2.0f);
+    options.bubbleEdge = edge;
+    options.bubbleBottomPadding = 10.0f;
+    options.bubbleTail = (vertical ? 9.0f : 8.0f) * unit;
+    options.bubbleRadius = config_.settings.tooltipCornerRadius * dockScale_ * scale;
+    options.bubbleStroke = dockScale_;
+    const float gap = vertical ? 14.0f * unit : kBubbleGap * dockScale_;
+    options.bubbleTip = [this, itemId, edge, gap]()
+    {
+        const int current = FindItemIndex(items_, itemId.c_str());
+        if (current < 0) return POINT{};
+        const auto& tile = *items_[current];
+        const float y = edge == DockEdge::Bottom
+            ? tile.baselineBottom - tile.size - gap : tile.baselineBottom + gap;
+        const auto tip = dockTransform_.ToPhysical(tile.centerX, y);
+        const RECT bounds = window_.GetBounds();
+        return POINT{bounds.left + std::lround(tip.x), bounds.top + std::lround(tip.y)};
+    };
 
     using ui::MenuItem;
     std::vector<MenuItem> menu;
@@ -3975,34 +4033,47 @@ void App::OpenCollectionMenu(size_t index)
     }
     else
     {
-        constexpr size_t kMaxDirectItems = 24;
-        const size_t directCount = (std::min)(entries.size(), kMaxDirectItems);
-        for (size_t i = 0; i < directCount; ++i)
+        // Reserve the pointer and optional folder action before splitting
+        // long lists. Keep the original command IDs across overflow pages.
+        const POINT tip = options.bubbleTip();
+        const HMONITOR monitor = MonitorFromPoint(tip, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO info{};
+        info.cbSize = sizeof(info);
+        GetMonitorInfoW(monitor, &info);
+        const RECT screen = info.rcMonitor;
+        const float dpi = ui::MonitorDpi(monitor) / 96.0f;
+        float available = static_cast<float>(screen.bottom - screen.top);
+        if (!vertical)
         {
-            MenuItem row = MenuItem::Command(
-                kMenuCollectionItemBase + static_cast<UINT>(i),
-                entries[i].name);
-            ComPtr<IWICBitmap> bmp = iconForEntry(entries[i]);
-            row.icon = AsBitmapSource(bmp.Get());
-            menu.push_back(std::move(row));
+            available = (edge == DockEdge::Bottom ? tip.y - screen.top : screen.bottom - tip.y)
+                - options.bubbleTail - (std::max)(0.0f, metrics_.iconSize * metrics_.magnification - item.size);
         }
-
-        if (entries.size() > kMaxDirectItems)
+        const float reserved = 34.0f + options.bubbleBottomPadding + (isFolder ? 41.0f : 0.0f);
+        const int slots = static_cast<int>((available / dpi - reserved) / 32.0f);
+        const size_t page = static_cast<size_t>(std::clamp(slots - 1, 1, 24));
+        const size_t limit = (std::min)(entries.size(), size_t{100});
+        std::vector<MenuItem> more;
+        for (size_t first = ((limit - 1) / page) * page; ; first -= page)
         {
-            std::vector<MenuItem> overflow;
-            const size_t overflowLimit =
-                (std::min)(entries.size(), static_cast<size_t>(100));
-            for (size_t i = kMaxDirectItems; i < overflowLimit; ++i)
+            std::vector<MenuItem> rows;
+            for (size_t i = first; i < (std::min)(limit, first + page); ++i)
             {
-                MenuItem row = MenuItem::Command(
-                    kMenuCollectionItemBase + static_cast<UINT>(i),
-                    entries[i].name);
-                ComPtr<IWICBitmap> bmp = iconForEntry(entries[i]);
+                auto row = MenuItem::Command(kMenuCollectionItemBase + static_cast<UINT>(i),
+                                             entries[i].name);
+                auto bmp = iconForEntry(entries[i]);
                 row.icon = AsBitmapSource(bmp.Get());
-                overflow.push_back(std::move(row));
+                rows.push_back(std::move(row));
             }
-            menu.push_back(MenuItem::Submenu(
-                UiText(L"更多项目"), std::move(overflow)));
+            if (!more.empty())
+            {
+                rows.push_back(MenuItem::Submenu(UiText(L"更多项目"), std::move(more)));
+            }
+            if (first == 0)
+            {
+                for (auto& row : rows) menu.push_back(std::move(row));
+                break;
+            }
+            more = std::move(rows);
         }
     }
 
@@ -4021,38 +4092,24 @@ void App::OpenCollectionMenu(size_t index)
         menu.push_back(MenuItem::Command(kMenuCollectionOpenFolder, openLabel));
     }
 
-    const RECT iconRect = ItemScreenRect(item);
-    POINT anchor{};
-    ui::MenuOptions options;
-    options.largeIcons = true;
-    options.minWidth = 210;
 
-    switch (config_.settings.dockEdge)
+    // Resolve the plate on every open, keeping inherited gradients live.
+    const auto& plate = item.plate;
+    auto top = PlateColor(plate.top, kDefaultPlateTop);
+    auto bottom = plate.customBottom ? PlateColor(plate.bottom, top) : top;
+    if (!item.collectionColors.menu.empty())
     {
-    case DockEdge::Top:
-        anchor.x = (iconRect.left + iconRect.right) / 2;
-        anchor.y = iconRect.bottom + 8;
-        options.alignCenterX = true;
-        break;
-    case DockEdge::Left:
-        anchor.x = iconRect.right + 8;
-        anchor.y = iconRect.top;
-        break;
-    case DockEdge::Right:
-        anchor.x = iconRect.left - 8;
-        anchor.y = iconRect.top;
-        options.alignRight = true;
-        break;
-    case DockEdge::Bottom:
-    default:
-        anchor.x = (iconRect.left + iconRect.right) / 2;
-        anchor.y = iconRect.top - 8;
-        options.alignCenterX = true;
-        options.alignBottom = true;
-        break;
+        top = bottom = PlateColor(item.collectionColors.menu, top);
     }
+    top.a = bottom.a = item.collectionColors.menuOpacity;
+    options.bubbleTop = top;
+    options.bubbleBottom = bottom;
 
-    const UINT cmd = RunMenu(menu, anchor, options);
+    collectionMenuOpen_ = true;
+    Render();
+    const UINT cmd = RunMenu(menu, options.bubbleTip(), options);
+    collectionMenuOpen_ = false;
+    WakeAnimation();
     lastCollectionMenuClosedAt_ = GetTickCount64();
     lastCollectionMenuId_ = itemId;
 
@@ -6090,21 +6147,6 @@ void App::Render()
         std::ceil(metrics_.iconSize * metrics_.magnification
                   * kIconMipHeadroom));
 
-    // Resolves the plate look for one icon. Radius and opacity are global
-    // (the tile shape is a dock wide constant, like macOS); the on/off
-    // switch, the icon-to-plate ratio and the colours belong to the icon.
-    auto plateColor = [&](const std::wstring& text,
-                          const D2D1_COLOR_F& fallback) -> D2D1_COLOR_F
-    {
-        float r = fallback.r, g = fallback.g, b = fallback.b, a = 1.0f;
-
-        if (ParseHexColor(text, r, g, b, a))
-        {
-            return D2D1::ColorF(r, g, b, 1.0f);
-        }
-
-        return fallback;
-    };
 
     const IconBackdrop& backdrop = config_.settings.backdrop;
 
@@ -6178,9 +6220,9 @@ void App::Render()
             const float plateOpacity = ClampF(
                 own.opacity >= 0.0f ? own.opacity : backdrop.opacity,
                 0.0f, 1.0f);
-            const D2D1_COLOR_F top = plateColor(own.top, kDefaultPlateTop);
+            const D2D1_COLOR_F top = PlateColor(own.top, kDefaultPlateTop);
             const D2D1_COLOR_F bottomColor = own.customBottom
-                ? plateColor(own.bottom, DerivedPlateBottom(top))
+                ? PlateColor(own.bottom, DerivedPlateBottom(top))
                 : DerivedPlateBottom(top);
 
             if (plateOn)
@@ -6262,10 +6304,10 @@ void App::Render()
             const float plateOpacity = ClampF(
                 own.opacity >= 0.0f ? own.opacity : backdrop.opacity,
                 0.0f, 1.0f);
-            const D2D1_COLOR_F top = plateColor(own.top, kDefaultPlateTop);
+            const D2D1_COLOR_F top = PlateColor(own.top, kDefaultPlateTop);
             const D2D1_COLOR_F bottomColor = own.customBottom
-                ? plateColor(own.bottom, DerivedPlateBottom(top))
-                : DerivedPlateBottom(top);
+                ? PlateColor(own.bottom, DerivedPlateBottom(top))
+                : top;
 
             if (plateOn)
             {
@@ -6273,7 +6315,7 @@ void App::Render()
                     plate,
                     baseRadius * visualScale,
                     plateOpacity,
-                    true,
+                    own.customBottom,
                     top,
                     bottomColor);
             }
@@ -6315,7 +6357,10 @@ void App::Render()
             const bool clipped = plateOn && renderer_.PushRoundedClip(
                 D2D1::RoundedRect(plate, baseRadius * visualScale,
                                   baseRadius * visualScale));
-            renderer_.DrawCollectionIcon(gridRect, bitmaps, lightPlate);
+            auto placeholder = PlateColor(item->collectionColors.placeholder,
+                                          D2D1::ColorF(1.0f, 1.0f, 1.0f));
+            placeholder.a = item->collectionColors.placeholderOpacity;
+            renderer_.DrawCollectionIcon(gridRect, bitmaps, lightPlate, placeholder);
             if (clipped)
             {
                 renderer_.PopClip();
@@ -6365,9 +6410,9 @@ void App::Render()
         // The plate is always a vertical blend: from the icon's colour, or
         // from an automatically darkened offset unless the user pinned a
         // second colour.
-        const D2D1_COLOR_F top = plateColor(own.top, kDefaultPlateTop);
+        const D2D1_COLOR_F top = PlateColor(own.top, kDefaultPlateTop);
         const D2D1_COLOR_F bottomColor = own.customBottom
-            ? plateColor(own.bottom, DerivedPlateBottom(top))
+            ? PlateColor(own.bottom, DerivedPlateBottom(top))
             : DerivedPlateBottom(top);
 
         if (plateOn)
@@ -6657,7 +6702,7 @@ void App::Render()
 
     // The label is rendered in the same layered surface as the dock, so it
     // follows the icon's animated centre and size without a separate window.
-    if (!windowMenuVisible_ && !launcher_.Visible()
+    if (!collectionMenuOpen_ && !windowMenuVisible_ && !launcher_.Visible()
         && tooltipOpacity_ > 0.003f && !tooltipItemId_.empty())
     {
         const auto tooltipItem = std::find_if(
@@ -6679,7 +6724,6 @@ void App::Render()
             // same tooltip look tiny in one mode and oversized in another.
             // Give name bubbles one stable visual baseline and let only the
             // user's Tooltip Scale setting change it.
-            constexpr float kNameBubbleVisualBaseline = 1.25f;
             const float nameBubbleScale =
                 kNameBubbleVisualBaseline
                 * config_.settings.tooltipScale;
@@ -6688,8 +6732,8 @@ void App::Render()
                 item.name,
                 item.centerX,
                 verticalDock ? item.baselineBottom
-                    : topDock ? item.baselineBottom + 12.0f * dockScale_
-                    : item.baselineBottom - item.size - 12.0f * dockScale_,
+                    : topDock ? item.baselineBottom + kBubbleGap * dockScale_
+                    : item.baselineBottom - item.size - kBubbleGap * dockScale_,
                 nameBubbleScale,
                 dockScale_,
                 config_.settings.tooltipCornerRadius * dockScale_
@@ -9062,6 +9106,12 @@ const wchar_t* App::UiText(const wchar_t* chinese) const
         {L"使用默认图标", L"Default built-in icon"},
         {L"合集", L"Collection"},
         {L"合集设置", L"Collection settings"},
+        {L"边框", L"Border"},
+        {L"缺省方块", L"Empty tiles"},
+        {L"菜单", L"Menu"},
+        {L"自定义菜单背景色", L"Custom menu background"},
+        {L"菜单背景色", L"Menu background"},
+        {L"跟随图标底板", L"Use icon background"},
         {L"添加合集", L"Add collection"},
         {L"新建自定义合集", L"New custom collection"},
         {L"添加文件夹合集…", L"Add folder collection..."},
@@ -11138,6 +11188,16 @@ void App::PreviewPlate()
     plate.strokeColor = m.customStroke ? HexOf(m.strokeColor) : std::wstring();
     plate.strokeOpacity = m.customStrokeOpacity
         ? static_cast<float>(m.strokeOpacity) / 100.0f : -1.0f;
+    if (m.item->kind == DockItemKind::Collection)
+    {
+        if (!plate.customBottom)
+            plate.bottom.clear();
+        auto& colors = m.item->collectionColors;
+        colors.placeholder = HexOf(m.placeholderColor);
+        colors.placeholderOpacity = m.placeholderOpacity / 100.0f;
+        colors.menu = m.customMenuColor ? HexOf(m.menuColor) : std::wstring{};
+        colors.menuOpacity = m.menuOpacity / 100.0f;
+    }
 
     Render();
 }
@@ -11193,6 +11253,19 @@ bool App::EditItem(size_t index, int initialPage)
     m.customStrokeOpacity = own.strokeOpacity >= 0.0f;
     m.strokeOpacity = Percent(own.strokeOpacity >= 0.0f ? own.strokeOpacity
                                                         : global.strokeOpacity);
+    if (isCollection)
+    {
+        m.originalColors = item.collectionColors;
+        m.customOpacity = m.customStroke = m.customStrokeOpacity = true;
+        if (!own.enabled)
+            m.opacity = m.strokeOpacity = 0;
+        m.plateEnabled = true;
+        m.placeholderColor = ColorRefOf(item.collectionColors.placeholder, RGB(255, 255, 255));
+        m.placeholderOpacity = Percent(item.collectionColors.placeholderOpacity);
+        m.customMenuColor = !item.collectionColors.menu.empty();
+        m.menuColor = ColorRefOf(item.collectionColors.menu, m.topColor);
+        m.menuOpacity = Percent(item.collectionColors.menuOpacity);
+    }
 
     m.form = std::make_unique<ui::Form>();
     ui::Form& form = *m.form;
@@ -11664,56 +11737,75 @@ bool App::EditItem(size_t index, int initialPage)
         }
     }
 
-    form.AddSection(UiText(L"底板"));
-    form.AddSwitch(UiText(L"启用圆角底板"), &m.plateEnabled);
-    auto& scaleSlider =
-        form.AddSlider(UiText(L"图标比例"), &m.iconScale, 50, 150, FormatPercent);
-    if (!isClock && !isCollection)
+    if (isCollection)
     {
-        scaleSlider.enabled = plateOn;
+        auto addColorSection = [&](const wchar_t* title, COLORREF* color, int* opacity)
+        {
+            form.AddSection(UiText(title));
+            form.AddColor(UiText(L"颜色"), color, [color]() { return HexOf(*color); });
+            form.AddSlider(UiText(L"不透明度"), opacity, 0, 100, FormatPercent);
+        };
+        addColorSection(L"边框", &m.strokeColor, &m.strokeOpacity);
+        addColorSection(L"底板", &m.topColor, &m.opacity);
+        addColorSection(L"缺省方块", &m.placeholderColor, &m.placeholderOpacity);
+
+        form.AddSection(UiText(L"菜单"));
+        AddMenuColorControls(form, m.customMenuColor, m.menuColor);
+        form.AddSlider(UiText(L"不透明度"), &m.menuOpacity, 0, 100, FormatPercent);
     }
-    form.AddSwitch(UiText(L"自定义透明度"), &m.customOpacity).enabled = plateOn;
-    form.AddSlider(UiText(L"透明度"), &m.opacity, 0, 100, FormatPercent)
-        .enabled = [this]()
+    else
+    {
+        form.AddSection(UiText(L"底板"));
+        form.AddSwitch(UiText(L"启用圆角底板"), &m.plateEnabled);
+        auto& scaleSlider =
+            form.AddSlider(UiText(L"图标比例"), &m.iconScale, 50, 150, FormatPercent);
+        if (!isClock)
         {
-            return editor_.plateEnabled && editor_.customOpacity;
+            scaleSlider.enabled = plateOn;
+        }
+        form.AddSwitch(UiText(L"自定义透明度"), &m.customOpacity).enabled = plateOn;
+        form.AddSlider(UiText(L"透明度"), &m.opacity, 0, 100, FormatPercent)
+            .enabled = [this]()
+            {
+                return editor_.plateEnabled && editor_.customOpacity;
+            };
+
+        form.AddSection(UiText(L"颜色"));
+        form.AddColor(UiText(L"顶部颜色"), &m.topColor,
+                      [this]() { return HexOf(editor_.topColor); })
+            .enabled = plateOn;
+        form.AddSwitch(UiText(L"自定义第二颜色（渐变）"), &m.customBottom)
+            .enabled = plateOn;
+        form.AddColor(UiText(L"底部颜色"), &m.bottomColor, [this]()
+        {
+            return editor_.customBottom
+                ? HexOf(editor_.bottomColor)
+                : HexOf(DerivedColor(editor_.topColor)) + UiText(L"（自动）");
+        }).enabled = [this]()
+        {
+            return editor_.plateEnabled && editor_.customBottom;
         };
 
-    form.AddSection(UiText(L"颜色"));
-    form.AddColor(UiText(L"顶部颜色"), &m.topColor,
-                  [this]() { return HexOf(editor_.topColor); })
-        .enabled = plateOn;
-    form.AddSwitch(UiText(L"自定义第二颜色（渐变）"), &m.customBottom)
-        .enabled = plateOn;
-    form.AddColor(UiText(L"底部颜色"), &m.bottomColor, [this]()
-    {
-        return editor_.customBottom
-            ? HexOf(editor_.bottomColor)
-            : HexOf(DerivedColor(editor_.topColor)) + UiText(L"（自动）");
-    }).enabled = [this]()
-    {
-        return editor_.plateEnabled && editor_.customBottom;
-    };
-
-    form.AddSection(UiText(L"内描边"));
-    form.AddSwitch(UiText(L"自定义描边颜色"), &m.customStroke).enabled = plateOn;
-    form.AddColor(UiText(L"描边颜色"), &m.strokeColor, [this]()
-    {
-        return editor_.customStroke
-            ? HexOf(editor_.strokeColor)
-            : std::wstring(L"#FFFFFF") + UiText(L"（默认）");
-    }).enabled = [this]()
-    {
-        return editor_.plateEnabled && editor_.customStroke;
-    };
-    form.AddSwitch(UiText(L"自定义描边透明度"), &m.customStrokeOpacity)
-        .enabled = plateOn;
-    form.AddSlider(UiText(L"描边不透明度"), &m.strokeOpacity, 0, 100,
-                   FormatPercent)
-        .enabled = [this]()
+        form.AddSection(UiText(L"内描边"));
+        form.AddSwitch(UiText(L"自定义描边颜色"), &m.customStroke).enabled = plateOn;
+        form.AddColor(UiText(L"描边颜色"), &m.strokeColor, [this]()
         {
-            return editor_.plateEnabled && editor_.customStrokeOpacity;
+            return editor_.customStroke
+                ? HexOf(editor_.strokeColor)
+                : std::wstring(L"#FFFFFF") + UiText(L"（默认）");
+        }).enabled = [this]()
+        {
+            return editor_.plateEnabled && editor_.customStroke;
         };
+        form.AddSwitch(UiText(L"自定义描边透明度"), &m.customStrokeOpacity)
+            .enabled = plateOn;
+        form.AddSlider(UiText(L"描边不透明度"), &m.strokeOpacity, 0, 100,
+                       FormatPercent)
+            .enabled = [this]()
+            {
+                return editor_.plateEnabled && editor_.customStrokeOpacity;
+            };
+    }
 
     form.AddButton(kButtonRestore, UiText(L"恢复默认值"),
                    ui::ButtonRole::Normal, true);
@@ -11730,6 +11822,8 @@ bool App::EditItem(size_t index, int initialPage)
                 config_.settings.clockAnalog = editor_.originalClockAnalog;
             }
             editor_.item->plate = editor_.originalPlate;
+            if (editor_.item->kind == DockItemKind::Collection)
+                editor_.item->collectionColors = editor_.originalColors;
             editor_.item->iconSource = editor_.originalIconSource;
             editor_.item->icon.Reset();
             Render();
@@ -11750,6 +11844,13 @@ bool App::EditItem(size_t index, int initialPage)
         }
         if (control.kind != ui::Form::Kind::Edit)
         {
+            if (isCollection)
+            {
+                if (editor_.topColor != ColorRefOf(editor_.originalPlate.top, editor_.topColor))
+                    editor_.customBottom = false;
+                if (!editor_.customMenuColor)
+                    editor_.menuColor = editor_.topColor;
+            }
             PreviewPlate();
         }
         else if (isCollection && &control == pathControl && colMode == 1)
@@ -11797,17 +11898,20 @@ bool App::EditItem(size_t index, int initialPage)
             }
             else if (isCollection)
             {
+                const auto plate = DefaultCollectionPlate();
+                const CollectionColors colors;
                 editor_.plateEnabled = true;
                 editor_.iconScale = 100;
-                editor_.customOpacity = true;
-                editor_.opacity = 80;
-                editor_.customBottom = true;
-                editor_.topColor = RGB(0x26, 0x32, 0x4A);
-                editor_.bottomColor = RGB(0x1A, 0x23, 0x36);
-                editor_.customStroke = false;
+                editor_.opacity = Percent(plate.opacity);
+                editor_.customBottom = false;
+                editor_.topColor = ColorRefOf(plate.top, 0);
                 editor_.strokeColor = RGB(255, 255, 255);
-                editor_.customStrokeOpacity = true;
-                editor_.strokeOpacity = 34;
+                editor_.strokeOpacity = Percent(plate.strokeOpacity);
+                editor_.placeholderColor = ColorRefOf(colors.placeholder, 0);
+                editor_.placeholderOpacity = Percent(colors.placeholderOpacity);
+                editor_.customMenuColor = false;
+                editor_.menuColor = editor_.topColor;
+                editor_.menuOpacity = Percent(colors.menuOpacity);
             }
             else if (isBuiltIn)
             {

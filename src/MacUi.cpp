@@ -1,4 +1,5 @@
 #include "MacUi.h"
+#include "DockRenderer.h"
 
 #include <commctrl.h>
 #include <dwmapi.h>
@@ -654,7 +655,10 @@ public:
         dark_ = SystemUsesDarkTheme();
         palette_ = &GetPalette(dark_);
         text_ = MakeFormat(13.0f, DWRITE_FONT_WEIGHT_NORMAL);
-        header_ = MakeFormat(11.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+        header_ = options_.bubbleTip
+            ? MakeFormat(11.0f, DWRITE_FONT_WEIGHT_NORMAL)
+            : MakeFormat(11.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+        if (options_.bubbleTip && header_) header_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
     }
 
     ~MenuSession()
@@ -757,6 +761,16 @@ public:
             {
                 options_.idle();
             }
+            if (options_.bubbleTip && levels_.size() == 1)
+            {
+                auto& root = *levels_.front();
+                const POINT tip = options_.bubbleTip();
+                if (tip.x != root.tip.x || tip.y != root.tip.y)
+                {
+                    PlaceBubble(root, tip);
+                    Render(root);
+                }
+            }
         }
 
         while (!levels_.empty())
@@ -775,6 +789,12 @@ private:
         POINT position{};       // window top-left (physical)
         SIZE size{};            // window size (physical)
         RECT body{};            // body in screen pixels
+        RECT screen{};
+        POINT tip{};
+        int margin = 0;
+        bool bubbleRoot = false;
+        DockRenderer::TailSide side = DockRenderer::TailSide::None;
+        ComPtr<ID2D1LinearGradientBrush> background;
         float bodyW = 0.0f;     // DIPs
         float bodyH = 0.0f;
         float textLeft = 0.0f;
@@ -838,6 +858,29 @@ private:
         return metrics.widthIncludingTrailingWhitespace;
     }
 
+    void PlaceBubble(Level& level, POINT tip)
+    {
+        using Side = DockRenderer::TailSide;
+        level.tip = tip;
+        const LONG w = level.size.cx - 2 * level.margin;
+        const LONG h = level.size.cy - 2 * level.margin;
+        const LONG tail = std::lround(options_.bubbleTail);
+        LONG x = tip.x - w / 2;
+        LONG y = tip.y - h / 2;
+        switch (options_.bubbleEdge)
+        {
+        case DockEdge::Bottom: level.side = Side::Bottom; y = tip.y - h - tail; break;
+        case DockEdge::Top:    level.side = Side::Top;    y = tip.y + tail; break;
+        case DockEdge::Left:   level.side = Side::Left;   x = tip.x + tail; break;
+        case DockEdge::Right:  level.side = Side::Right;  x = tip.x - w - tail; break;
+        }
+        const auto& screen = level.screen;
+        x = std::clamp(x, screen.left, std::max(screen.left, screen.right - w));
+        y = std::clamp(y, screen.top, std::max(screen.top, screen.bottom - h));
+        level.body = {x, y, x + w, y + h};
+        level.position = {x - level.margin, y - level.margin};
+    }
+
     bool OpenLevel(const std::vector<MenuItem>& items, POINT anchor,
                    int parentIndex, const Level* parent)
     {
@@ -896,11 +939,15 @@ private:
             y += h;
         }
         level->bodyW = width;
-        level->bodyH = y + kMenuPad;
+        level->bodyH = y + kMenuPad + (parent ? 0.0f : options_.bubbleBottomPadding);
 
         const int bodyWpx = static_cast<int>(std::ceil(level->bodyW * s));
         const int bodyHpx = static_cast<int>(std::ceil(level->bodyH * s));
-        const int margin = static_cast<int>(std::ceil(kMenuMargin * s));
+        level->bubbleRoot = !parent && options_.bubbleTip;
+        level->screen = bounds;
+        const int margin = static_cast<int>(std::ceil(std::max(kMenuMargin * s,
+            level->bubbleRoot ? options_.bubbleTail + options_.bubbleStroke : 0.0f)));
+        level->margin = margin;
 
         // --- position (body, screen pixels) --------------------------------
         int x = anchor.x;
@@ -916,7 +963,7 @@ private:
                 x = parent->body.left - bodyWpx + static_cast<int>(3 * s);
             }
         }
-        else
+        else if (!level->bubbleRoot)
         {
             if (options_.alignItem >= 0
                 && options_.alignItem < static_cast<int>(items.size()))
@@ -963,6 +1010,10 @@ private:
         level->body = RECT{x, top, x + bodyWpx, top + bodyHpx};
         level->position = POINT{x - margin, top - margin};
         level->size = SIZE{bodyWpx + 2 * margin, bodyHpx + 2 * margin};
+        if (level->bubbleRoot)
+        {
+            PlaceBubble(*level, anchor);
+        }
 
         level->hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
@@ -1061,26 +1112,64 @@ private:
         rt->Clear(D2D1::ColorF(0, 0, 0, 0));
 
         const float s = level.scale;
-        const float m = std::ceil(kMenuMargin * s) / s;
+        const float m = level.margin / s;
         rt->SetTransform(D2D1::Matrix3x2F::Translation(m, m));
 
         const D2D1_RECT_F body = D2D1::RectF(0, 0, level.bodyW, level.bodyH);
-        SoftShadow(rt, brush, body, kMenuRadius, 12.0f, 4.0f,
-                   p.dark ? 0.55f : 0.20f);
-        FillRoundRect(rt, brush, body, kMenuRadius, p.menuBg);
-
-        brush->SetColor(p.menuBorder);
-        rt->DrawRoundedRectangle(
-            D2D1::RoundedRect(Inflate(body, -0.5f / s, -0.5f / s),
-                              kMenuRadius, kMenuRadius),
-            brush, 1.0f / s);
-        if (p.menuInnerBorder.a > 0.0f)
+        if (options_.bubbleTip)
         {
-            brush->SetColor(p.menuInnerBorder);
+            const float tail = options_.bubbleTail / s;
+            const float radius = std::min(options_.bubbleRadius / s,
+                std::max(0.0f, 0.5f * std::min(level.bodyH, level.bodyW) - tail));
+            const D2D1_POINT_2F tip = D2D1::Point2F(
+                (level.tip.x - level.body.left) / s, (level.tip.y - level.body.top) / s);
+            auto path = DockRenderer::CreateBubbleGeometry(
+                D2DFactory(), body, radius, level.side, tip, tail);
+            if (!level.background)
+            {
+                const D2D1_GRADIENT_STOP stops[] =
+                    {{0.0f, options_.bubbleTop}, {1.0f, options_.bubbleBottom}};
+                ComPtr<ID2D1GradientStopCollection> colors;
+                if (SUCCEEDED(rt->CreateGradientStopCollection(stops, 2, colors.AddressOf())))
+                {
+                    rt->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties(
+                        D2D1::Point2F(0, 0), D2D1::Point2F(0, level.bodyH)),
+                        colors.Get(), level.background.AddressOf());
+                }
+            }
+            if (path)
+            {
+                brush->SetColor(options_.bubbleTop);
+                ID2D1Brush* fill = brush;
+                if (level.background) fill = level.background.Get();
+                rt->FillGeometry(path.Get(), fill);
+                brush->SetColor(D2D1::ColorF(0.72f, 0.78f, 0.84f, 0.90f));
+                rt->DrawGeometry(path.Get(), brush, options_.bubbleStroke / s, RoundStroke());
+            }
+            else
+            {
+                FillRoundRect(rt, brush, body, radius, options_.bubbleTop);
+            }
+        }
+        else
+        {
+            SoftShadow(rt, brush, body, kMenuRadius, 12.0f, 4.0f,
+                       p.dark ? 0.55f : 0.20f);
+            FillRoundRect(rt, brush, body, kMenuRadius, p.menuBg);
+
+            brush->SetColor(p.menuBorder);
             rt->DrawRoundedRectangle(
-                D2D1::RoundedRect(Inflate(body, -1.5f / s, -1.5f / s),
-                                  kMenuRadius - 1.0f, kMenuRadius - 1.0f),
+                D2D1::RoundedRect(Inflate(body, -0.5f / s, -0.5f / s),
+                                  kMenuRadius, kMenuRadius),
                 brush, 1.0f / s);
+            if (p.menuInnerBorder.a > 0.0f)
+            {
+                brush->SetColor(p.menuInnerBorder);
+                rt->DrawRoundedRectangle(
+                    D2D1::RoundedRect(Inflate(body, -1.5f / s, -1.5f / s),
+                                      kMenuRadius - 1.0f, kMenuRadius - 1.0f),
+                    brush, 1.0f / s);
+            }
         }
 
         const std::vector<MenuItem>& items = *level.items;
@@ -1089,10 +1178,27 @@ private:
             const MenuItem& item = items[i];
             const D2D1_RECT_F& r = level.rects[i];
             const float cy = (r.top + r.bottom) * 0.5f;
+            const Palette* rowPalette = &p;
+            if (options_.bubbleTip)
+            {
+                // Sample the actual gradient behind this row, including the header.
+                const float t = cy / level.bodyH;
+                const auto& a = options_.bubbleTop;
+                const auto& b = options_.bubbleBottom;
+                auto linear = [t](float x, float y)
+                {
+                    const float c = x + (y - x) * t;
+                    return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
+                };
+                const float luminance = 0.2126f * linear(a.r, b.r)
+                    + 0.7152f * linear(a.g, b.g) + 0.0722f * linear(a.b, b.b);
+                rowPalette = &GetPalette(luminance < 0.18f);
+            }
+            const auto& row = *rowPalette;
 
             if (item.type == MenuItem::Type::Separator)
             {
-                brush->SetColor(p.menuSeparator);
+                brush->SetColor(row.menuSeparator);
                 rt->FillRectangle(D2D1::RectF(r.left + 9.0f, cy - 0.5f / s,
                                               r.right - 9.0f, cy + 0.5f / s),
                                   brush);
@@ -1101,7 +1207,7 @@ private:
 
             if (item.type == MenuItem::Type::Header)
             {
-                brush->SetColor(p.menuHeaderText);
+                brush->SetColor(options_.bubbleTip ? Fade(row.menuText, 0.68f) : row.menuHeaderText);
                 rt->DrawText(item.text.c_str(),
                              static_cast<UINT32>(item.text.size()),
                              header_.Get(),
@@ -1116,11 +1222,11 @@ private:
                     || level.childFor == static_cast<int>(i));
             if (highlighted)
             {
-                FillRoundRect(rt, brush, r, kMenuItemRadius, p.accent);
+                FillRoundRect(rt, brush, r, kMenuItemRadius, row.accent);
             }
 
-            const D2D1_COLOR_F color = !item.enabled ? p.menuDisabledText
-                : highlighted ? p.onAccent : p.menuText;
+            const D2D1_COLOR_F color = !item.enabled ? (options_.bubbleTip ? row.menuText : row.menuDisabledText)
+                : highlighted ? row.onAccent : row.menuText;
 
             float x = r.left + 10.0f;
             if (level.hasCheck)

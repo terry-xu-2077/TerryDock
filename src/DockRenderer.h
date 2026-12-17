@@ -133,7 +133,7 @@ public:
     /// placeholders for empty slots) in upright physical screen coordinates.
     void DrawCollectionIcon(const D2D1_RECT_F& iconLogicalRect,
                             ID2D1Bitmap* const previewBitmaps[4],
-                            bool lightPlate);
+                            bool lightPlate, const D2D1_COLOR_F& placeholder);
 
     /// Draws an accent highlight ring around a Dock tile while a file or
     /// Dock icon is being dragged onto it.
@@ -141,7 +141,7 @@ public:
                             float cornerRadius,
                             float dpiScale, float opacity);
 
-private:
+    // Also used by the independent collection popup with its own D2D factory.
     enum class TailSide
     {
         None,
@@ -153,11 +153,11 @@ private:
 
     /// Rounded rectangle with an optional triangular tail, as one closed
     /// figure so fill and outline have no seam where the tail joins.
-    ComPtr<ID2D1PathGeometry> CreateBubbleGeometry(const D2D1_RECT_F& body,
-                                                   float radius,
-                                                   TailSide side,
-                                                   D2D1_POINT_2F tip,
-                                                   float halfBase) const;
+    static ComPtr<ID2D1PathGeometry> CreateBubbleGeometry(
+        ID2D1Factory* factory, const D2D1_RECT_F& body, float radius,
+        TailSide side, D2D1_POINT_2F tip, float halfBase);
+
+private:
     void FillAndStrokeBubble(ID2D1Geometry* geometry,
                              ID2D1Brush* fill,
                              ID2D1Brush* border,
