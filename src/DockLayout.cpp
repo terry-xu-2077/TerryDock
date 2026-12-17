@@ -69,7 +69,6 @@ SurfaceMargins ComputeMargins(const LayoutMetrics& metrics, DockEdge edge)
     const float scaleOverflow = (metrics.magnification - 1.0f) * metrics.iconSize;
     const float jumpRoom = 30.0f * metrics.dpiScale;
     const float shadowExtent = 26.0f * metrics.dpiScale;
-    const bool verticalDock = edge == DockEdge::Left || edge == DockEdge::Right;
     // Horizontal docks also reserve enough transparent surface for the
     // multi-window hover stack. The window itself remains click-through
     // outside the visible dock/menu hit regions.
@@ -185,45 +184,35 @@ void UpdateScaleTargets(std::vector<DockItem*>& items,
                         float mouseX,
                         float presence,
                         const LayoutMetrics& metrics,
-                        bool useBaseCenters)
+                        float panelExpansion)
 {
-    const float cell = metrics.iconSize + metrics.spacing;
-    const float sigma = metrics.sigmaFactor * cell;
-    const float twoSigmaSq = 2.0f * sigma * sigma;
-    const float maxExtra = metrics.magnification - 1.0f;
-
-    // Outside the icon row the dock does not react: without this the
-    // magnified state would cling to the panel edges and only release after
-    // the cursor crosses the whole padding. The caller already eased the raw
-    // influence into `presence`, so multiplying by the raw edge factor again
-    // would re-introduce the very step the easing removes — a fast sideways
-    // flick would collapse the row in a single frame.
-    const float strength = presence;
-    constexpr float kMinimumVisibleScaleChange = 0.015f;
-
-    for (DockItem* item : items)
+    if (items.empty())
     {
-        if (strength <= 0.0f)
-        {
-            item->scaleSpring.target = 1.0f;
-            continue;
-        }
+        return;
+    }
 
-        // Measure against where the icon actually is this frame, not its
-        // resting slot. In Fixed mode the row spreads into the expanded
-        // panel, so the outer icons sit far away from their base centres —
-        // measuring from the base would leave them unable to magnify at all.
-        const float referenceCenter =
-            useBaseCenters ? item->baseCenterX : item->centerX;
-        const float distance = mouseX - referenceCenter;
-        const float falloff = std::exp(-(distance * distance) / twoSigmaSq);
-        const float scaleChange = maxExtra * falloff * strength;
-
-        // Gaussian falloff has infinite tails. Ignore changes too small to
-        // see so distant icons remain exactly at their resting scale instead
-        // of subtly moving the fixed layout on every hover frame.
-        item->scaleSpring.target = scaleChange < kMinimumVisibleScaleChange
-            ? 1.0f : 1.0f + scaleChange;
+    // Predict the space left for the gaps after one Gaussian magnification
+    // wave. Never feed the last frame's displaced centres back into the wave.
+    const float peak = (metrics.magnification - 1.0f) * presence;
+    constexpr float kGaussianArea = 2.5066283f; // sqrt(2 * pi)
+    const float waveWidth = kGaussianArea * metrics.sigmaFactor * peak * metrics.iconSize;
+    const float spread = items.size() > 1
+        ? (std::max)(0.0f, panelExpansion - waveWidth) : 0.0f;
+    const float gapExtra = items.size() > 1
+        ? spread / static_cast<float>(items.size() - 1) : 0.0f;
+    const float sigma = metrics.sigmaFactor * (metrics.iconSize + metrics.spacing + gapExtra);
+    const float focus = std::clamp(mouseX,
+        items.front()->baseCenterX - spread * 0.5f,
+        items.back()->baseCenterX + spread * 0.5f);
+    for (size_t i = 0; i < items.size(); ++i)
+    {
+        DockItem& item = *items[i];
+        const float center = item.baseCenterX + static_cast<float>(i) * gapExtra - spread * 0.5f;
+        const float distance = (focus - center) / sigma;
+        // At five sigma the remaining tail is below a thousandth of a pixel.
+        const float weight = peak > 0.0f && std::fabs(distance) < 5.0f
+            ? std::exp(-0.5f * distance * distance) : 0.0f;
+        item.scaleSpring.target = 1.0f + peak * weight;
     }
 }
 
@@ -296,7 +285,7 @@ LayoutFrame ApplyLayout(std::vector<DockItem*>& items,
         const float available = panelWidth - metrics.paddingX * 2.0f;
         const float slack = available - rowWidth;
 
-        if (slack > 0.5f && count > 1)
+        if (slack > 0.0f && count > 1)
         {
             gap += slack / static_cast<float>(count - 1);
             rowLeft = panelX + metrics.paddingX;

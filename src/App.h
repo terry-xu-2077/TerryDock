@@ -523,6 +523,7 @@ private:
     float dpiScale_ = 1.0f;
     float dockScale_ = 1.0f;
     int frameIntervalMs_ = 16;
+    std::chrono::nanoseconds framePeriod_{16666667};
 
     RECT lastWorkArea_{};
     int lastVisibleTaskbarInset_ = -1;

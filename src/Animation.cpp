@@ -16,6 +16,23 @@ void Spring::Update(double dt, const SpringParams& params)
         dt = 0.25;
     }
 
+    // Closed form for a critically damped spring with a constant target.
+    // A split frame produces the same trajectory, including on reversals.
+    if (params.damping == 1.0f)
+    {
+        const double omega = 2.0 * kPi * params.frequency;
+        const double offset = static_cast<double>(value) - target;
+        const double slope = velocity + omega * offset;
+        const double decay = std::exp(-omega * dt);
+        value = static_cast<float>(target + (offset + slope * dt) * decay);
+        velocity = static_cast<float>((velocity - omega * slope * dt) * decay);
+        if (Settled(params))
+        {
+            Reset(target);
+        }
+        return;
+    }
+
     constexpr double kMaxStep = 1.0 / 240.0;
 
     int steps = static_cast<int>(std::ceil(dt / kMaxStep));
