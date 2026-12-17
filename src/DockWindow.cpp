@@ -11,6 +11,9 @@ namespace
 const wchar_t kWindowClassName[] = L"LightDock_Window_Class";
 const wchar_t kHideIndicatorClassName[] = L"LightDock_Hide_Indicator";
 constexpr UINT kAppBarCallback = WM_APP + 8;
+constexpr WPARAM kShellWindowActivated = 4;       // HSHELL_WINDOWACTIVATED
+constexpr WPARAM kShellRudeAppActivated = 0x8004; // HSHELL_RUDEAPPACTIVATED
+constexpr WPARAM kShellFlash = 0x8006;            // HSHELL_FLASH (HSHELL_REDRAW | HSHELL_HIGHBIT)
 
 LRESULT CALLBACK HideIndicatorWndProc(HWND hwnd, UINT message,
                                       WPARAM wParam, LPARAM lParam)
@@ -165,6 +168,9 @@ bool DockWindow::Create(HINSTANCE instance, Host* host)
     // session startup; periodic topology checks continue to work regardless.
     sessionNotificationsRegistered_ =
         WTSRegisterSessionNotification(hwnd_, NOTIFY_FOR_THIS_SESSION) != FALSE;
+    shellHookMessage_ = RegisterWindowMessageW(L"SHELLHOOK");
+    taskbarCreatedMessage_ = RegisterWindowMessageW(L"TaskbarCreated");
+    shellHookRegistered_ = RegisterShellHookWindow(hwnd_) != FALSE;
     dpi_ = QueryDpi(hwnd_);
 
     return true;
@@ -179,6 +185,12 @@ void DockWindow::Destroy()
     {
         WTSUnRegisterSessionNotification(hwnd_);
         sessionNotificationsRegistered_ = false;
+    }
+
+    if (shellHookRegistered_ && hwnd_)
+    {
+        DeregisterShellHookWindow(hwnd_);
+        shellHookRegistered_ = false;
     }
 
     if (hideIndicator_)
@@ -640,6 +652,30 @@ LRESULT CALLBACK DockWindow::WndProc(HWND hwnd, UINT message,
 
 LRESULT DockWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
 {
+    if (shellHookMessage_ != 0 && message == shellHookMessage_)
+    {
+        HWND target = reinterpret_cast<HWND>(lParam);
+        if (host_)
+        {
+            if (wParam == kShellFlash)
+            {
+                host_->OnWindowFlashed(target);
+            }
+            else if (wParam == kShellWindowActivated
+                     || wParam == kShellRudeAppActivated)
+            {
+                host_->OnWindowActivated(target);
+            }
+        }
+        return 0;
+    }
+
+    if (taskbarCreatedMessage_ != 0 && message == taskbarCreatedMessage_)
+    {
+        shellHookRegistered_ = RegisterShellHookWindow(hwnd_) != FALSE;
+        return 0;
+    }
+
     switch (message)
     {
     case WM_NCCREATE:
@@ -813,9 +849,25 @@ LRESULT DockWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
         }
         return 0;
 
+    case WM_ENDSESSION:
+        if (wParam != FALSE)
+        {
+            RemoveAppBarReservation();
+            if (host_)
+            {
+                host_->OnDestroy();
+            }
+        }
+        return 0;
+
     case WM_DESTROY:
         // Keep the shell's work area correct even if someone destroys this
         // HWND without going through DockWindow::Destroy first.
+        if (shellHookRegistered_ && hwnd_)
+        {
+            DeregisterShellHookWindow(hwnd_);
+            shellHookRegistered_ = false;
+        }
         RemoveAppBarReservation();
         if (host_)
         {

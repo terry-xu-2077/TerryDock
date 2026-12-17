@@ -78,6 +78,11 @@ std::wstring GetIconCacheDir()
     return GetAppDataDir() + L"\\icons";
 }
 
+std::wstring GetIconLibraryDir()
+{
+    return GetAppDataDir() + L"\\icon_library";
+}
+
 bool EnsureDirectoryExists(const std::wstring& directory)
 {
     if (directory.empty())

@@ -1,9 +1,11 @@
 #include "AppLauncher.h"
 
 #include <shobjidl.h>
+#include <tlhelp32.h>
 
 #include "Utils.h"
 
+#include <algorithm>
 #include <vector>
 
 namespace ld
@@ -24,6 +26,178 @@ struct ActivationRequest
 {
     HWND target = nullptr;
 };
+
+struct QuitRequest
+{
+    std::vector<HWND> windows;
+    std::wstring processName;
+};
+
+struct VisiblePidWindowSearch
+{
+    const std::vector<DWORD>* pids = nullptr;
+    bool found = false;
+};
+
+BOOL CALLBACK FindVisibleWindowForPids(HWND hwnd, LPARAM parameter)
+{
+    auto* search = reinterpret_cast<VisiblePidWindowSearch*>(parameter);
+    if (!search || !search->pids || !IsWindowVisible(hwnd))
+    {
+        return TRUE;
+    }
+
+    RECT rc{};
+    if (!GetWindowRect(hwnd, &rc) || rc.right <= rc.left || rc.bottom <= rc.top)
+    {
+        return TRUE;
+    }
+
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != 0
+        && std::find(search->pids->begin(), search->pids->end(), pid)
+            != search->pids->end())
+    {
+        search->found = true;
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
+struct PostClosePidSearch
+{
+    const std::vector<DWORD>* pids = nullptr;
+};
+
+BOOL CALLBACK PostCloseToPidWindow(HWND hwnd, LPARAM parameter)
+{
+    auto* search = reinterpret_cast<PostClosePidSearch*>(parameter);
+    if (!search || !search->pids || !IsWindowVisible(hwnd))
+    {
+        return TRUE;
+    }
+
+    if (GetWindow(hwnd, GW_OWNER) != nullptr)
+    {
+        return TRUE;
+    }
+
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != 0
+        && std::find(search->pids->begin(), search->pids->end(), pid)
+            != search->pids->end())
+    {
+        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+    }
+
+    return TRUE;
+}
+
+DWORD WINAPI QuitApplicationWorker(LPVOID parameter)
+{
+    auto* request = static_cast<QuitRequest*>(parameter);
+    if (!request)
+    {
+        return 0;
+    }
+
+    const bool protectedShell =
+        EqualsIgnoreCase(request->processName, L"explorer.exe")
+        || EqualsIgnoreCase(request->processName, L"ApplicationFrameHost.exe");
+
+    std::vector<DWORD> targetPids;
+    const DWORD selfPid = GetCurrentProcessId();
+    auto addPid = [&](DWORD pid)
+    {
+        if (pid != 0 && pid != selfPid
+            && std::find(targetPids.begin(), targetPids.end(), pid)
+                == targetPids.end())
+        {
+            targetPids.push_back(pid);
+        }
+    };
+
+    bool postedAny = false;
+    for (HWND hwnd : request->windows)
+    {
+        if (!hwnd || !IsWindow(hwnd))
+        {
+            continue;
+        }
+
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        addPid(pid);
+        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        postedAny = true;
+    }
+
+    if (protectedShell)
+    {
+        delete request;
+        return 0;
+    }
+
+    if (!request->processName.empty())
+    {
+        const std::wstring targetName = GetFileName(request->processName);
+        HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snapshot != INVALID_HANDLE_VALUE)
+        {
+            PROCESSENTRY32W entry{};
+            entry.dwSize = sizeof(entry);
+            if (Process32FirstW(snapshot, &entry))
+            {
+                do
+                {
+                    if (EqualsIgnoreCase(entry.szExeFile, targetName))
+                    {
+                        addPid(entry.th32ProcessID);
+                    }
+                }
+                while (Process32NextW(snapshot, &entry));
+            }
+            CloseHandle(snapshot);
+        }
+    }
+
+    if (!postedAny && !targetPids.empty())
+    {
+        PostClosePidSearch closeSearch;
+        closeSearch.pids = &targetPids;
+        EnumWindows(PostCloseToPidWindow,
+                    reinterpret_cast<LPARAM>(&closeSearch));
+    }
+
+    if (!targetPids.empty())
+    {
+        Sleep(800);
+
+        VisiblePidWindowSearch visibleSearch;
+        visibleSearch.pids = &targetPids;
+        EnumWindows(FindVisibleWindowForPids,
+                    reinterpret_cast<LPARAM>(&visibleSearch));
+
+        if (!visibleSearch.found)
+        {
+            for (DWORD pid : targetPids)
+            {
+                HANDLE process = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
+                if (process)
+                {
+                    TerminateProcess(process, 0);
+                    CloseHandle(process);
+                }
+            }
+        }
+    }
+
+    delete request;
+    return 0;
+}
 
 size_t WindowsAppsPackageStart(const std::wstring& path)
 {
@@ -560,6 +734,34 @@ bool AppLauncher::RevealInExplorer(const std::wstring& path)
     CoTaskMemFree(folder);
     CoTaskMemFree(item);
     return SUCCEEDED(hr);
+}
+
+void AppLauncher::QuitApplication(const std::vector<HWND>& windows,
+                                  const std::wstring& processName)
+{
+    auto* request = new (std::nothrow) QuitRequest{};
+    if (!request)
+    {
+        return;
+    }
+
+    request->windows = windows;
+    request->processName = processName;
+
+    if (!QueueUserWorkItem(
+            QuitApplicationWorker,
+            request,
+            WT_EXECUTELONGFUNCTION))
+    {
+        for (HWND hwnd : windows)
+        {
+            if (hwnd && IsWindow(hwnd))
+            {
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            }
+        }
+        delete request;
+    }
 }
 
 } // namespace ld

@@ -42,6 +42,15 @@ struct PlateStyle
     float strokeOpacity = -1.0f;
 };
 
+struct CollectionEntry
+{
+    std::wstring name;
+    std::wstring path;
+    std::wstring resolvedPath;
+    std::wstring arguments;
+    std::wstring iconFile;
+};
+
 struct AppEntry
 {
     std::wstring id;
@@ -62,6 +71,11 @@ struct AppEntry
 
     /// Icon cache file name inside %APPDATA%\LightDock\icons.
     std::wstring iconFile;
+
+    /// Collection (stack) metadata: a folder mirror or custom grouped entries.
+    bool isCollection = false;
+    bool collectionIsFolder = false;
+    std::vector<CollectionEntry> collectionItems;
 
     /// Look overrides for this entry's icon plate.
     PlateStyle plate;
@@ -118,6 +132,14 @@ struct DockSettings
     bool autoHide = false;
     int autoHideDelayMs = 250;
     int autoHideAnimationMs = 60;
+    bool notifyAttention = true;
+    bool blockBottomTaskbar = false;
+    bool trayCornerHotzone = true;
+    bool dockAppsInitialized = false;
+    bool trashAppInitialized = false;
+    bool trayAppInitialized = false;
+    bool builtInPlatesInitialized = false;
+    bool clockAnalog = false;
     float magnification = 1.6f;
     float tooltipOpacity = 0.95f;
     float tooltipFadeSeconds = 0.05f;

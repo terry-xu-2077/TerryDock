@@ -981,6 +981,53 @@ ComPtr<IWICBitmap> IconLoader::LoadShellApplicationIcon(
     return NormalizeContent(bitmap.Get(), size, true);
 }
 
+ComPtr<IWICBitmap> IconLoader::LoadRecycleBinIcon(bool full, unsigned int size)
+{
+    if (!wic_)
+    {
+        return {};
+    }
+
+    const SHSTOCKICONID stockId = full ? SIID_RECYCLERFULL : SIID_RECYCLER;
+
+    ComPtr<IWICBitmap> bitmap;
+    SHSTOCKICONINFO sii{};
+    sii.cbSize = sizeof(sii);
+    if (SUCCEEDED(SHGetStockIconInfo(stockId, SHGSI_SYSICONINDEX, &sii)))
+    {
+        ComPtr<IImageList> imageList;
+        if (SUCCEEDED(SHGetImageList(
+                SHIL_JUMBO, IID_PPV_ARGS(imageList.AddressOf())))
+            && imageList)
+        {
+            HICON icon = nullptr;
+            if (SUCCEEDED(imageList->GetIcon(
+                    sii.iSysImageIndex,
+                    ILD_TRANSPARENT | ILD_SCALE, &icon))
+                && icon)
+            {
+                bitmap = BitmapFromHIcon(icon, size);
+                DestroyIcon(icon);
+            }
+        }
+    }
+
+    if (!bitmap)
+    {
+        SHSTOCKICONINFO fallback{};
+        fallback.cbSize = sizeof(fallback);
+        if (SUCCEEDED(SHGetStockIconInfo(
+                stockId, SHGSI_ICON | SHGSI_LARGEICON, &fallback))
+            && fallback.hIcon)
+        {
+            bitmap = BitmapFromHIcon(fallback.hIcon, size);
+            DestroyIcon(fallback.hIcon);
+        }
+    }
+
+    return bitmap ? NormalizeContent(bitmap.Get(), size, true) : ComPtr<IWICBitmap>{};
+}
+
 ComPtr<IWICBitmap> IconLoader::LoadFromCache(const std::wstring& file)
 {
     if (!wic_ || file.empty() || !FileExists(file))
@@ -1029,14 +1076,289 @@ ComPtr<IWICBitmap> IconLoader::LoadFromCache(const std::wstring& file)
     return bitmap;
 }
 
+ComPtr<IWICBitmap> IconLoader::LoadImageFile(const std::wstring& path,
+                                             unsigned int targetSize)
+{
+    if (!wic_ || path.empty() || !FileExists(path))
+    {
+        return {};
+    }
+
+    ComPtr<IWICBitmapDecoder> decoder;
+    if (FAILED(wic_->CreateDecoderFromFilename(
+            path.c_str(),
+            nullptr,
+            GENERIC_READ,
+            WICDecodeMetadataCacheOnLoad,
+            decoder.AddressOf())))
+    {
+        return {};
+    }
+
+    UINT frameCount = 0;
+    if (FAILED(decoder->GetFrameCount(&frameCount)) || frameCount == 0)
+    {
+        return {};
+    }
+
+    ComPtr<IWICBitmapFrameDecode> bestFrame;
+    unsigned int bestDim = 0;
+    unsigned int bestW = 0;
+    unsigned int bestH = 0;
+
+    for (UINT i = 0; i < frameCount; ++i)
+    {
+        ComPtr<IWICBitmapFrameDecode> frame;
+        if (FAILED(decoder->GetFrame(i, frame.AddressOf())) || !frame)
+        {
+            continue;
+        }
+        unsigned int fw = 0;
+        unsigned int fh = 0;
+        if (FAILED(frame->GetSize(&fw, &fh)) || fw == 0 || fh == 0)
+        {
+            continue;
+        }
+        const unsigned int dim = (std::max)(fw, fh);
+        if (!bestFrame || dim >= bestDim)
+        {
+            bestFrame = std::move(frame);
+            bestDim = dim;
+            bestW = fw;
+            bestH = fh;
+        }
+    }
+
+    if (!bestFrame)
+    {
+        return {};
+    }
+
+    ComPtr<IWICFormatConverter> converter;
+    if (FAILED(wic_->CreateFormatConverter(converter.AddressOf())))
+    {
+        return {};
+    }
+
+    if (FAILED(converter->Initialize(
+            bestFrame.Get(),
+            GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapDitherTypeNone,
+            nullptr,
+            0.0,
+            WICBitmapPaletteTypeMedianCut)))
+    {
+        return {};
+    }
+
+    if (targetSize == 0 || (bestW == targetSize && bestH == targetSize))
+    {
+        ComPtr<IWICBitmap> bitmap;
+        wic_->CreateBitmapFromSource(
+            converter.Get(), WICBitmapCacheOnLoad, bitmap.AddressOf());
+        return bitmap;
+    }
+
+    if (bestW == bestH)
+    {
+        ComPtr<IWICBitmapScaler> scaler;
+        if (FAILED(wic_->CreateBitmapScaler(scaler.AddressOf()))
+            || FAILED(scaler->Initialize(
+                converter.Get(), targetSize, targetSize,
+                WICBitmapInterpolationModeFant)))
+        {
+            return {};
+        }
+        ComPtr<IWICBitmap> bitmap;
+        wic_->CreateBitmapFromSource(
+            scaler.Get(), WICBitmapCacheOnLoad, bitmap.AddressOf());
+        return bitmap;
+    }
+
+    const float scale = (std::min)(
+        static_cast<float>(targetSize) / static_cast<float>(bestW),
+        static_cast<float>(targetSize) / static_cast<float>(bestH));
+    const unsigned int scaledW = (std::max)(
+        1u, (std::min)(targetSize,
+            static_cast<unsigned int>(std::lround(bestW * scale))));
+    const unsigned int scaledH = (std::max)(
+        1u, (std::min)(targetSize,
+            static_cast<unsigned int>(std::lround(bestH * scale))));
+
+    ComPtr<IWICBitmapScaler> scaler;
+    if (FAILED(wic_->CreateBitmapScaler(scaler.AddressOf()))
+        || FAILED(scaler->Initialize(
+            converter.Get(), scaledW, scaledH,
+            WICBitmapInterpolationModeFant)))
+    {
+        return {};
+    }
+
+    ComPtr<IWICBitmap> scaledBmp;
+    if (FAILED(wic_->CreateBitmapFromSource(
+            scaler.Get(), WICBitmapCacheOnLoad, scaledBmp.AddressOf()))
+        || !scaledBmp)
+    {
+        return {};
+    }
+
+    ComPtr<IWICBitmap> canvas;
+    if (FAILED(wic_->CreateBitmap(
+            targetSize, targetSize, GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapCacheOnLoad, canvas.AddressOf()))
+        || !canvas)
+    {
+        return {};
+    }
+
+    const unsigned int offsetX = (targetSize - scaledW) / 2;
+    const unsigned int offsetY = (targetSize - scaledH) / 2;
+
+    WICRect srcRect{0, 0, static_cast<INT>(scaledW), static_cast<INT>(scaledH)};
+    WICRect dstRect{0, 0, static_cast<INT>(targetSize), static_cast<INT>(targetSize)};
+    ComPtr<IWICBitmapLock> srcLock;
+    ComPtr<IWICBitmapLock> dstLock;
+    if (SUCCEEDED(scaledBmp->Lock(&srcRect, WICBitmapLockRead, srcLock.AddressOf()))
+        && SUCCEEDED(canvas->Lock(&dstRect, WICBitmapLockWrite, dstLock.AddressOf())))
+    {
+        unsigned int srcStride = 0;
+        unsigned char* srcData = nullptr;
+        unsigned int srcSize = 0;
+        unsigned int dstStride = 0;
+        unsigned char* dstData = nullptr;
+        unsigned int dstSize = 0;
+        if (SUCCEEDED(srcLock->GetStride(&srcStride))
+            && SUCCEEDED(srcLock->GetDataPointer(&srcSize, &srcData))
+            && SUCCEEDED(dstLock->GetStride(&dstStride))
+            && SUCCEEDED(dstLock->GetDataPointer(&dstSize, &dstData)))
+        {
+            std::memset(dstData, 0, static_cast<size_t>(dstStride) * targetSize);
+            const size_t rowBytes = static_cast<size_t>(scaledW) * 4;
+            for (unsigned int y = 0; y < scaledH; ++y)
+            {
+                std::memcpy(
+                    dstData + static_cast<size_t>(offsetY + y) * dstStride
+                        + static_cast<size_t>(offsetX) * 4,
+                    srcData + static_cast<size_t>(y) * srcStride,
+                    rowBytes);
+            }
+        }
+    }
+
+    return canvas;
+}
+
+ComPtr<IWICBitmap> IconLoader::RenderEmojiIcon(const std::wstring& emoji,
+                                               unsigned int size)
+{
+    if (!wic_ || emoji.empty() || size == 0)
+    {
+        return {};
+    }
+
+    if (!d2d_)
+    {
+        D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,
+                          __uuidof(ID2D1Factory), nullptr,
+                          reinterpret_cast<void**>(d2d_.AddressOf()));
+    }
+    if (!dwrite_)
+    {
+        DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                            reinterpret_cast<IUnknown**>(dwrite_.AddressOf()));
+    }
+    if (!d2d_ || !dwrite_)
+    {
+        return {};
+    }
+
+    ComPtr<IWICBitmap> canvas;
+    if (FAILED(wic_->CreateBitmap(
+            size, size, GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapCacheOnLoad, canvas.AddressOf()))
+        || !canvas)
+    {
+        return {};
+    }
+
+    ComPtr<ID2D1RenderTarget> rt;
+    const D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
+        D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
+                          D2D1_ALPHA_MODE_PREMULTIPLIED),
+        96.0f, 96.0f);
+    if (FAILED(d2d_->CreateWicBitmapRenderTarget(canvas.Get(), &props, rt.AddressOf()))
+        || !rt)
+    {
+        return {};
+    }
+
+    ComPtr<IDWriteTextFormat> format;
+    if (FAILED(dwrite_->CreateTextFormat(
+            L"Segoe UI Emoji", nullptr,
+            DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL, static_cast<float>(size) * 0.72f,
+            L"", format.AddressOf()))
+        || !format)
+    {
+        return {};
+    }
+    format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+    format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+    ComPtr<ID2D1SolidColorBrush> brush;
+    if (FAILED(rt->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f),
+                                         brush.AddressOf()))
+        || !brush)
+    {
+        return {};
+    }
+
+    rt->BeginDraw();
+    rt->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+    const D2D1_RECT_F layout = D2D1::RectF(
+        0.0f, 0.0f, static_cast<float>(size), static_cast<float>(size));
+    rt->DrawText(
+        emoji.c_str(), static_cast<UINT32>(emoji.size()),
+        format.Get(), layout, brush.Get(),
+        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+    const HRESULT hr = rt->EndDraw();
+
+    brush.Reset();
+    rt.Reset();
+
+    if (FAILED(hr))
+    {
+        return {};
+    }
+
+    ComPtr<IWICBitmap> normalized = NormalizeContent(canvas.Get(), size, false);
+    return normalized ? normalized : canvas;
+}
+
 bool IconLoader::SaveToCache(IWICBitmap* bitmap, const std::wstring& file)
+{
+    EnsureDirectoryExists(GetIconCacheDir());
+    return SaveToPng(bitmap, file);
+}
+
+bool IconLoader::SaveToPng(IWICBitmap* bitmap, const std::wstring& file)
 {
     if (!wic_ || !bitmap || file.empty())
     {
         return false;
     }
 
-    EnsureDirectoryExists(GetIconCacheDir());
+    std::wstring parent = GetParentDirectory(file);
+    while (parent.size() > 3
+           && (parent.back() == L'\\' || parent.back() == L'/'))
+    {
+        parent.pop_back();
+    }
+    if (!parent.empty())
+    {
+        EnsureDirectoryExists(parent);
+    }
 
     ComPtr<IWICStream> stream;
     if (FAILED(wic_->CreateStream(stream.AddressOf())))

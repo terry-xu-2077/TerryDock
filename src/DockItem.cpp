@@ -183,4 +183,73 @@ bool DockItem::EnsureIconBitmap(ID2D1RenderTarget* target,
     return SUCCEEDED(hr);
 }
 
+void DockItem::ResetCollectionBitmaps()
+{
+    for (auto& bmp : collectionPreviewBitmaps)
+    {
+        bmp.Reset();
+    }
+    collectionBitmapTarget = nullptr;
+    collectionBitmapSize = 0;
+}
+
+void DockItem::EnsureCollectionBitmaps(ID2D1RenderTarget* target,
+                                       IWICImagingFactory* wic,
+                                       unsigned int miniDisplaySize)
+{
+    if (!target || !wic || miniDisplaySize == 0)
+    {
+        return;
+    }
+
+    miniDisplaySize = std::clamp(miniDisplaySize, 32u, 160u);
+    if (collectionBitmapTarget != target
+        || collectionBitmapSize != miniDisplaySize)
+    {
+        ResetCollectionBitmaps();
+        collectionBitmapTarget = target;
+        collectionBitmapSize = miniDisplaySize;
+    }
+
+    for (size_t i = 0; i < 4; ++i)
+    {
+        if (!collectionPreviewSources[i] || collectionPreviewBitmaps[i])
+        {
+            continue;
+        }
+
+        unsigned int srcW = 0;
+        unsigned int srcH = 0;
+        IWICBitmapSource* source = collectionPreviewSources[i].Get();
+        ComPtr<IWICBitmap> scaled;
+
+        if (SUCCEEDED(collectionPreviewSources[i]->GetSize(&srcW, &srcH))
+            && srcW > 0 && srcH > 0 && miniDisplaySize < (std::max)(srcW, srcH))
+        {
+            const UINT targetW = srcW >= srcH
+                ? static_cast<UINT>(miniDisplaySize)
+                : (std::max)(1u, static_cast<UINT>(
+                    std::lround(static_cast<double>(miniDisplaySize) * srcW / srcH)));
+            const UINT targetH = srcH >= srcW
+                ? static_cast<UINT>(miniDisplaySize)
+                : (std::max)(1u, static_cast<UINT>(
+                    std::lround(static_cast<double>(miniDisplaySize) * srcH / srcW)));
+
+            ComPtr<IWICBitmapScaler> scaler;
+            if (SUCCEEDED(wic->CreateBitmapScaler(scaler.AddressOf()))
+                && SUCCEEDED(scaler->Initialize(
+                    collectionPreviewSources[i].Get(), targetW, targetH,
+                    WICBitmapInterpolationModeFant))
+                && SUCCEEDED(wic->CreateBitmapFromSource(
+                    scaler.Get(), WICBitmapCacheOnLoad, scaled.AddressOf())))
+            {
+                source = scaled.Get();
+            }
+        }
+
+        target->CreateBitmapFromWicBitmap(
+            source, nullptr, collectionPreviewBitmaps[i].AddressOf());
+    }
+}
+
 } // namespace ld

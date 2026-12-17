@@ -17,6 +17,9 @@ std::wstring GetAppDataDir();
 /// %APPDATA%\LightDock\icons
 std::wstring GetIconCacheDir();
 
+/// %APPDATA%\LightDock\icon_library
+std::wstring GetIconLibraryDir();
+
 bool EnsureDirectoryExists(const std::wstring& directory);
 bool FileExists(const std::wstring& path);
 bool DeleteFileIfExists(const std::wstring& path);

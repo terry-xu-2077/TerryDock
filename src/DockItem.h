@@ -4,6 +4,7 @@
 #include "Common.h"
 #include "Config.h"
 
+#include <chrono>
 #include <string>
 
 namespace ld
@@ -14,13 +15,33 @@ enum class DockItemKind
     /// User configured/persisted launcher.
     Pinned,
 
-    /// Built-in Windows shell shortcuts that always live on the left.
+    /// Grouped stack icon (folder mirror or custom items) that opens a popup menu.
+    Collection,
+
+    /// Built-in Windows shell shortcuts and Dock widgets.
     StartButton,
     SearchButton,
+    ClockWidget,
+    TrashWidget,
+    SystemTray,
 
     /// Temporary icon for an unpinned app that currently owns taskbar windows.
     RunningTransient,
 };
+
+inline bool IsBuiltInDockKind(DockItemKind kind)
+{
+    return kind == DockItemKind::StartButton
+        || kind == DockItemKind::SearchButton
+        || kind == DockItemKind::ClockWidget
+        || kind == DockItemKind::TrashWidget
+        || kind == DockItemKind::SystemTray;
+}
+
+inline bool IsPersistentDockKind(DockItemKind kind)
+{
+    return kind != DockItemKind::RunningTransient;
+}
 
 struct DockWindowEntry
 {
@@ -89,6 +110,15 @@ struct DockItem
     /// Icon cache file (relative to the icon cache directory).
     std::wstring iconFile;
 
+    /// Collection (stack) state and 2x2 preview tile cache.
+    bool collectionIsFolder = false;
+    ULONGLONG collectionFolderStamp = 0;
+    std::vector<CollectionEntry> collectionEntries;
+    ComPtr<IWICBitmap> collectionPreviewSources[4];
+    ComPtr<ID2D1Bitmap> collectionPreviewBitmaps[4];
+    ID2D1RenderTarget* collectionBitmapTarget = nullptr;
+    unsigned int collectionBitmapSize = 0;
+
     /// Look overrides; inherits from the global backdrop while `custom` is
     /// false, so only entries the user actually tweaked differ.
     PlateStyle plate;
@@ -107,9 +137,15 @@ struct DockItem
     // --- state -------------------------------------------------------------
     bool running = false;
     bool launching = false;
+    bool hasAttention = false;
+    bool attentionBounceActive = false;
 
     /// Seconds since the launch was requested.
     double launchElapsed = 0.0;
+    double attentionBounceElapsed = 0.0;
+    float attentionBadgePresence = 0.0f;
+    std::chrono::steady_clock::time_point lastFlashAt{};
+    std::chrono::steady_clock::time_point lastBounceStartedAt{};
 
     // --- layout (surface pixels) -------------------------------------------
     /// Left edge of the rendered icon.
@@ -152,6 +188,11 @@ struct DockItem
                           unsigned int displaySize,
                           float cornerFraction,
                           float bitmapScale = 1.0f);
+
+    void ResetCollectionBitmaps();
+    void EnsureCollectionBitmaps(ID2D1RenderTarget* target,
+                                 IWICImagingFactory* wic,
+                                 unsigned int miniDisplaySize);
 };
 
 } // namespace ld

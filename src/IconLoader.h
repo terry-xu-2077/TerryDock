@@ -34,6 +34,16 @@ public:
     /// Loads a cached icon from disk.
     ComPtr<IWICBitmap> LoadFromCache(const std::wstring& file);
 
+    /// Decodes a standalone image or multi-resolution .ico file, picking the
+    /// highest-resolution frame and aspect-fitting it into targetSize.
+    ComPtr<IWICBitmap> LoadImageFile(const std::wstring& path,
+                                     unsigned int targetSize = 256);
+
+    /// Renders a color Windows emoji ("Segoe UI Emoji") into a transparent
+    /// normalized WIC bitmap.
+    ComPtr<IWICBitmap> RenderEmojiIcon(const std::wstring& emoji,
+                                       unsigned int size = 256);
+
     /// Resolves the icon that Windows Shell uses for an AppsFolder/AUMID
     /// application. This is the right source for packaged/UWP apps whose
     /// visible taskbar window is hosted by ApplicationFrameHost.exe.
@@ -46,8 +56,15 @@ public:
     /// tiny glyph-inside-a-tile result AppsFolder can return for packaged apps.
     ComPtr<IWICBitmap> LoadWindowIcon(HWND hwnd, unsigned int size);
 
+    /// Loads the native Windows Recycle Bin icon (empty or full) via the
+    /// shell stock icon / jumbo image list.
+    ComPtr<IWICBitmap> LoadRecycleBinIcon(bool full, unsigned int size);
+
     /// Stores an icon in the cache directory as PNG.
     bool SaveToCache(IWICBitmap* bitmap, const std::wstring& file);
+
+    /// Saves a WIC bitmap as a PNG file, creating its parent directory if needed.
+    bool SaveToPng(IWICBitmap* bitmap, const std::wstring& file);
 
     /// Returns true when the alpha silhouette is a near-perfect circle.
     /// Used only when an app is first added so LightDock can choose sensible
@@ -86,6 +103,8 @@ private:
                                         bool tight = false);
 
     ComPtr<IWICImagingFactory> wic_;
+    ComPtr<ID2D1Factory> d2d_;
+    ComPtr<IDWriteFactory> dwrite_;
 };
 
 /// Resolves a .lnk to its target. Returns the input unchanged for other files.

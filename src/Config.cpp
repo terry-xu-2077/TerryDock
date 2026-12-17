@@ -102,6 +102,47 @@ DockConfig Config::Load()
             static_cast<int>(std::lround(60.0f / legacy)), 0, 1000);
     }
 
+    if (const json::Value* v = root.Find("notifyAttention"))
+    {
+        config.settings.notifyAttention = v->AsBool(config.settings.notifyAttention);
+    }
+
+    if (const json::Value* v = root.Find("blockBottomTaskbar"))
+    {
+        config.settings.blockBottomTaskbar = v->AsBool(config.settings.blockBottomTaskbar);
+    }
+
+    if (const json::Value* v = root.Find("trayCornerHotzone"))
+    {
+        config.settings.trayCornerHotzone = v->AsBool(config.settings.trayCornerHotzone);
+    }
+
+    if (const json::Value* v = root.Find("dockAppsInitialized"))
+    {
+        config.settings.dockAppsInitialized = v->AsBool(config.settings.dockAppsInitialized);
+    }
+
+    if (const json::Value* v = root.Find("trashAppInitialized"))
+    {
+        config.settings.trashAppInitialized = v->AsBool(config.settings.trashAppInitialized);
+    }
+
+    if (const json::Value* v = root.Find("trayAppInitialized"))
+    {
+        config.settings.trayAppInitialized = v->AsBool(config.settings.trayAppInitialized);
+    }
+
+    if (const json::Value* v = root.Find("builtInPlatesInitialized"))
+    {
+        config.settings.builtInPlatesInitialized =
+            v->AsBool(config.settings.builtInPlatesInitialized);
+    }
+
+    if (const json::Value* v = root.Find("clockAnalog"))
+    {
+        config.settings.clockAnalog = v->AsBool(config.settings.clockAnalog);
+    }
+
     if (const json::Value* v = root.Find("magnification"))
     {
         config.settings.magnification =
@@ -321,6 +362,36 @@ DockConfig Config::Load()
             item.iconFile = Utf8ToWide(entry.Find("icon")
                 ? entry.Find("icon")->AsString() : std::string());
 
+            item.isCollection = entry.Find("isCollection")
+                ? entry.Find("isCollection")->AsBool(false) : false;
+            item.collectionIsFolder = entry.Find("collectionIsFolder")
+                ? entry.Find("collectionIsFolder")->AsBool(false) : false;
+            if (const json::Value* colItems = entry.Find("collectionItems"))
+            {
+                for (const json::Value& sub : colItems->Items())
+                {
+                    if (!sub.IsObject())
+                    {
+                        continue;
+                    }
+                    CollectionEntry subEntry;
+                    subEntry.name = Utf8ToWide(sub.Find("name")
+                        ? sub.Find("name")->AsString() : std::string());
+                    subEntry.path = Utf8ToWide(sub.Find("path")
+                        ? sub.Find("path")->AsString() : std::string());
+                    subEntry.resolvedPath = Utf8ToWide(sub.Find("resolvedPath")
+                        ? sub.Find("resolvedPath")->AsString() : std::string());
+                    subEntry.arguments = Utf8ToWide(sub.Find("arguments")
+                        ? sub.Find("arguments")->AsString() : std::string());
+                    subEntry.iconFile = Utf8ToWide(sub.Find("icon")
+                        ? sub.Find("icon")->AsString() : std::string());
+                    if (!subEntry.path.empty())
+                    {
+                        item.collectionItems.push_back(std::move(subEntry));
+                    }
+                }
+            }
+
             // Per entry plate look. The corner radius is global and is not
             // read here; a missing "enabled" inherits the old global switch.
             if (const json::Value* plate = entry.Find("plate"))
@@ -378,6 +449,30 @@ DockConfig Config::Load()
                 }
             }
 
+            const bool isBuiltIn = item.id == L"__lightdock_start"
+                || item.id == L"__lightdock_search"
+                || item.id == L"__lightdock_clock"
+                || item.id == L"__lightdock_trash";
+            if (isBuiltIn)
+            {
+                config.apps.push_back(std::move(item));
+                continue;
+            }
+
+            if (item.isCollection)
+            {
+                if (item.id.empty())
+                {
+                    item.id = MakeStableId(L"collection:" + item.targetPath + L":" + item.name);
+                }
+                if (item.name.empty())
+                {
+                    item.name = L"合集";
+                }
+                config.apps.push_back(std::move(item));
+                continue;
+            }
+
             if (item.targetPath.empty())
             {
                 continue;
@@ -430,6 +525,22 @@ bool Config::Save(const DockConfig& config)
     root.Set("autoHideDelayMs", json::Value(config.settings.autoHideDelayMs));
     root.Set("autoHideAnimationMs",
              json::Value(config.settings.autoHideAnimationMs));
+    root.Set("notifyAttention",
+             json::Value(config.settings.notifyAttention));
+    root.Set("blockBottomTaskbar",
+             json::Value(config.settings.blockBottomTaskbar));
+    root.Set("trayCornerHotzone",
+             json::Value(config.settings.trayCornerHotzone));
+    root.Set("dockAppsInitialized",
+             json::Value(config.settings.dockAppsInitialized));
+    root.Set("trashAppInitialized",
+             json::Value(config.settings.trashAppInitialized));
+    root.Set("trayAppInitialized",
+             json::Value(config.settings.trayAppInitialized));
+    root.Set("builtInPlatesInitialized",
+             json::Value(config.settings.builtInPlatesInitialized));
+    root.Set("clockAnalog",
+             json::Value(config.settings.clockAnalog));
     root.Set("magnification",
              json::Value(static_cast<double>(config.settings.magnification)));
     root.Set("tooltipOpacity",
@@ -521,6 +632,25 @@ bool Config::Save(const DockConfig& config)
                       json::Value(WideToUtf8(item.appUserModelId)));
         }
         entry.Set("icon", json::Value(WideToUtf8(item.iconFile)));
+
+        if (item.isCollection)
+        {
+            entry.Set("isCollection", json::Value(true));
+            entry.Set("collectionIsFolder", json::Value(item.collectionIsFolder));
+            json::Value colItems(json::Value::Type::Array);
+            for (const CollectionEntry& sub : item.collectionItems)
+            {
+                json::Value subObj(json::Value::Type::Object);
+                subObj.Set("name", json::Value(WideToUtf8(sub.name)));
+                subObj.Set("path", json::Value(WideToUtf8(sub.path)));
+                subObj.Set("resolvedPath",
+                           json::Value(WideToUtf8(sub.resolvedPath)));
+                subObj.Set("arguments", json::Value(WideToUtf8(sub.arguments)));
+                subObj.Set("icon", json::Value(WideToUtf8(sub.iconFile)));
+                colItems.PushBack(std::move(subObj));
+            }
+            entry.Set("collectionItems", std::move(colItems));
+        }
 
         // Every entry carries its plate block: the state is small and this
         // keeps the on-disk format lossless for the editor.

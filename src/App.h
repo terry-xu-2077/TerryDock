@@ -39,6 +39,8 @@ public:
     void OnDpiChanged(int dpi) override;
     void OnDisplayConfigurationChanged() override;
     void OnAppBarChanged() override;
+    void OnWindowFlashed(HWND hwnd) override;
+    void OnWindowActivated(HWND hwnd) override;
     void OnCommand(UINT id) override;
     void OnTrayNotify(LPARAM lParam) override;
     void OnDropFiles(HDROP drop) override;
@@ -78,14 +80,35 @@ private:
         kMenuAbout = 9,
         kMenuOpenFolder = 10,
         kMenuPinRunning = 11,
+        kMenuToggleDockStart = 12,
+        kMenuToggleDockSearch = 13,
+        kMenuToggleDockClock = 14,
+        kMenuQuitApp = 15,
+        kMenuToggleDockTrash = 16,
+        kMenuEmptyTrash = 17,
+        kMenuTrashStorage = 18,
+        kMenuTrashProperties = 19,
+        kMenuAddCollection = 20,
+        kMenuEditCollection = 21,
+        kMenuCollectionAddFiles = 22,
+        kMenuCollectionAddFolderEntry = 23,
+        kMenuCollectionRefresh = 24,
+        kMenuCollectionOpenFolder = 25,
+        kMenuSystemTrayPeek = 26,
+        kMenuTrayQuickSettings = 27,
+        kMenuTrayNotifications = 28,
+        kMenuTraySettings = 29,
         kMenuAddRunningBase = 1000,
+        kMenuCollectionRemoveEntryBase = 20000,
+        kMenuCollectionItemBase = 30000,
 
         /// Monitor entries start here; kMenuMonitorBase + index.
         kMenuMonitorBase = 50000,
     };
 
-    /// Settings window page index of "About".
-    static constexpr int kSettingsAboutPage = 4;
+    /// Settings window page indices.
+    static constexpr int kSettingsIconLibraryPage = 3;
+    static constexpr int kSettingsAboutPage = 5;
 
     /// One entry per attached display.
     struct MonitorTarget
@@ -123,14 +146,41 @@ private:
     void Shutdown();
 
     // --- data --------------------------------------------------------------
+    std::unique_ptr<DockItem> CreateBuiltInDockItem(DockItemKind kind);
+    bool HasBuiltInDockItem(DockItemKind kind) const;
+    void ToggleBuiltInDockApp(DockItemKind kind);
+    void RefreshClock();
+    void RefreshTrash(bool force = false);
+    void EmptyTrash();
+    void OpenTrashProperties();
     void LoadItems();
     void RebuildItemPointers();
     void AddApplication(const std::wstring& path,
                         const std::wstring& appUserModelId = {});
+    bool ShowCreateCollectionDialog();
+    bool ShowEditCollectionEntryDialog(HWND parentOwner,
+                                       CollectionEntry& entry,
+                                       ComPtr<IWICBitmap>& icon,
+                                       bool& iconDirty);
+    void AddFolderCollection(const std::wstring& folderPath,
+                             const std::wstring& customName = {},
+                             int insertIndex = -1);
+    void AddPathsToCollection(size_t collectionIndex,
+                              const std::vector<std::wstring>& paths);
+    void MovePinnedItemIntoCollection(size_t pinnedIndex,
+                                      size_t collectionIndex);
+    void RemoveEntryFromCollection(size_t collectionIndex, size_t entryIndex);
+    void RefreshCollectionPreview(DockItem& item,
+                                  bool forceFolderRescan = false);
+    void OpenCollectionMenu(size_t index);
+    void LaunchCollectionEntry(const CollectionEntry& entry);
     void FinishExternalDrag(bool commit, float x, float y);
     void RemoveApplication(size_t index);
-    void LaunchApplication(size_t index);
+    void LaunchApplication(size_t index, bool forceNewInstance = false);
+    void QuitApplication(size_t index);
     void RefreshRunningApplications();
+    DockItem* FindItemForWindow(HWND hwnd) const;
+    void ClearItemAttention(DockItem& item);
     void BeginShellPopupPlacement(bool search, float physicalX, float physicalY);
     void UpdateShellPopupPlacement();
     void SaveConfiguration() const;
@@ -150,6 +200,12 @@ private:
     RECT CurrentWorkArea() const;
     void SelectMonitor(int index);
     void AppendMonitorMenu(std::vector<ui::MenuItem>& menu);
+    void UpdateBottomTaskbarBlocking();
+    void RestoreBottomTaskbar();
+    void BeginSystemTrayPeek(bool focusTray = true);
+    void EndSystemTrayPeek();
+    void ToggleSystemTrayPeek();
+    void UpdateSystemTrayPeek();
 
     // --- loop --------------------------------------------------------------
     void Tick(double dt);
@@ -172,13 +228,15 @@ private:
     std::vector<std::wstring> FindRunningTaskbarApplications() const;
     void AddRunningApplication(size_t index);
     std::vector<std::wstring> PickApplicationFiles();
+    std::wstring PickFolder(const wchar_t* title);
+    std::vector<std::wstring> PickCollectionFiles();
     void FinishIconDrag(float x, float y);
 
     /// Draws a small "dock" glyph at runtime: no .ico resource to maintain.
     static HICON MakeTrayIcon(int size);
 
     /// Per application editor: name, target, arguments, icon.
-    bool EditItem(size_t index);
+    bool EditItem(size_t index, int initialPage = 0);
 
     /// How the dock behaves: panel mode, icon size, spacing, magnification,
     /// plus the global plate defaults (shape only, never colours).
@@ -191,7 +249,8 @@ private:
     std::vector<std::wstring> PickFiles(const wchar_t* title,
                                         const COMDLG_FILTERSPEC* filters,
                                         UINT filterCount,
-                                        bool allowMultiSelect);
+                                        bool allowMultiSelect,
+                                        const std::wstring& initialDir = {});
 
     HINSTANCE instance_ = nullptr;
 
@@ -207,15 +266,18 @@ private:
         /// cancelling restores both snapshots.
         PlateStyle originalPlate;
         ComPtr<IWICBitmap> originalIconSource;
+        bool originalClockAnalog = false;
 
         std::wstring pendingIconPath;
         ComPtr<IWICBitmap> pendingIcon;
+        bool resetDefaultIcon = false;
 
         std::wstring name;
         std::wstring path;
         std::wstring arguments;
         std::wstring iconLabel;
 
+        int clockStyle = 0;
         bool plateEnabled = true;
         int iconScale = 80;
         bool customOpacity = false;
@@ -250,6 +312,9 @@ private:
         bool autoHide = false;
         int autoHideDelay = 250;
         int autoHideSpeed = 60;
+        bool notifyAttention = true;
+        bool blockBottomTaskbar = false;
+        bool trayCornerHotzone = true;
 
         int backgroundOpacity = 39;
         int dockCorner = 18;
@@ -289,6 +354,23 @@ private:
     /// Shows a popup menu while keeping the dock animating underneath.
     UINT RunMenu(const std::vector<ui::MenuItem>& items, POINT anchor,
                  ui::MenuOptions options = {});
+
+    struct LibraryIconEntry
+    {
+        std::wstring label;
+        std::wstring filePath; // non-empty for custom library icons
+        std::wstring emoji;    // non-empty for built-in emoji icons
+        ComPtr<IWICBitmap> icon;
+    };
+
+    void EnsureEmojiLibraryLoaded();
+    void ReloadCustomIconLibrary();
+    int ImportFilesToIconLibrary(const std::vector<std::wstring>& paths);
+    void RemoveCustomLibraryIcon(size_t index);
+    std::vector<std::wstring> PickIconLibraryFiles();
+    bool ShowIconLibraryPicker(HWND parentOwner,
+                               ComPtr<IWICBitmap>& outIcon,
+                               std::wstring& outLabel);
 
     /// The application icon as a WIC bitmap (cached), for headers.
     IWICBitmapSource* AppIconBitmap();
@@ -348,7 +430,10 @@ private:
     float dragPlaceholderAmount_ = 0.0f;
     int dragTargetIndex_ = -1;
     int dragVisualTargetIndex_ = -1;
+    int dragCollectionTargetIndex_ = -1;
     int menuIndex_ = -1;
+    ULONGLONG lastCollectionMenuClosedAt_ = 0;
+    std::wstring lastCollectionMenuId_;
 
     bool shellPopupPlacementPending_ = false;
     bool shellPopupSearch_ = false;
@@ -383,6 +468,17 @@ private:
     bool fullscreenActive_ = false;
     int fullscreenCandidateChecks_ = 0;
     std::chrono::steady_clock::time_point hideDeadline_{};
+    std::chrono::steady_clock::time_point attentionPeekUntil_{};
+    std::vector<HWND> hiddenTaskbars_;
+    bool weEnabledTaskbarAutoHide_ = false;
+    UINT_PTR originalTaskbarState_ = 0;
+    bool trayPeekActive_ = false;
+    bool trayPeekHovered_ = false;
+    bool trayPeekLeaving_ = false;
+    std::chrono::steady_clock::time_point trayPeekStartedAt_{};
+    std::chrono::steady_clock::time_point trayPeekLeaveSince_{};
+    bool trayHotzoneTracking_ = false;
+    std::chrono::steady_clock::time_point trayHotzoneSince_{};
     bool autoHideHidePending_ = false;
     bool settingsWindowOpen_ = false;
 
@@ -425,6 +521,17 @@ private:
     std::chrono::steady_clock::time_point lastPoll_;
     std::chrono::steady_clock::time_point lastDisplayCheck_;
     std::chrono::steady_clock::time_point lastFullscreenCheck_;
+    int clockHour_ = -1;
+    int clockMinute_ = -1;
+    int clockMonth_ = 1;
+    int clockDayOfMonth_ = 1;
+    int clockDay_ = -1;
+    int64_t trashItemCount_ = -1;
+    int64_t trashTotalBytes_ = -1;
+    ComPtr<IWICBitmap> trashEmptyIcon_;
+    ComPtr<IWICBitmap> trashFullIcon_;
+    std::vector<LibraryIconEntry> emojiLibrary_;
+    std::vector<LibraryIconEntry> customIconLibrary_;
 };
 
 } // namespace ld
