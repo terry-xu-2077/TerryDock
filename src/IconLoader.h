@@ -54,7 +54,11 @@ public:
     /// Reads the HICON Windows exposes on a running top-level window. This is
     /// usually the same unplated artwork the taskbar uses, which avoids the
     /// tiny glyph-inside-a-tile result AppsFolder can return for packaged apps.
-    ComPtr<IWICBitmap> LoadWindowIcon(HWND hwnd, unsigned int size);
+    // When explicitOnly is true, ignore icons inherited from the window
+    // class. A per-window WM_SETICON override can differ from the EXE icon
+    // (for example, a Tk application hosted by pythonw.exe).
+    ComPtr<IWICBitmap> LoadWindowIcon(HWND hwnd, unsigned int size,
+                                      bool explicitOnly = false);
 
     /// Loads the native Windows Recycle Bin icon (empty or full) via the
     /// shell stock icon / jumbo image list.

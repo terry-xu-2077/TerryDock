@@ -854,7 +854,8 @@ ComPtr<IWICBitmap> IconLoader::BitmapFromHBitmap(HBITMAP bitmap)
 
 ComPtr<IWICBitmap> IconLoader::LoadWindowIcon(
     HWND hwnd,
-    unsigned int size)
+    unsigned int size,
+    bool explicitOnly)
 {
     if (!wic_ || !hwnd || !IsWindow(hwnd) || size == 0)
     {
@@ -879,26 +880,40 @@ ComPtr<IWICBitmap> IconLoader::LoadWindowIcon(
         return nullptr;
     };
 
-    HICON icon = queryWindowIcon(ICON_BIG);
+    const HICON classBig = reinterpret_cast<HICON>(
+        GetClassLongPtrW(hwnd, GCLP_HICON));
+    const HICON classSmall = reinterpret_cast<HICON>(
+        GetClassLongPtrW(hwnd, GCLP_HICONSM));
+
+    auto explicitIcon = [&](WPARAM kind) -> HICON
+    {
+        HICON candidate = queryWindowIcon(kind);
+        if (explicitOnly
+            && (candidate == classBig || candidate == classSmall))
+        {
+            return nullptr;
+        }
+        return candidate;
+    };
+
+    HICON icon = explicitIcon(ICON_BIG);
     if (!icon)
     {
 #ifdef ICON_SMALL2
-        icon = queryWindowIcon(ICON_SMALL2);
+        icon = explicitIcon(ICON_SMALL2);
 #endif
     }
     if (!icon)
     {
-        icon = queryWindowIcon(ICON_SMALL);
+        icon = explicitIcon(ICON_SMALL);
     }
-    if (!icon)
+    if (!icon && !explicitOnly)
     {
-        icon = reinterpret_cast<HICON>(
-            GetClassLongPtrW(hwnd, GCLP_HICON));
+        icon = classBig;
     }
-    if (!icon)
+    if (!icon && !explicitOnly)
     {
-        icon = reinterpret_cast<HICON>(
-            GetClassLongPtrW(hwnd, GCLP_HICONSM));
+        icon = classSmall;
     }
 
     if (!icon)

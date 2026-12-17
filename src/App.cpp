@@ -6962,6 +6962,7 @@ void App::RefreshRunningApplications()
             !EqualsIgnoreCase(
                 item->runtimeAppUserModelId,
                 group.appUserModelId);
+        const HWND previousWindowHandle = item->windowHandle;
 
         item->running = true;
         item->windows = group.windows;
@@ -7017,12 +7018,33 @@ void App::RefreshRunningApplications()
         }
         else if (!hostedShellApp)
         {
-            item->runtimeWindowIconLoaded = false;
-
-            // If this transient icon was created by an older build using a
-            // low-resolution window HICON, restore the normal executable
-            // resource icon on the next process refresh.
-            if (identityChanged || !item->iconSource)
+            // A per-window icon can identify an app hosted by a shared EXE,
+            // such as a Tk window running under pythonw.exe. Only take an
+            // explicit WM_SETICON override; inherited class icons leave the
+            // high-resolution executable icon in place.
+            if (!item->windows.empty()
+                && (identityChanged
+                    || previousWindowHandle != item->windowHandle
+                    || !item->iconSource))
+            {
+                if (ComPtr<IWICBitmap> windowIcon =
+                        icons_.LoadWindowIcon(
+                            item->windowHandle, 256, true))
+                {
+                    item->iconSource = std::move(windowIcon);
+                    item->runtimeWindowIconLoaded = true;
+                    item->icon.Reset();
+                    item->iconBitmapScale = 0.0f;
+                    item->iconCornerFraction = -1.0f;
+                }
+                else if (item->runtimeWindowIconLoaded)
+                {
+                    item->runtimeWindowIconLoaded = false;
+                    item->iconSource.Reset();
+                }
+            }
+            if (!item->runtimeWindowIconLoaded
+                && (identityChanged || !item->iconSource))
             {
                 AppInfo refreshed = icons_.Inspect(group.path, 256);
                 if (refreshed.icon)
@@ -7090,10 +7112,17 @@ void App::RefreshRunningApplications()
             item->runtimeWindowIconLoaded = false;
         }
 
+        if (!hostedShellApp && !group.windows.empty())
+        {
+            item->iconSource = icons_.LoadWindowIcon(
+                group.windows.front().hwnd, 256, true);
+            item->runtimeWindowIconLoaded =
+                static_cast<bool>(item->iconSource);
+        }
+
         if (!item->iconSource)
         {
-            // Normal EXE apps keep the original high-resolution extraction
-            // path. Do not replace it with the low-resolution WM_GETICON copy.
+            // Inherited class icons use the high-resolution EXE resource.
             item->iconSource = info.icon;
             item->runtimeWindowIconLoaded = false;
         }
