@@ -19,6 +19,7 @@ namespace
 
 /// Hover magnification spring: quick, with just a hint of overshoot.
 const SpringParams kScaleSpring{6.8f, 0.78f, 0.0006f, 0.02f};
+const SpringParams kDropFeedback{5.4f, 1.0f, 0.002f, 0.06f};
 
 /// Launch bounce: slow, springy, clearly visible.
 const BounceParams kBounce;
@@ -571,7 +572,7 @@ std::wstring LocalizedApplicationNameFromAumid(
     return localized;
 }
 
-std::wstring LocalizedApplicationNameFromWindow(HWND hwnd)
+std::wstring LocalizedApplicationNameFromWindow(HWND hwnd, bool lookupIdentity = true)
 {
     if (!hwnd || !IsWindow(hwnd))
     {
@@ -594,8 +595,8 @@ std::wstring LocalizedApplicationNameFromWindow(HWND hwnd)
 
     // Hosted/packaged apps need their real application identity, not the
     // ApplicationFrameHost.exe file description.
-    return LocalizedApplicationNameFromAumid(
-        ApplicationUserModelIdFromWindow(hwnd));
+    return lookupIdentity ? LocalizedApplicationNameFromAumid(
+        ApplicationUserModelIdFromWindow(hwnd)) : std::wstring{};
 }
 
 bool IsWindowsShellUiWindow(HWND hwnd)
@@ -875,6 +876,35 @@ std::wstring FormatByteSize(int64_t bytes)
         swprintf(buffer, ARRAYSIZE(buffer), L"%.1f %ls", value, kUnits[unit]);
     }
     return buffer;
+}
+
+template<class Result>
+DWORD WINAPI ShellQueryWorker(LPVOID context)
+{
+    // Tasks capture values only and can safely outlive App.
+    std::unique_ptr<std::packaged_task<Result()>> task(
+        static_cast<std::packaged_task<Result()>*>(context));
+    const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    (*task)();
+    if (SUCCEEDED(com))
+    {
+        CoUninitialize();
+    }
+    return 0;
+}
+
+template<class Result, class Query>
+std::future<Result> QueueShellQuery(Query query)
+{
+    auto task = std::make_unique<std::packaged_task<Result()>>(std::move(query));
+    auto result = task->get_future();
+    auto* work = task.release();
+    if (!QueueUserWorkItem(ShellQueryWorker<Result>, work, WT_EXECUTELONGFUNCTION))
+    {
+        delete work;
+        return {};
+    }
+    return result;
 }
 
 DWORD WINAPI EmptyTrashWorker(LPVOID)
@@ -1728,6 +1758,7 @@ int App::Run(HINSTANCE instance)
 
         CheckPointer();
         UpdateShellPopupPlacement();
+        ApplyProcessQuery();
 
         if (now - lastPoll_ >= std::chrono::duration<double>(kPollIntervalSeconds))
         {
@@ -1824,10 +1855,8 @@ bool App::Initialize(HINSTANCE instance)
 
     window_.AddTrayIcon(MakeTrayIcon(GetSystemMetrics(SM_CXSMICON)), L"LightDock");
 
-    // The previous release's updater terminated LightDock with taskkill /F.
-    // Give Explorer a brief moment to clean up old AppBars, then perform a
-    // single fresh ABM_REMOVE/ABM_NEW cycle, just like the working manual
-    // auto-hide toggle. This is a one-shot recovery, not a periodic redraw.
+    // Give Explorer time to clean up stale reservations from older updaters
+    // before validating our AppBar against the actual desktop work area.
     initialAppBarRecoveryPending_ = !config_.settings.autoHide;
     initialAppBarRecoveryAt_ = std::chrono::steady_clock::now()
         + std::chrono::milliseconds(1200);
@@ -2005,6 +2034,18 @@ void App::RefreshClock()
     }
 }
 
+void App::OnTrashChanged()
+{
+    // Coalesce bursts even while a scan is in flight, without starving
+    // updates during a long sequence of deletions.
+    const auto now = std::chrono::steady_clock::now();
+    if (trashBurstDeadline_ == std::chrono::steady_clock::time_point{})
+    {
+        trashBurstDeadline_ = now + std::chrono::seconds(4);
+    }
+    nextTrashQuery_ = (std::min)(now + std::chrono::milliseconds(750), trashBurstDeadline_);
+}
+
 void App::RefreshTrash(bool force)
 {
     if (!trashEmptyIcon_)
@@ -2016,25 +2057,49 @@ void App::RefreshTrash(bool force)
         trashFullIcon_ = icons_.LoadRecycleBinIcon(true, 256);
     }
 
-    SHQUERYRBINFO info{};
-    info.cbSize = sizeof(info);
-    if (FAILED(SHQueryRecycleBinW(nullptr, &info)))
+    // A shell scan can take seconds on large bins. Never wait for it on
+    // the message thread, or queue a second scan while one is outstanding.
+    const auto now = std::chrono::steady_clock::now();
+    const bool wasFull = trashItemCount_ > 0;
+    bool updateWidget = force;
+    if (trashQuery_.valid()
+        && trashQuery_.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
     {
-        info.i64NumItems = 0;
-        info.i64Size = 0;
+        const auto [count, bytes] = trashQuery_.get();
+        if (count < 0)
+        {
+            nextTrashQuery_ = (std::min)(nextTrashQuery_, now + std::chrono::seconds(30));
+        }
+        else if (count != trashItemCount_ || bytes != trashTotalBytes_)
+        {
+            trashItemCount_ = count;
+            trashTotalBytes_ = bytes;
+            updateWidget = true;
+        }
     }
 
-    if (!force
-        && info.i64NumItems == trashItemCount_
-        && info.i64Size == trashTotalBytes_)
+    if (!trashQuery_.valid() && now >= nextTrashQuery_)
+    {
+        trashQuery_ = QueueShellQuery<std::pair<int64_t, int64_t>>([]() -> std::pair<int64_t, int64_t>
+        {
+            SHQUERYRBINFO info{};
+            info.cbSize = sizeof(info);
+            if (FAILED(SHQueryRecycleBinW(nullptr, &info)))
+            {
+                return {-1, -1};
+            }
+            return {info.i64NumItems, info.i64Size};
+        });
+        nextTrashQuery_ = now + (trashQuery_.valid()
+            ? std::chrono::minutes(5) : std::chrono::seconds(30));
+        trashBurstDeadline_ = {};
+    }
+
+    if (!updateWidget || trashItemCount_ < 0)
     {
         return;
     }
-
-    const bool wasFull = trashItemCount_ > 0;
-    const bool isFull = info.i64NumItems > 0;
-    trashItemCount_ = info.i64NumItems;
-    trashTotalBytes_ = info.i64Size;
+    const bool isFull = trashItemCount_ > 0;
 
     std::wstring label;
     if (!isFull)
@@ -2108,7 +2173,7 @@ void App::EmptyTrash()
     if (!QueueUserWorkItem(EmptyTrashWorker, nullptr, WT_EXECUTELONGFUNCTION))
     {
         SHEmptyRecycleBinW(window_.Handle(), nullptr, 0);
-        RefreshTrash(true);
+        OnTrashChanged();
     }
 }
 
@@ -2870,13 +2935,8 @@ void App::RefreshCollectionPreview(DockItem& item, bool forceFolderRescan)
     needsRender_ = true;
 }
 
-bool App::ShowCreateCollectionDialog()
+std::wstring App::NextCollectionName() const
 {
-    if (!window_.Handle())
-    {
-        return false;
-    }
-
     std::wstring base = UiText(L"新建合集");
     std::wstring defaultName = base;
     int suffix = 2;
@@ -2893,6 +2953,17 @@ bool App::ShowCreateCollectionDialog()
     {
         defaultName = base + L" " + std::to_wstring(suffix++);
     }
+    return defaultName;
+}
+
+bool App::ShowCreateCollectionDialog()
+{
+    if (!window_.Handle())
+    {
+        return false;
+    }
+
+    const std::wstring defaultName = NextCollectionName();
 
     struct DraftEntry
     {
@@ -3660,6 +3731,30 @@ void App::AddPathsToCollection(size_t collectionIndex,
     }
 }
 
+CollectionEntry App::MakePinnedEntry(const DockItem& pinned)
+{
+    const std::wstring entryPath = !pinned.targetPath.empty()
+        ? pinned.targetPath : pinned.resolvedPath;
+    CollectionEntry entry;
+    entry.name = pinned.name;
+    entry.path = entryPath;
+    entry.resolvedPath = pinned.resolvedPath.empty()
+        ? entryPath : pinned.resolvedPath;
+    entry.arguments = pinned.arguments;
+    if (!pinned.iconFile.empty()
+        && FileExists(GetIconCacheDir() + L"\\" + pinned.iconFile))
+    {
+        entry.iconFile = pinned.iconFile;
+    }
+    else if (pinned.iconSource)
+    {
+        entry.iconFile = MakeCollectionIconFile(entryPath);
+        icons_.SaveToCache(pinned.iconSource.Get(),
+                           GetIconCacheDir() + L"\\" + entry.iconFile);
+    }
+    return entry;
+}
+
 void App::MovePinnedItemIntoCollection(size_t pinnedIndex,
                                        size_t collectionIndex)
 {
@@ -3667,19 +3762,38 @@ void App::MovePinnedItemIntoCollection(size_t pinnedIndex,
         || collectionIndex >= items_.size()
         || pinnedIndex == collectionIndex
         || items_[pinnedIndex]->kind != DockItemKind::Pinned
-        || items_[collectionIndex]->kind != DockItemKind::Collection
+        || (items_[collectionIndex]->kind != DockItemKind::Collection
+            && items_[collectionIndex]->kind != DockItemKind::Pinned)
         || items_[collectionIndex]->collectionIsFolder)
     {
         return;
     }
 
     DockItem& pinned = *items_[pinnedIndex];
+    const bool create = items_[collectionIndex]->kind == DockItemKind::Pinned;
+    if (create)
+    {
+        auto group = std::make_unique<DockItem>();
+        group->kind = DockItemKind::Collection;
+        group->name = NextCollectionName();
+        group->id = MakeStableId(L"custom_collection_"
+            + std::to_wstring(GetTickCount64()) + L"_" + group->name);
+        group->plate = DefaultCollectionPlate();
+        group->iconSource = CreateSystemDockGlyph(
+            icons_.Factory(), SystemDockGlyph::Collection);
+        group->scaleSpring.Reset(1.0f);
+        // Carry the highlight through the drop so the new tile grows into place.
+        group->dropFeedback = items_[collectionIndex]->dropFeedback;
+        group->showDropRing = true;
+        group->collectionEntries.push_back(MakePinnedEntry(*items_[collectionIndex]));
+        items_[collectionIndex] = std::move(group);
+    }
     DockItem& collection = *items_[collectionIndex];
     const std::wstring targetId = collection.id;
 
     const std::wstring entryPath = !pinned.targetPath.empty()
         ? pinned.targetPath : pinned.resolvedPath;
-    const bool duplicate = std::any_of(
+    const bool duplicate = !create && std::any_of(
         collection.collectionEntries.begin(),
         collection.collectionEntries.end(),
         [&](const CollectionEntry& existing)
@@ -3692,25 +3806,7 @@ void App::MovePinnedItemIntoCollection(size_t pinnedIndex,
 
     if (!duplicate)
     {
-        CollectionEntry entry;
-        entry.name = pinned.name;
-        entry.path = entryPath;
-        entry.resolvedPath = pinned.resolvedPath.empty()
-            ? entryPath : pinned.resolvedPath;
-        entry.arguments = pinned.arguments;
-        if (!pinned.iconFile.empty()
-            && FileExists(GetIconCacheDir() + L"\\" + pinned.iconFile))
-        {
-            entry.iconFile = pinned.iconFile;
-            pinned.iconFile.clear();
-        }
-        else if (pinned.iconSource)
-        {
-            entry.iconFile = MakeCollectionIconFile(entryPath);
-            icons_.SaveToCache(pinned.iconSource.Get(),
-                               GetIconCacheDir() + L"\\" + entry.iconFile);
-        }
-        collection.collectionEntries.push_back(std::move(entry));
+        collection.collectionEntries.push_back(MakePinnedEntry(pinned));
     }
     else if (!pinned.iconFile.empty())
     {
@@ -4923,8 +5019,24 @@ void App::CheckDisplayChange()
         && std::chrono::steady_clock::now() >= initialAppBarRecoveryAt_)
     {
         initialAppBarRecoveryPending_ = false;
-        startupAppBarRecovery = !config_.settings.autoHide
-            && !exitRequested_;
+        if (!config_.settings.autoHide && !exitRequested_)
+        {
+            // Removing a healthy AppBar forces Explorer and maximized windows
+            // to reflow twice. Repair only a missing or mismatched reservation.
+            RECT slot{};
+            bool aligned = false;
+            if (window_.GetAppBarReservationBounds(slot))
+            {
+                switch (config_.settings.dockEdge)
+                {
+                case DockEdge::Bottom: aligned = work.bottom == slot.top; break;
+                case DockEdge::Top:    aligned = work.top == slot.bottom; break;
+                case DockEdge::Left:   aligned = work.left == slot.right; break;
+                case DockEdge::Right:  aligned = work.right == slot.left; break;
+                }
+            }
+            startupAppBarRecovery = !aligned;
+        }
     }
 
     if (topologyChanged || dpiChanged || forceResync
@@ -5537,34 +5649,7 @@ void App::Tick(double dt)
         }
 
         int target = from;
-        dragCollectionTargetIndex_ = -1;
-
-        const bool canDropIntoCollection = draggingIndex_ >= 0
-            && (externalDragActive_
-                || items_[static_cast<size_t>(from)]->kind == DockItemKind::Pinned)
-            && HitTest(mousePhysicalX_, mousePhysicalY_);
-        if (canDropIntoCollection)
-        {
-            for (int i = 0; i < static_cast<int>(items_.size()); ++i)
-            {
-                if (i == from)
-                {
-                    continue;
-                }
-                const DockItem& candidate = *items_[static_cast<size_t>(i)];
-                if (candidate.kind != DockItemKind::Collection
-                    || candidate.collectionIsFolder)
-                {
-                    continue;
-                }
-                if (mouseX_ >= candidate.x + candidate.size * 0.12f
-                    && mouseX_ <= candidate.x + candidate.size * 0.88f)
-                {
-                    dragCollectionTargetIndex_ = i;
-                    break;
-                }
-            }
-        }
+        dragCollectionTargetIndex_ = CollectionTargetAt(mouseX_, mouseY_);
 
         if (dragCollectionTargetIndex_ >= 0)
         {
@@ -5629,6 +5714,29 @@ void App::Tick(double dt)
     else
     {
         dragCollectionTargetIndex_ = -1;
+    }
+
+    // Keep visual easing independent of the live drop hit test. Each previous
+    // target can settle back even when the pointer crosses directly to another.
+    for (int i = 0; i < static_cast<int>(items_.size()); ++i)
+    {
+        auto& tile = *items_[i];
+        const bool target = i == dragCollectionTargetIndex_;
+        const bool source = i == draggingIndex_;
+        if (target || source)
+        {
+            tile.showDropRing = target;
+        }
+        auto& feedback = tile.dropFeedback;
+        feedback.target = target || (source && dragCollectionTargetIndex_ >= 0) ? 1.0f : 0.0f;
+        if (feedback.value != feedback.target || feedback.velocity != 0.0f)
+        {
+            feedback.Update((std::min)(dt, 1.0 / 30.0), kDropFeedback);
+            if (!feedback.Settled(kDropFeedback))
+            {
+                moving = true;
+            }
+        }
     }
 
     int tooltipIndex = -1;
@@ -6025,8 +6133,16 @@ void App::Render()
         draggedVisual->baselineBottom = visualCenterY + visualSize * 0.5f;
     }
 
-    for (auto& item : items_)
+
+    // Paint the floating icon above its neighbours in both drag directions.
+    for (size_t i = 0; i < items_.size(); ++i)
     {
+        size_t index = i;
+        if (draggedVisual && i >= static_cast<size_t>(draggingIndex_))
+        {
+            index = i + 1 < items_.size() ? i + 1 : static_cast<size_t>(draggingIndex_);
+        }
+        auto& item = items_[index];
         const PlateStyle& own = item->plate;
 
         const bool plateOn = own.enabled;
@@ -6041,12 +6157,16 @@ void App::Render()
         // Clip against the plate, independent of the artwork's fill ratio.
         // The artwork itself stays unmasked so shrinking it does not shrink
         // the clipping boundary along with it.
+        // Shrink both tiles around their centres without changing hit testing or the ring.
+        const float dropScale = 1.0f - 0.20f * item->dropFeedback.value;
+        const float visualScale = item->scale * dropScale;
+        const float size = item->size * dropScale;
+        const float bottom = item->baselineBottom + item->bounceOffset
+            - (item->size - size) * 0.5f;
         const float baseRadius = backdrop.cornerRadius * dockScale_;
 
         if (item->kind == DockItemKind::ClockWidget)
         {
-            const float size = item->size;
-            const float bottom = item->baselineBottom + item->bounceOffset;
             const D2D1_RECT_F plate = D2D1::RectF(
                 item->centerX - size * 0.5f,
                 bottom - size,
@@ -6065,7 +6185,7 @@ void App::Render()
             {
                 renderer_.DrawIconBackdrop(
                     plate,
-                    baseRadius * item->scale,
+                    baseRadius * visualScale,
                     plateOpacity,
                     true,
                     top,
@@ -6092,8 +6212,8 @@ void App::Render()
                 (0.5f * (topLuma + botLuma) > 0.58f) && (plateOpacity >= 0.35f);
 
             const bool clipped = plateOn && renderer_.PushRoundedClip(
-                D2D1::RoundedRect(plate, baseRadius * item->scale,
-                                  baseRadius * item->scale));
+                D2D1::RoundedRect(plate, baseRadius * visualScale,
+                                  baseRadius * visualScale));
             renderer_.DrawClockIcon(
                 faceRect,
                 clockHour_,
@@ -6110,12 +6230,12 @@ void App::Render()
             {
                 renderer_.DrawPlateRim(
                     plate,
-                    baseRadius * item->scale,
+                    baseRadius * visualScale,
                     own.strokeOpacity >= 0.0f
                         ? own.strokeOpacity
                         : backdrop.strokeOpacity,
                     config_.settings.backdrop.strokeWidth
-                        * dockScale_ * item->scale,
+                        * dockScale_ * visualScale,
                     [&]()
                     {
                         float r = 1.0f, g = 1.0f, b = 1.0f, a = 1.0f;
@@ -6131,8 +6251,6 @@ void App::Render()
 
         if (item->kind == DockItemKind::Collection)
         {
-            const float size = item->size;
-            const float bottom = item->baselineBottom + item->bounceOffset;
             const D2D1_RECT_F plate = D2D1::RectF(
                 item->centerX - size * 0.5f,
                 bottom - size,
@@ -6151,7 +6269,7 @@ void App::Render()
             {
                 renderer_.DrawIconBackdrop(
                     plate,
-                    baseRadius * item->scale,
+                    baseRadius * visualScale,
                     plateOpacity,
                     true,
                     top,
@@ -6193,8 +6311,8 @@ void App::Render()
                 : false;
 
             const bool clipped = plateOn && renderer_.PushRoundedClip(
-                D2D1::RoundedRect(plate, baseRadius * item->scale,
-                                  baseRadius * item->scale));
+                D2D1::RoundedRect(plate, baseRadius * visualScale,
+                                  baseRadius * visualScale));
             renderer_.DrawCollectionIcon(gridRect, bitmaps, lightPlate);
             if (clipped)
             {
@@ -6205,12 +6323,12 @@ void App::Render()
             {
                 renderer_.DrawPlateRim(
                     plate,
-                    baseRadius * item->scale,
+                    baseRadius * visualScale,
                     own.strokeOpacity >= 0.0f
                         ? own.strokeOpacity
                         : backdrop.strokeOpacity,
                     config_.settings.backdrop.strokeWidth
-                        * dockScale_ * item->scale,
+                        * dockScale_ * visualScale,
                     [&]()
                     {
                         float r = 1.0f, g = 1.0f, b = 1.0f, a = 1.0f;
@@ -6222,13 +6340,6 @@ void App::Render()
                     }());
             }
 
-            if (dragCollectionTargetIndex_ >= 0
-                && static_cast<size_t>(dragCollectionTargetIndex_) < items_.size()
-                && items_[static_cast<size_t>(dragCollectionTargetIndex_)].get() == item.get())
-            {
-                renderer_.DrawDropTargetRing(
-                    plate, baseRadius * item->scale, dockScale_);
-            }
             continue;
         }
 
@@ -6238,8 +6349,6 @@ void App::Render()
             continue;
         }
 
-        const float size = item->size;
-        const float bottom = item->baselineBottom + item->bounceOffset;
 
         const D2D1_RECT_F plate = D2D1::RectF(
             item->centerX - size * 0.5f,
@@ -6263,7 +6372,7 @@ void App::Render()
         {
             renderer_.DrawIconBackdrop(
                 plate,
-                baseRadius * item->scale,
+                baseRadius * visualScale,
                 plateOpacity,
                 true,
                 top,
@@ -6273,8 +6382,8 @@ void App::Render()
         const float iconSize = size * iconFill;
         const float iconTop = plate.top + (size - iconSize) * 0.5f;
         if (!renderer_.PushRoundedClip(D2D1::RoundedRect(
-            plate, baseRadius * item->scale,
-            baseRadius * item->scale)))
+            plate, baseRadius * visualScale,
+            baseRadius * visualScale)))
         {
             continue;
         }
@@ -6291,12 +6400,12 @@ void App::Render()
         if (plateOn)
         {
             renderer_.DrawPlateRim(plate,
-                                   baseRadius * item->scale,
+                                   baseRadius * visualScale,
                                    item->plate.strokeOpacity >= 0.0f
                                        ? item->plate.strokeOpacity
                                        : backdrop.strokeOpacity,
                                    config_.settings.backdrop.strokeWidth
-                                       * dockScale_ * item->scale,
+                                       * dockScale_ * visualScale,
                                    [&]()
                                    {
                                        float r = 1.0f, g = 1.0f, b = 1.0f, a = 1.0f;
@@ -6611,6 +6720,21 @@ void App::Render()
                                 indicatorY - dot * 0.5f, dot);
     }
 
+    for (const auto& item : items_)
+    {
+        const auto& tile = *item;
+        if (!tile.showDropRing || tile.dropFeedback.value <= 0.0f)
+        {
+            continue;
+        }
+        const float bottom = tile.baselineBottom + tile.bounceOffset;
+        renderer_.DrawDropTargetRing(D2D1::RectF(
+            tile.centerX - tile.size * 0.5f, bottom - tile.size,
+            tile.centerX + tile.size * 0.5f, bottom),
+            backdrop.cornerRadius * dockScale_ * tile.scale, dockScale_,
+            tile.dropFeedback.value);
+    }
+
     if (draggedVisual)
     {
         draggedVisual->centerX = savedDragCenterX;
@@ -6643,37 +6767,90 @@ void App::PollProcesses()
             }
         }
     }
-    RefreshRunningApplications();
-
-    std::vector<DockItem*> pinned;
-    std::vector<std::wstring> names;
-    pinned.reserve(items_.size());
-    names.reserve(items_.size());
-
-    for (auto& item : items_)
+    if (processQuery_.valid() || exitRequested_ || draggingIndex_ >= 0 || externalDragActive_)
     {
-        if (item->kind == DockItemKind::RunningTransient)
-        {
-            item->running = true;
-            continue;
-        }
-
-        if (item->kind != DockItemKind::Pinned)
-        {
-            item->running = false;
-            continue;
-        }
-
-        pinned.push_back(item.get());
-        names.push_back(item->processName);
+        return;
     }
 
-    std::vector<bool> running;
-    ProcessMonitor::Query(names, running);
-
-    for (size_t i = 0; i < pinned.size() && i < running.size(); ++i)
+    std::vector<std::wstring> names;
+    for (const auto& item : items_)
     {
-        DockItem& item = *pinned[i];
+        if (item->kind == DockItemKind::Pinned)
+        {
+            names.push_back(item->processName);
+        }
+    }
+    discardProcessQuery_ = false;
+    processQuery_ = QueueShellQuery<ProcessSnapshot>(
+        [dock = window_.Handle(), names = std::move(names)]() mutable
+        {
+            ProcessSnapshot snapshot;
+            snapshot.names = std::move(names);
+            snapshot.windows = FindRunningTaskbarWindows(dock);
+            ProcessMonitor::Query(snapshot.names, snapshot.running);
+            return snapshot;
+        });
+}
+
+void App::ApplyProcessQuery()
+{
+    if (!processQuery_.valid() || exitRequested_)
+    {
+        return;
+    }
+    // A geometry rebuild during capture would cancel a drag. Discard stale
+    // results instead of applying them after a long drag or synchronous refresh.
+    if (draggingIndex_ >= 0 || pressedIndex_ >= 0 || externalDragActive_)
+    {
+        discardProcessQuery_ = true;
+    }
+    if (processQuery_.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+    {
+        return;
+    }
+    auto snapshot = processQuery_.get();
+    if (discardProcessQuery_)
+    {
+        return;
+    }
+
+    size_t pin = 0;
+    for (const auto& item : items_)
+    {
+        if (item->kind != DockItemKind::Pinned)
+        {
+            continue;
+        }
+        if (pin >= snapshot.names.size() || item->processName != snapshot.names[pin])
+        {
+            return;
+        }
+        ++pin;
+    }
+    if (pin != snapshot.names.size() || pin != snapshot.running.size())
+    {
+        return;
+    }
+
+    std::erase_if(snapshot.windows, [](const RunningWindowInfo& info)
+    {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(info.hwnd, &pid);
+        return pid != info.processId;
+    });
+    RefreshRunningApplications(snapshot.windows);
+
+    const auto& running = snapshot.running;
+    size_t nextPin = 0;
+    for (auto& current : items_)
+    {
+        DockItem& item = *current;
+        if (item.kind != DockItemKind::Pinned)
+        {
+            item.running = item.kind == DockItemKind::RunningTransient;
+            continue;
+        }
+        const size_t i = nextPin++;
 
         // Keep the black-dot contract useful: if the process scanner says an
         // app is running but the strict taskbar-window pass found nothing,
@@ -6739,10 +6916,8 @@ void App::PollProcesses()
     }
 }
 
-void App::RefreshRunningApplications()
+void App::RefreshRunningApplications(const std::vector<RunningWindowInfo>& windows)
 {
-    const std::vector<RunningWindowInfo> windows =
-        FindRunningTaskbarWindows();
 
     const HWND foreground = GetForegroundWindow();
 
@@ -7844,6 +8019,38 @@ void App::OnMouseButton(int button, bool down, float x, float y)
     }
 }
 
+int App::CollectionTargetAt(float x, float y)
+{
+    if (draggingIndex_ < 0 || draggingIndex_ >= static_cast<int>(items_.size())
+        || (!externalDragActive_ && items_[draggingIndex_]->kind != DockItemKind::Pinned))
+    {
+        return -1;
+    }
+    const auto physical = dockTransform_.ToPhysical(x, y);
+    if (!HitTest(physical.x, physical.y))
+    {
+        return -1;
+    }
+    for (int i = 0; i < static_cast<int>(items_.size()); ++i)
+    {
+        const auto& tile = *items_[i];
+        const bool create = !externalDragActive_ && tile.kind == DockItemKind::Pinned;
+        const bool append = tile.kind == DockItemKind::Collection && !tile.collectionIsFolder;
+        if (i == draggingIndex_ || (!create && !append))
+        {
+            continue;
+        }
+        // Keep the edges free for reordering. Work in logical coordinates on all edges.
+        const float centerY = tile.baselineBottom + tile.bounceOffset - tile.size * 0.5f;
+        if (std::fabs(x - tile.centerX) <= tile.size * (create ? 0.30f : 0.38f)
+            && (externalDragActive_ || std::fabs(y - centerY) <= tile.size * 0.45f))
+        {
+            return i;
+        }
+    }
+    return -1;
+}
+
 void App::FinishIconDrag(float x, float y)
 {
     const int from = draggingIndex_;
@@ -7857,12 +8064,7 @@ void App::FinishIconDrag(float x, float y)
     const int dropCollection = dragCollectionTargetIndex_;
     dragCollectionTargetIndex_ = -1;
 
-    if (dropCollection >= 0
-        && dropCollection < static_cast<int>(items_.size())
-        && dropCollection != from
-        && items_[static_cast<size_t>(from)]->kind == DockItemKind::Pinned
-        && items_[static_cast<size_t>(dropCollection)]->kind == DockItemKind::Collection
-        && !items_[static_cast<size_t>(dropCollection)]->collectionIsFolder)
+    if (dropCollection >= 0 && dropCollection == CollectionTargetAt(x, y))
     {
         MovePinnedItemIntoCollection(
             static_cast<size_t>(from),
@@ -8107,7 +8309,8 @@ void App::OnWindowFlashed(HWND hwnd)
     DockItem* item = FindItemForWindow(hwnd);
     if (!item)
     {
-        RefreshRunningApplications();
+        discardProcessQuery_ = true;
+        RefreshRunningApplications(FindRunningTaskbarWindows(window_.Handle()));
         item = FindItemForWindow(hwnd);
     }
 
@@ -9490,6 +9693,7 @@ namespace
 struct TaskbarWindowRecord
 {
     HWND hwnd = nullptr;
+    DWORD processId = 0;
     std::wstring path;
     std::wstring title;
 };
@@ -9543,16 +9747,16 @@ BOOL CALLBACK CollectTaskbarWindow(HWND hwnd, LPARAM parameter)
         return TRUE;
     }
 
-    wchar_t title[512]{};
-    const int titleLength = GetWindowTextW(hwnd, title, ARRAYSIZE(title));
-    if (titleLength <= 0)
+    DWORD processId = 0;
+    GetWindowThreadProcessId(hwnd, &processId);
+    if (processId == 0 || processId == GetCurrentProcessId())
     {
         return TRUE;
     }
 
-    DWORD processId = 0;
-    GetWindowThreadProcessId(hwnd, &processId);
-    if (processId == 0 || processId == GetCurrentProcessId())
+    wchar_t title[512]{};
+    const int titleLength = GetWindowTextW(hwnd, title, ARRAYSIZE(title));
+    if (titleLength <= 0)
     {
         return TRUE;
     }
@@ -9583,6 +9787,7 @@ BOOL CALLBACK CollectTaskbarWindow(HWND hwnd, LPARAM parameter)
 
     TaskbarWindowRecord record;
     record.hwnd = hwnd;
+    record.processId = processId;
     record.path = std::move(candidate);
     record.title.assign(title, static_cast<size_t>(titleLength));
     context->windows.push_back(std::move(record));
@@ -9591,10 +9796,10 @@ BOOL CALLBACK CollectTaskbarWindow(HWND hwnd, LPARAM parameter)
 
 } // namespace
 
-std::vector<App::RunningWindowInfo> App::FindRunningTaskbarWindows() const
+std::vector<App::RunningWindowInfo> App::FindRunningTaskbarWindows(HWND dock)
 {
     TaskbarWindowContext context;
-    context.dock = window_.Handle();
+    context.dock = dock;
     EnumWindows(CollectTaskbarWindow, reinterpret_cast<LPARAM>(&context));
 
     std::vector<RunningWindowInfo> result;
@@ -9604,6 +9809,7 @@ std::vector<App::RunningWindowInfo> App::FindRunningTaskbarWindows() const
     {
         RunningWindowInfo info;
         info.hwnd = record.hwnd;
+        info.processId = record.processId;
         info.path = std::move(record.path);
         info.title = std::move(record.title);
 
@@ -9618,7 +9824,7 @@ std::vector<App::RunningWindowInfo> App::FindRunningTaskbarWindows() const
         if (info.applicationName.empty())
         {
             info.applicationName =
-                LocalizedApplicationNameFromWindow(info.hwnd);
+                LocalizedApplicationNameFromWindow(info.hwnd, false);
         }
 
         result.push_back(std::move(info));
@@ -9631,7 +9837,7 @@ std::vector<App::RunningWindowInfo> App::FindRunningTaskbarWindows() const
 std::vector<std::wstring> App::FindRunningTaskbarApplications() const
 {
     const std::vector<RunningWindowInfo> windows =
-        FindRunningTaskbarWindows();
+        FindRunningTaskbarWindows(window_.Handle());
 
     std::vector<std::wstring> filtered;
     for (const RunningWindowInfo& window : windows)

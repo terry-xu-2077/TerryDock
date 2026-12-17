@@ -3,6 +3,7 @@
 #include "Utils.h"
 
 #include <tlhelp32.h>
+#include <unordered_set>
 
 namespace ld
 {
@@ -62,8 +63,7 @@ BOOL CALLBACK FindExplorerFolderWindow(HWND hwnd, LPARAM parameter)
     return FALSE;
 }
 
-/// Snapshot of the process names the dock cares about. The full system list
-/// is never materialised.
+/// Owns one system snapshot per query.
 class ProcessScanner
 {
 public:
@@ -82,9 +82,10 @@ public:
 
     bool Valid() const { return snapshot_ != INVALID_HANDLE_VALUE; }
 
-    bool Contains(std::wstring_view name) const
+    template<class Predicate>
+    bool Any(Predicate matches) const
     {
-        if (!Valid() || name.empty())
+        if (!Valid())
         {
             return false;
         }
@@ -99,7 +100,7 @@ public:
 
         do
         {
-            if (EqualsIgnoreCase(entry.szExeFile, name))
+            if (matches(entry.szExeFile))
             {
                 return true;
             }
@@ -130,11 +131,25 @@ void ProcessMonitor::Query(const std::vector<std::wstring>& names,
         return;
     }
 
+    // Walking a Toolhelp snapshot once per pinned app stalls animations.
+    // Index it once and preserve duplicate pins and their original order.
+    std::unordered_set<std::wstring> active;
+    scanner.Any([&](const wchar_t* exe)
+    {
+        active.insert(ToLower(exe));
+        return false;
+    });
+    // Explorer's desktop process alone is not an open folder window.
+    const bool checkExplorer = std::any_of(
+        names.begin(), names.end(), [](const auto& name)
+        {
+            return EqualsIgnoreCase(name, L"explorer.exe");
+        });
+    const bool explorerOpen = checkExplorer && HasExplorerFolderWindow();
     for (size_t i = 0; i < names.size(); ++i)
     {
         running[i] = EqualsIgnoreCase(names[i], L"explorer.exe")
-            ? HasExplorerFolderWindow()
-            : scanner.Contains(names[i]);
+            ? explorerOpen : !names[i].empty() && active.contains(ToLower(names[i]));
     }
 }
 
@@ -149,7 +164,10 @@ bool ProcessMonitor::HasExplorerFolderWindow()
 bool ProcessMonitor::IsRunning(const std::wstring& processName)
 {
     ProcessScanner scanner;
-    return scanner.Contains(processName);
+    return !processName.empty() && scanner.Any([&](const wchar_t* exe)
+    {
+        return EqualsIgnoreCase(exe, processName);
+    });
 }
 
 } // namespace ld

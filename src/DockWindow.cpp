@@ -11,6 +11,7 @@ namespace
 const wchar_t kWindowClassName[] = L"LightDock_Window_Class";
 const wchar_t kHideIndicatorClassName[] = L"LightDock_Hide_Indicator";
 constexpr UINT kAppBarCallback = WM_APP + 8;
+constexpr UINT kTrashChanged = WM_APP + 9;
 constexpr WPARAM kShellWindowActivated = 4;       // HSHELL_WINDOWACTIVATED
 constexpr WPARAM kShellRudeAppActivated = 0x8004; // HSHELL_RUDEAPPACTIVATED
 constexpr WPARAM kShellFlash = 0x8006;            // HSHELL_FLASH (HSHELL_REDRAW | HSHELL_HIGHBIT)
@@ -171,9 +172,29 @@ bool DockWindow::Create(HINSTANCE instance, Host* host)
     shellHookMessage_ = RegisterWindowMessageW(L"SHELLHOOK");
     taskbarCreatedMessage_ = RegisterWindowMessageW(L"TaskbarCreated");
     shellHookRegistered_ = RegisterShellHookWindow(hwnd_) != FALSE;
+    WatchTrash();
     dpi_ = QueryDpi(hwnd_);
 
     return true;
+}
+
+void DockWindow::WatchTrash()
+{
+    if (trashRegistration_)
+    {
+        SHChangeNotifyDeregister(trashRegistration_);
+        trashRegistration_ = 0;
+    }
+    PIDLIST_ABSOLUTE bin = nullptr;
+    if (SUCCEEDED(SHGetSpecialFolderLocation(nullptr, CSIDL_BITBUCKET, &bin)))
+    {
+        SHChangeNotifyEntry entry{bin, TRUE};
+        trashRegistration_ = SHChangeNotifyRegister(
+            hwnd_, SHCNRF_ShellLevel | SHCNRF_NewDelivery,
+            SHCNE_DISKEVENTS | SHCNE_UPDATEITEM | SHCNE_UPDATEDIR,
+            kTrashChanged, 1, &entry);
+        CoTaskMemFree(bin);
+    }
 }
 
 void DockWindow::Destroy()
@@ -673,11 +694,26 @@ LRESULT DockWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
     if (taskbarCreatedMessage_ != 0 && message == taskbarCreatedMessage_)
     {
         shellHookRegistered_ = RegisterShellHookWindow(hwnd_) != FALSE;
+        WatchTrash();
+        if (host_) host_->OnTrashChanged();
         return 0;
     }
 
     switch (message)
     {
+    case kTrashChanged:
+    {
+        PIDLIST_ABSOLUTE* items = nullptr;
+        LONG events = 0;
+        HANDLE lock = SHChangeNotification_Lock(
+            reinterpret_cast<HANDLE>(wParam), static_cast<DWORD>(lParam), &items, &events);
+        if (lock)
+        {
+            SHChangeNotification_Unlock(lock);
+            if (host_) host_->OnTrashChanged();
+        }
+        return 0;
+    }
     case WM_NCCREATE:
         return TRUE;
 
@@ -861,6 +897,11 @@ LRESULT DockWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
         return 0;
 
     case WM_DESTROY:
+        if (trashRegistration_)
+        {
+            SHChangeNotifyDeregister(trashRegistration_);
+            trashRegistration_ = 0;
+        }
         // Keep the shell's work area correct even if someone destroys this
         // HWND without going through DockWindow::Destroy first.
         if (shellHookRegistered_ && hwnd_)

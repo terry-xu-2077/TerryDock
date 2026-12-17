@@ -46,6 +46,7 @@ public:
         virtual void OnAnimationTimer() = 0;
         virtual void OnCloseRequested() = 0;
         virtual void OnDestroy() = 0;
+        virtual void OnTrashChanged() = 0;
     };
 
     DockWindow() = default;
@@ -124,6 +125,8 @@ private:
     bool appBarUpdating_ = false;
     bool sessionNotificationsRegistered_ = false;
     UINT shellHookMessage_ = 0;
+    void WatchTrash();
+    ULONG trashRegistration_ = 0;
     UINT taskbarCreatedMessage_ = 0;
     bool shellHookRegistered_ = false;
     int hideIndicatorWidth_ = 0;
