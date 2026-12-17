@@ -1399,7 +1399,7 @@ void DockRenderer::DrawCollectionIcon(const D2D1_RECT_F& iconLogicalRect,
 
 void DockRenderer::DrawDropTargetRing(const D2D1_RECT_F& iconLogicalRect,
                                       float cornerRadius,
-                                      float dpiScale)
+                                      float dpiScale, float opacity)
 {
     if (!rt_ || !badgeBrush_)
     {
@@ -1411,18 +1411,14 @@ void DockRenderer::DrawDropTargetRing(const D2D1_RECT_F& iconLogicalRect,
     const D2D1_RECT_F physical = transform.ToPhysical(iconLogicalRect);
     rt_->SetTransform(D2D1::Matrix3x2F::Identity());
 
-    const float stroke = (std::max)(2.0f, 2.5f * dpiScale);
-    const float inset = stroke * 0.5f;
-    const D2D1_RECT_F ringRect = D2D1::RectF(
-        physical.left + inset,
-        physical.top + inset,
-        physical.right - inset,
-        physical.bottom - inset);
-    const float r = (std::max)(0.0f, cornerRadius - inset);
-
-    badgeBrush_->SetColor(D2D1::ColorF(0.22f, 0.72f, 1.0f, 0.94f));
-    rt_->DrawRoundedRectangle(D2D1::RoundedRect(ringRect, r, r),
-                              badgeBrush_.Get(), stroke);
+    const float stroke = (std::max)(1.5f, 2.0f * dpiScale);
+    const float pad = 1.75f * stroke;
+    const float radius = (std::max)(cornerRadius, 0.20f * (physical.right - physical.left)) + pad;
+    const auto frame = D2D1::RoundedRect(D2D1::RectF(
+        physical.left - pad, physical.top - pad,
+        physical.right + pad, physical.bottom + pad), radius, radius);
+    badgeBrush_->SetColor(D2D1::ColorF(1, 1, 1, 0.96f * opacity));
+    rt_->DrawRoundedRectangle(frame, badgeBrush_.Get(), stroke);
 
     rt_->SetTransform(previous);
 }

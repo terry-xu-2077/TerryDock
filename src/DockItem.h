@@ -170,6 +170,8 @@ struct DockItem
     // --- animation ---------------------------------------------------------
     Spring scaleSpring;
     Spring bounceSpring;
+    Spring dropFeedback;
+    bool showDropRing = false;
 
     float scale = 1.0f;
 

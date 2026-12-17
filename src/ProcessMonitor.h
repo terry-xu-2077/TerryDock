@@ -10,8 +10,7 @@ namespace ld
 
 /// Polls the running state of the dock's applications.
 ///
-/// Deliberately dumb: a single toolhelp snapshot, filtered by the handful of
-/// process names the dock actually cares about. No process list is cached.
+/// Batch queries index one Toolhelp snapshot and discard it after the call.
 class ProcessMonitor
 {
 public:

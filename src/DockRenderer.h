@@ -139,7 +139,7 @@ public:
     /// Dock icon is being dragged onto it.
     void DrawDropTargetRing(const D2D1_RECT_F& iconLogicalRect,
                             float cornerRadius,
-                            float dpiScale);
+                            float dpiScale, float opacity);
 
 private:
     enum class TailSide

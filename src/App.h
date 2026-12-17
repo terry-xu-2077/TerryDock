@@ -16,6 +16,7 @@
 #include "ProcessMonitor.h"
 
 #include <chrono>
+#include <future>
 #include <memory>
 #include <vector>
 
@@ -51,6 +52,7 @@ public:
     void OnExternalDrop(float x, float y) override;
     void OnAnimationTimer() override;
     void OnDestroy() override;
+    void OnTrashChanged() override;
     void OnCloseRequested() override;
 
     // --- WindowPreview::Host -----------------------------------------------
@@ -124,6 +126,7 @@ private:
     /// remain distinct and clicking an icon can activate the exact window.
     struct RunningWindowInfo
     {
+        DWORD processId = 0;
         HWND hwnd = nullptr;
         std::wstring path;
         std::wstring title;
@@ -157,6 +160,9 @@ private:
     void RebuildItemPointers();
     void AddApplication(const std::wstring& path,
                         const std::wstring& appUserModelId = {});
+    std::wstring NextCollectionName() const;
+    CollectionEntry MakePinnedEntry(const DockItem& pinned);
+    int CollectionTargetAt(float x, float y);
     bool ShowCreateCollectionDialog();
     bool ShowEditCollectionEntryDialog(HWND parentOwner,
                                        CollectionEntry& entry,
@@ -178,7 +184,16 @@ private:
     void RemoveApplication(size_t index);
     void LaunchApplication(size_t index, bool forceNewInstance = false);
     void QuitApplication(size_t index);
-    void RefreshRunningApplications();
+    struct ProcessSnapshot
+    {
+        std::vector<RunningWindowInfo> windows;
+        std::vector<std::wstring> names;
+        std::vector<bool> running;
+    };
+    std::future<ProcessSnapshot> processQuery_;
+    bool discardProcessQuery_ = false;
+    void ApplyProcessQuery();
+    void RefreshRunningApplications(const std::vector<RunningWindowInfo>& windows);
     DockItem* FindItemForWindow(HWND hwnd) const;
     void ClearItemAttention(DockItem& item);
     void BeginShellPopupPlacement(bool search, float physicalX, float physicalY);
@@ -224,7 +239,7 @@ private:
     void ShowTrayMenu();
     void HandleMenuCommand(UINT id);
     const wchar_t* UiText(const wchar_t* chinese) const;
-    std::vector<RunningWindowInfo> FindRunningTaskbarWindows() const;
+    static std::vector<RunningWindowInfo> FindRunningTaskbarWindows(HWND dock);
     std::vector<std::wstring> FindRunningTaskbarApplications() const;
     void AddRunningApplication(size_t index);
     std::vector<std::wstring> PickApplicationFiles();
@@ -526,6 +541,9 @@ private:
     int clockMonth_ = 1;
     int clockDayOfMonth_ = 1;
     int clockDay_ = -1;
+    std::future<std::pair<int64_t, int64_t>> trashQuery_;
+    std::chrono::steady_clock::time_point nextTrashQuery_{};
+    std::chrono::steady_clock::time_point trashBurstDeadline_{};
     int64_t trashItemCount_ = -1;
     int64_t trashTotalBytes_ = -1;
     ComPtr<IWICBitmap> trashEmptyIcon_;
