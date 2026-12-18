@@ -10,6 +10,22 @@
 namespace ld
 {
 
+namespace
+{
+constexpr struct
+{
+    const char* key;
+    COLORREF DigitalClockColors::* color;
+} kDigitalClockColorFields[] = {
+    {"background", &DigitalClockColors::background},
+    {"glow", &DigitalClockColors::glow},
+    {"border", &DigitalClockColors::border},
+    {"divider", &DigitalClockColors::divider},
+    {"hours", &DigitalClockColors::hours},
+    {"minutes", &DigitalClockColors::minutes},
+};
+}
+
 std::wstring Config::Directory()
 {
     return GetAppDataDir();
@@ -144,6 +160,18 @@ DockConfig Config::Load()
     if (const json::Value* v = root.Find("clockAnalog"))
     {
         config.settings.clockAnalog = v->AsBool(config.settings.clockAnalog);
+    }
+
+    if (const json::Value* colors = root.Find("digitalClockColors"))
+    {
+        for (const auto& [key, field] : kDigitalClockColorFields)
+        {
+            if (const json::Value* value = colors->Find(key))
+            {
+                auto& color = config.settings.digitalClockColors.*field;
+                color = ColorRefOf(Utf8ToWide(value->AsString()), color);
+            }
+        }
     }
 
     if (const json::Value* v = root.Find("magnification"))
@@ -574,6 +602,13 @@ bool Config::Save(const DockConfig& config)
              json::Value(config.settings.builtInPlatesInitialized));
     root.Set("clockAnalog",
              json::Value(config.settings.clockAnalog));
+    json::Value clockColors(json::Value::Type::Object);
+    for (const auto& [key, field] : kDigitalClockColorFields)
+    {
+        const auto color = config.settings.digitalClockColors.*field;
+        clockColors.Set(key, json::Value(WideToUtf8(HexOf(color))));
+    }
+    root.Set("digitalClockColors", std::move(clockColors));
     root.Set("magnification",
              json::Value(static_cast<double>(config.settings.magnification)));
     root.Set("tooltipOpacity",

@@ -927,7 +927,6 @@ DWORD WINAPI EmptyTrashWorker(LPVOID)
 const D2D1_COLOR_F kDefaultPlateTop{1.0f, 1.0f, 1.0f, 1.0f};
 constexpr float kNameBubbleVisualBaseline = 1.25f;
 constexpr float kBubbleGap = 12.0f;
-std::wstring HexOf(COLORREF color);
 
 D2D1_COLOR_F PlateColor(const std::wstring& text, const D2D1_COLOR_F& fallback)
 {
@@ -6216,6 +6215,24 @@ void App::Render()
                 item->centerX + size * 0.5f,
                 bottom);
 
+            const float clockFill = ClampF(
+                own.iconScale > 0.0f ? own.iconScale : 1.0f,
+                0.5f, 1.5f);
+            const float faceSize = size * clockFill;
+            const float faceTop = plate.top + (size - faceSize) * 0.5f;
+            const D2D1_RECT_F faceRect = D2D1::RectF(
+                item->centerX - faceSize * 0.5f,
+                faceTop,
+                item->centerX + faceSize * 0.5f,
+                faceTop + faceSize);
+
+            if (!config_.settings.clockAnalog)
+            {
+                renderer_.DrawDigitalClock(faceRect, clockHour_, clockMinute_,
+                                           config_.settings.digitalClockColors);
+                continue;
+            }
+
             const float plateOpacity = ClampF(
                 own.opacity >= 0.0f ? own.opacity : backdrop.opacity,
                 0.0f, 1.0f);
@@ -6235,17 +6252,6 @@ void App::Render()
                     bottomColor);
             }
 
-            const float clockFill = ClampF(
-                own.iconScale > 0.0f ? own.iconScale : 1.0f,
-                0.5f, 1.5f);
-            const float faceSize = size * clockFill;
-            const float faceTop = plate.top + (size - faceSize) * 0.5f;
-            const D2D1_RECT_F faceRect = D2D1::RectF(
-                item->centerX - faceSize * 0.5f,
-                faceTop,
-                item->centerX + faceSize * 0.5f,
-                faceTop + faceSize);
-
             const float topLuma =
                 0.2126f * top.r + 0.7152f * top.g + 0.0722f * top.b;
             const float botLuma =
@@ -6257,11 +6263,10 @@ void App::Render()
             const bool clipped = plateOn && renderer_.PushRoundedClip(
                 D2D1::RoundedRect(plate, baseRadius * visualScale,
                                   baseRadius * visualScale));
-            renderer_.DrawClockIcon(
+            renderer_.DrawAnalogClock(
                 faceRect,
                 clockHour_,
                 clockMinute_,
-                config_.settings.clockAnalog,
                 plateOn,
                 lightPlate);
             if (clipped)
@@ -9099,6 +9104,14 @@ const wchar_t* App::UiText(const wchar_t* chinese) const
         {L"时钟显示", L"Clock display"},
         {L"显示样式", L"Display style"},
         {L"数字显示", L"Digital"},
+        {L"数字时钟配色", L"Digital clock colors"},
+        {L"底色", L"Background color"},
+        {L"底部光晕", L"Bottom glow"},
+        {L"外边框", L"Outer border"},
+        {L"分隔线", L"Divider"},
+        {L"小时数字", L"Hour digits"},
+        {L"分钟数字", L"Minute digits"},
+        {L"表盘底板", L"Analog face background"},
         {L"表盘显示", L"Analog watch face"},
         {L"使用默认图标", L"Default built-in icon"},
         {L"合集", L"Collection"},
@@ -10565,26 +10578,6 @@ bool App::ShowIconLibraryPicker(HWND parentOwner,
 namespace
 {
 
-std::wstring HexOf(COLORREF color)
-{
-    wchar_t text[16];
-    swprintf(text, 16, L"#%02X%02X%02X",
-             GetRValue(color), GetGValue(color), GetBValue(color));
-    return std::wstring(text);
-}
-
-COLORREF ColorRefOf(const std::wstring& hex, COLORREF fallback)
-{
-    float r = 0.0f, g = 0.0f, b = 0.0f, a = 1.0f;
-    if (ParseHexColor(hex, r, g, b, a))
-    {
-        return RGB(static_cast<int>(r * 255.0f + 0.5f),
-                   static_cast<int>(g * 255.0f + 0.5f),
-                   static_cast<int>(b * 255.0f + 0.5f));
-    }
-    return fallback;
-}
-
 /// The automatically derived gradient partner of a picked plate colour.
 COLORREF DerivedColor(COLORREF top)
 {
@@ -11172,6 +11165,7 @@ void App::PreviewPlate()
     if (m.item->kind == DockItemKind::ClockWidget)
     {
         config_.settings.clockAnalog = (m.clockStyle == 1);
+        config_.settings.digitalClockColors = m.digitalClockColors;
     }
 
     PlateStyle& plate = m.item->plate;
@@ -11222,6 +11216,7 @@ bool App::EditItem(size_t index, int initialPage)
     m.originalPlate = item.plate;
     m.originalIconSource = item.iconSource;
     m.originalClockAnalog = config_.settings.clockAnalog;
+    m.originalDigitalClockColors = config_.settings.digitalClockColors;
 
     m.name = item.name;
     m.path = item.targetPath;
@@ -11230,7 +11225,8 @@ bool App::EditItem(size_t index, int initialPage)
         ? (item.iconFile.empty() ? std::wstring(UiText(L"使用默认图标"))
                                  : item.iconFile)
         : item.iconFile;
-    m.clockStyle = config_.settings.clockAnalog ? 1 : 0;
+    m.clockStyle = m.originalClockAnalog ? 1 : 0;
+    m.digitalClockColors = m.originalDigitalClockColors;
 
     const PlateStyle& own = item.plate;
     const IconBackdrop& global = config_.settings.backdrop;
@@ -11698,18 +11694,40 @@ bool App::EditItem(size_t index, int initialPage)
     }
 
     // --- Appearance page -----------------------------------------------------
-    auto plateOn = [this]() { return editor_.plateEnabled; };
+    auto analogStyle = [this]() { return editor_.clockStyle == 1; };
+    auto plateOn = [this, isClock, analogStyle]()
+    {
+        return editor_.plateEnabled && (!isClock || analogStyle());
+    };
 
     form.AddPage(UiText(L"图标外观"));
-    if (isBuiltIn)
+    if (isClock)
     {
-        const std::wstring headerTitle = isClock
-            ? std::wstring(UiText(L"数字时钟"))
-            : (item.kind == DockItemKind::TrashWidget
-                ? std::wstring(UiText(L"回收站")) : item.name);
-        const std::wstring headerSubtitle = isClock
-            ? item.name
-            : std::wstring(UiText(L"内置 Dock 应用"));
+        form.AddSection(UiText(L"时钟显示"));
+        form.AddChoice(UiText(L"显示样式"), &m.clockStyle,
+                       {UiText(L"数字显示"), UiText(L"表盘显示")});
+        form.AddSlider(UiText(L"图标比例"), &m.iconScale, 50, 150, FormatPercent);
+
+        form.AddSection(UiText(L"数字时钟配色"));
+        auto addClockColor = [&](const wchar_t* label, COLORREF& color)
+        {
+            form.AddColor(UiText(label), &color, [&color]() { return HexOf(color); })
+                .enabled = [analogStyle]() { return !analogStyle(); };
+        };
+        addClockColor(L"底色", m.digitalClockColors.background);
+        addClockColor(L"底部光晕", m.digitalClockColors.glow);
+        addClockColor(L"外边框", m.digitalClockColors.border);
+        addClockColor(L"分隔线", m.digitalClockColors.divider);
+        addClockColor(L"小时数字", m.digitalClockColors.hours);
+        addClockColor(L"分钟数字", m.digitalClockColors.minutes);
+
+        form.AddPage(UiText(L"表盘底板"));
+    }
+    else if (isBuiltIn)
+    {
+        const std::wstring headerTitle = item.kind == DockItemKind::TrashWidget
+            ? std::wstring(UiText(L"回收站")) : item.name;
+        const std::wstring headerSubtitle = UiText(L"内置 Dock 应用");
 
         form.AddSection();
         form.AddHeader(
@@ -11721,13 +11739,7 @@ bool App::EditItem(size_t index, int initialPage)
             [headerSubtitle]() { return headerSubtitle; },
             48.0f);
 
-        if (isClock)
-        {
-            form.AddSection(UiText(L"时钟显示"));
-            form.AddChoice(UiText(L"显示样式"), &m.clockStyle,
-                           {UiText(L"数字显示"), UiText(L"表盘显示")});
-        }
-        else if (allowCustomIconFile)
+        if (allowCustomIconFile)
         {
             form.AddSection(UiText(L"图标"));
             addIconPicker(form);
@@ -11753,18 +11765,21 @@ bool App::EditItem(size_t index, int initialPage)
     else
     {
         form.AddSection(UiText(L"底板"));
-        form.AddSwitch(UiText(L"启用圆角底板"), &m.plateEnabled);
-        auto& scaleSlider =
-            form.AddSlider(UiText(L"图标比例"), &m.iconScale, 50, 150, FormatPercent);
-        if (!isClock)
+        auto& plateSwitch = form.AddSwitch(UiText(L"启用圆角底板"), &m.plateEnabled);
+        if (isClock)
         {
-            scaleSlider.enabled = plateOn;
+            plateSwitch.enabled = analogStyle;
+        }
+        else
+        {
+            form.AddSlider(UiText(L"图标比例"), &m.iconScale, 50, 150, FormatPercent)
+                .enabled = plateOn;
         }
         form.AddSwitch(UiText(L"自定义透明度"), &m.customOpacity).enabled = plateOn;
         form.AddSlider(UiText(L"透明度"), &m.opacity, 0, 100, FormatPercent)
-            .enabled = [this]()
+            .enabled = [this, plateOn]()
             {
-                return editor_.plateEnabled && editor_.customOpacity;
+                return plateOn() && editor_.customOpacity;
             };
 
         form.AddSection(UiText(L"颜色"));
@@ -11778,9 +11793,9 @@ bool App::EditItem(size_t index, int initialPage)
             return editor_.customBottom
                 ? HexOf(editor_.bottomColor)
                 : HexOf(DerivedColor(editor_.topColor)) + UiText(L"（自动）");
-        }).enabled = [this]()
+        }).enabled = [this, plateOn]()
         {
-            return editor_.plateEnabled && editor_.customBottom;
+            return plateOn() && editor_.customBottom;
         };
 
         form.AddSection(UiText(L"内描边"));
@@ -11790,17 +11805,17 @@ bool App::EditItem(size_t index, int initialPage)
             return editor_.customStroke
                 ? HexOf(editor_.strokeColor)
                 : std::wstring(L"#FFFFFF") + UiText(L"（默认）");
-        }).enabled = [this]()
+        }).enabled = [this, plateOn]()
         {
-            return editor_.plateEnabled && editor_.customStroke;
+            return plateOn() && editor_.customStroke;
         };
         form.AddSwitch(UiText(L"自定义描边透明度"), &m.customStrokeOpacity)
             .enabled = plateOn;
         form.AddSlider(UiText(L"描边不透明度"), &m.strokeOpacity, 0, 100,
                        FormatPercent)
-            .enabled = [this]()
+            .enabled = [this, plateOn]()
             {
-                return editor_.plateEnabled && editor_.customStrokeOpacity;
+                return plateOn() && editor_.customStrokeOpacity;
             };
     }
 
@@ -11817,6 +11832,7 @@ bool App::EditItem(size_t index, int initialPage)
             if (editor_.item->kind == DockItemKind::ClockWidget)
             {
                 config_.settings.clockAnalog = editor_.originalClockAnalog;
+                config_.settings.digitalClockColors = editor_.originalDigitalClockColors;
             }
             editor_.item->plate = editor_.originalPlate;
             if (editor_.item->kind == DockItemKind::Collection)
@@ -11881,6 +11897,7 @@ bool App::EditItem(size_t index, int initialPage)
             if (isClock)
             {
                 editor_.clockStyle = 0;
+                editor_.digitalClockColors = DigitalClockColors{};
                 editor_.plateEnabled = true;
                 editor_.iconScale = 100;
                 editor_.customOpacity = true;
@@ -12225,7 +12242,7 @@ bool App::EditItem(size_t index, int initialPage)
     options.title = std::wstring(UiText(L"图标配置 — ")) + titleName;
     options.width = 560.0f;
     options.height = 600.0f;
-    options.navigation = isBuiltIn
+    options.navigation = isBuiltIn && !isClock
         ? ui::Navigation::None : ui::Navigation::Segmented;
     options.icon = AppIconHandle();
     options.center = CurrentWorkArea();

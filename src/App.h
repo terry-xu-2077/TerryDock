@@ -283,6 +283,7 @@ private:
         PlateStyle originalPlate;
         ComPtr<IWICBitmap> originalIconSource;
         bool originalClockAnalog = false;
+        DigitalClockColors originalDigitalClockColors;
 
         std::wstring pendingIconPath;
         ComPtr<IWICBitmap> pendingIcon;
@@ -294,6 +295,7 @@ private:
         std::wstring iconLabel;
 
         int clockStyle = 0;
+        DigitalClockColors digitalClockColors;
         bool plateEnabled = true;
         int iconScale = 80;
         bool customOpacity = false;

@@ -345,4 +345,24 @@ std::wstring MakeStableId(std::wstring_view seed)
     return std::wstring(buffer);
 }
 
+std::wstring HexOf(COLORREF color)
+{
+    wchar_t text[16];
+    swprintf(text, 16, L"#%02X%02X%02X",
+             GetRValue(color), GetGValue(color), GetBValue(color));
+    return std::wstring(text);
+}
+
+COLORREF ColorRefOf(const std::wstring& hex, COLORREF fallback)
+{
+    float r = 0.0f, g = 0.0f, b = 0.0f, a = 1.0f;
+    if (ParseHexColor(hex, r, g, b, a))
+    {
+        return RGB(static_cast<int>(r * 255.0f + 0.5f),
+                   static_cast<int>(g * 255.0f + 0.5f),
+                   static_cast<int>(b * 255.0f + 0.5f));
+    }
+    return fallback;
+}
+
 } // namespace ld
