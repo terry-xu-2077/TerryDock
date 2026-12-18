@@ -2,7 +2,18 @@
 setlocal EnableExtensions
 
 set "NO_PAUSE=0"
-if /i "%~1"=="--no-pause" set "NO_PAUSE=1"
+set "BUILD_ONLY=0"
+:parse_args
+if /i "%~1"=="--no-pause" (
+    set "NO_PAUSE=1"
+    shift
+    goto :parse_args
+)
+if /i "%~1"=="--build-only" (
+    set "BUILD_ONLY=1"
+    shift
+    goto :parse_args
+)
 
 rem Build LightDock with the bundled MinGW toolchain used by this project.
 set "PROJECT_DIR=%~dp0"
@@ -30,6 +41,45 @@ if not exist "%GXX%" (
     goto :fail
 )
 
+if "%BUILD_ONLY%"=="1" goto :configure
+
+echo Stopping running LightDock...
+tasklist /FI "IMAGENAME eq LightDock.exe" /NH 2>nul | find /I "LightDock.exe" >nul
+if errorlevel 1 (
+    echo       LightDock is not running.
+    goto :dock_stopped
+)
+
+rem Request a normal WM_CLOSE before replacing the executable. Using /F
+rem immediately skips LightDock's ABM_REMOVE and can leave Explorer's
+rem reserved work area stuck after RDP sessions or display changes.
+taskkill /IM LightDock.exe >nul 2>nul
+set /a "DOCK_STOP_WAIT=0"
+
+:wait_for_dock
+tasklist /FI "IMAGENAME eq LightDock.exe" /NH 2>nul | find /I "LightDock.exe" >nul
+if errorlevel 1 goto :dock_stopped
+
+if %DOCK_STOP_WAIT% GEQ 10 goto :force_stop_dock
+set /a "DOCK_STOP_WAIT+=1" >nul
+timeout /t 1 /nobreak >nul
+goto :wait_for_dock
+
+:force_stop_dock
+echo [!] Normal shutdown timed out. Forcing LightDock to stop.
+taskkill /F /IM LightDock.exe >nul 2>nul
+if errorlevel 1 (
+    echo [X] Could not stop the running LightDock.exe.
+    goto :fail
+)
+rem Give Explorer a moment to discard any stale AppBar registration.
+timeout /t 2 /nobreak >nul
+
+:dock_stopped
+echo       Stopped.
+
+echo.
+:configure
 set "PATH=%TOOLCHAIN_DIR%\bin;%PATH%"
 
 rem MinGW-w64 auto-links default-manifest.o. LightDock already embeds its own
@@ -105,7 +155,18 @@ echo [OK] Build completed:
 echo      %OUTPUT_EXE%
 for %%F in ("%OUTPUT_EXE%") do echo      Size: %%~zF bytes
 echo.
+if "%BUILD_ONLY%"=="1" exit /b 0
+
+echo Launching LightDock...
+start "" /D "%BUILD_DIR%" "%OUTPUT_EXE%"
+if errorlevel 1 goto :launch_failed
 exit /b 0
+
+:launch_failed
+echo [X] Build completed, but LightDock could not be launched:
+echo     %OUTPUT_EXE%
+if "%NO_PAUSE%"=="0" pause
+exit /b 1
 
 :missing_output
 echo.

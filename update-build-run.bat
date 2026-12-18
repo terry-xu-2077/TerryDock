@@ -86,7 +86,7 @@ if errorlevel 1 (
 
 echo.
 echo [3/4] Building LightDock...
-call "%PROJECT_ROOT%\build.bat" --no-pause
+call "%PROJECT_ROOT%\build.bat" --no-pause --build-only
 if errorlevel 1 goto :fail
 
 if not exist "%OUTPUT_EXE%" (
