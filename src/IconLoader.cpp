@@ -52,21 +52,27 @@ void StripMatchingPathExtension(std::wstring& name,
     }
 }
 
-/// Largest opaque run inside the bitmap: the size of the actual artwork
-/// before any upscaling. An icon whose artwork is 32px inside a 256px
-/// canvas was stretched by the shell and will look blurry on the dock.
-unsigned int OpaqueContentSize(IWICBitmap* source)
+} // namespace
+
+WICRect GetIconContentBounds(IWICBitmap* source)
 {
     if (!source)
     {
-        return 0;
+        return {};
     }
 
     unsigned int width = 0;
     unsigned int height = 0;
     if (FAILED(source->GetSize(&width, &height)) || width == 0 || height == 0)
     {
-        return 0;
+        return {};
+    }
+
+    WICPixelFormatGUID format{};
+    if (FAILED(source->GetPixelFormat(&format))
+        || format != GUID_WICPixelFormat32bppPBGRA)
+    {
+        return {};
     }
 
     WICRect whole{0, 0, static_cast<INT>(width), static_cast<INT>(height)};
@@ -74,7 +80,7 @@ unsigned int OpaqueContentSize(IWICBitmap* source)
     ComPtr<IWICBitmapLock> lock;
     if (FAILED(source->Lock(&whole, WICBitmapLockRead, lock.AddressOf())))
     {
-        return 0;
+        return {};
     }
 
     unsigned int stride = 0;
@@ -84,7 +90,7 @@ unsigned int OpaqueContentSize(IWICBitmap* source)
     if (FAILED(lock->GetStride(&stride))
         || FAILED(lock->GetDataPointer(&dataSize, &data)))
     {
-        return 0;
+        return {};
     }
 
     int minX = static_cast<int>(width);
@@ -125,15 +131,20 @@ unsigned int OpaqueContentSize(IWICBitmap* source)
 
     if (maxX < 0 || maxY < 0)
     {
-        return 0;
+        return {};
     }
 
-    const unsigned int contentWidth =
-        static_cast<unsigned int>(maxX - minX + 1);
-    const unsigned int contentHeight =
-        static_cast<unsigned int>(maxY - minY + 1);
+    return WICRect{minX, minY, maxX - minX + 1, maxY - minY + 1};
+}
 
-    return (std::max)(contentWidth, contentHeight);
+namespace
+{
+
+/// Measures the actual artwork inside a shell icon's padded canvas.
+unsigned int OpaqueContentSize(IWICBitmap* source)
+{
+    const WICRect bounds = GetIconContentBounds(source);
+    return static_cast<unsigned int>((std::max)(bounds.Width, bounds.Height));
 }
 
 /// Side length of an HICON's colour bitmap, via GetIconInfo.
@@ -418,70 +429,14 @@ ComPtr<IWICBitmap> IconLoader::NormalizeContent(IWICBitmap* source,
         return {};
     }
 
-    // --- measure the opaque content --------------------------------------
-    WICRect whole{0, 0, static_cast<INT>(width), static_cast<INT>(height)};
-
-    ComPtr<IWICBitmapLock> lock;
-    if (FAILED(source->Lock(&whole, WICBitmapLockRead, lock.AddressOf())))
+    const WICRect bounds = GetIconContentBounds(source);
+    if (bounds.Width == 0 || bounds.Height == 0)
     {
         return {};
     }
 
-    unsigned int stride = 0;
-    unsigned char* data = nullptr;
-    unsigned int dataSize = 0;
-
-    if (FAILED(lock->GetStride(&stride)) || FAILED(lock->GetDataPointer(&dataSize, &data)))
-    {
-        return {};
-    }
-
-    int minX = static_cast<int>(width);
-    int minY = static_cast<int>(height);
-    int maxX = -1;
-    int maxY = -1;
-
-    for (unsigned int y = 0; y < height; ++y)
-    {
-        const unsigned char* row = data + static_cast<size_t>(y) * stride;
-
-        for (unsigned int x = 0; x < width; ++x)
-        {
-            // 32bppPBGRA: alpha is the fourth byte.
-            if (row[x * 4 + 3] > 12)
-            {
-                if (static_cast<int>(x) < minX)
-                {
-                    minX = static_cast<int>(x);
-                }
-
-                if (static_cast<int>(x) > maxX)
-                {
-                    maxX = static_cast<int>(x);
-                }
-
-                if (static_cast<int>(y) < minY)
-                {
-                    minY = static_cast<int>(y);
-                }
-
-                if (static_cast<int>(y) > maxY)
-                {
-                    maxY = static_cast<int>(y);
-                }
-            }
-        }
-    }
-
-    lock.Reset();
-
-    if (maxX < 0 || maxY < 0)
-    {
-        return {}; // fully transparent, nothing worth keeping
-    }
-
-    const int contentWidth = maxX - minX + 1;
-    const int contentHeight = maxY - minY + 1;
+    const int contentWidth = bounds.Width;
+    const int contentHeight = bounds.Height;
 
     // Ordinary icons keep a small source-defined margin. Circular icons
     // use a tighter threshold so their alpha contour can sit naturally near
@@ -502,8 +457,8 @@ ComPtr<IWICBitmap> IconLoader::NormalizeContent(IWICBitmap* source,
     int side = (std::max)(contentWidth, contentHeight);
     side = (std::min)(side, static_cast<int>((std::min)(width, height)));
 
-    const int centerContentX = (minX + maxX + 1) / 2;
-    const int centerContentY = (minY + maxY + 1) / 2;
+    const int centerContentX = bounds.X + contentWidth / 2;
+    const int centerContentY = bounds.Y + contentHeight / 2;
 
     int cropX = centerContentX - side / 2;
     int cropY = centerContentY - side / 2;

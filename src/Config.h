@@ -128,7 +128,7 @@ struct IconBackdrop
 
     /// How much of the plate the icon itself occupies by default. Below 1.0
     /// the plate shows as a border around the icon.
-    float iconScale = 0.8f;
+    float iconScale = 1.0f;
 };
 
 struct DockSettings

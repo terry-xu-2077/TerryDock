@@ -2651,10 +2651,9 @@ void App::AddApplication(const std::wstring& path,
     {
         // Choose a useful first-run appearance from the alpha silhouette.
         // Pure circles can occupy the full slot cleanly without a plate;
-        // everything else gets a rounded plate and a restrained 85% fill.
+        // everything else gets a rounded plate with the global fill ratio.
         const bool circular = icons_.IsCircularIcon(item->iconSource.Get());
         item->plate.enabled = !circular;
-        item->plate.iconScale = circular ? 0.0f : 0.85f;
 
         icons_.SaveToCache(item->iconSource.Get(),
                            GetIconCacheDir() + L"\\" + item->iconFile);
@@ -7362,7 +7361,6 @@ void App::RefreshRunningApplications(const std::vector<RunningWindowInfo>& windo
             const bool circular =
                 icons_.IsCircularIcon(item->iconSource.Get());
             item->plate.enabled = !circular;
-            item->plate.iconScale = circular ? 0.0f : 0.85f;
         }
 
         item->scale = 1.0f;
@@ -8556,7 +8554,6 @@ void App::OnExternalDragEnter(const std::vector<std::wstring>& paths,
     {
         const bool circular = icons_.IsCircularIcon(preview->iconSource.Get());
         preview->plate.enabled = !circular;
-        preview->plate.iconScale = circular ? 0.0f : 0.85f;
     }
     preview->scale = 1.0f;
     preview->scaleSpring.Reset(1.0f);

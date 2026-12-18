@@ -19,6 +19,10 @@ struct AppInfo
     ComPtr<IWICBitmap> icon;
 };
 
+/// Bounds of visible pixels in a premultiplied BGRA icon.
+/// Returns an empty rectangle for a transparent or unreadable bitmap.
+WICRect GetIconContentBounds(IWICBitmap* source);
+
 class IconLoader
 {
 public:

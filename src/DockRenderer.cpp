@@ -1088,8 +1088,20 @@ void DockRenderer::DrawIcon(ID2D1Bitmap* bitmap, const D2D1_RECT_F& destination)
 
     const DockTransform transform(edge_, logicalWidth_, logicalHeight_);
     const D2D1_MATRIX_3X2_F previous = transform.Matrix();
+    D2D1_RECT_F rect = transform.ToPhysical(destination);
+    const D2D1_SIZE_U pixels = bitmap->GetPixelSize();
+    const float width = rect.right - rect.left;
+    const float height = rect.bottom - rect.top;
+    const float scale = (std::min)(width / pixels.width, height / pixels.height);
+    const float insetX = (width - pixels.width * scale) * 0.5f;
+    const float insetY = (height - pixels.height * scale) * 0.5f;
+    rect.left += insetX;
+    rect.top += insetY;
+    rect.right -= insetX;
+    rect.bottom -= insetY;
+
     rt_->SetTransform(D2D1::Matrix3x2F::Identity());
-    rt_->DrawBitmap(bitmap, transform.ToPhysical(destination), 1.0f,
+    rt_->DrawBitmap(bitmap, rect, 1.0f,
                     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
     rt_->SetTransform(previous);
 }

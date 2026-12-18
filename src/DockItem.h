@@ -130,6 +130,11 @@ struct DockItem
     /// Render target bound bitmap, rebuilt whenever the surface is resized.
     ComPtr<ID2D1Bitmap> icon;
 
+    /// Visible artwork cached for the current source, including transparent
+    /// border removal for application icons.
+    ComPtr<IWICBitmap> iconArtworkSource;
+    ComPtr<IWICBitmapClipper> iconArtworkClip;
+
     /// The corner fraction the cached bitmap was masked with. Part of the
     /// cache key: two items can sit at the same size but different radii.
     float iconCornerFraction = -1.0f;
