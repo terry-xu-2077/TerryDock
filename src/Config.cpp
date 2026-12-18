@@ -58,6 +58,9 @@ DockConfig Config::Load()
     }
 
     const json::Value& root = result.value;
+    const json::Value* iconScaleDefaultsVersion = root.Find("iconScaleDefaultsVersion");
+    const bool legacyIconScaleDefaults =
+        !iconScaleDefaultsVersion || iconScaleDefaultsVersion->AsInt(1) < 2;
 
     if (const json::Value* v = root.Find("iconSize"))
     {
@@ -268,6 +271,11 @@ DockConfig Config::Load()
         {
             config.settings.backdrop.iconScale =
                 static_cast<float>(v->AsDouble(config.settings.backdrop.iconScale));
+            if (legacyIconScaleDefaults
+                && std::fabs(config.settings.backdrop.iconScale - 0.8f) < 0.0001f)
+            {
+                config.settings.backdrop.iconScale = IconBackdrop{}.iconScale;
+            }
         }
 
         // Legacy "gradient" / "top" / "bottom" keys are intentionally not
@@ -495,6 +503,13 @@ DockConfig Config::Load()
                 continue;
             }
 
+            // Earlier versions stored the automatic pin ratio as an override.
+            if (legacyIconScaleDefaults
+                && std::fabs(item.plate.iconScale - 0.85f) < 0.0001f)
+            {
+                item.plate.iconScale = 0.0f;
+            }
+
             if (item.id.empty())
             {
                 item.id = MakeStableId(item.targetPath);
@@ -534,6 +549,7 @@ bool Config::Save(const DockConfig& config)
 
     json::Value root(json::Value::Type::Object);
 
+    root.Set("iconScaleDefaultsVersion", json::Value(2));
     root.Set("iconSize", json::Value(config.settings.iconSize));
     root.Set("iconSpacing", json::Value(config.settings.iconSpacing));
     root.Set("overallScale",

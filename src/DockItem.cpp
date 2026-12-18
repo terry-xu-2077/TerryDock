@@ -1,4 +1,5 @@
 #include "DockItem.h"
+#include "IconLoader.h"
 
 namespace ld
 {
@@ -29,7 +30,7 @@ float RoundedCoverage(float px, float py, float width, float height, float radiu
 /// of every pixel by a rounded rectangle mask. Done once at upload time so
 /// drawing stays a plain bitmap blit.
 ComPtr<IWICBitmap> ApplyRoundedMask(IWICImagingFactory* wic,
-                                    IWICBitmap* source,
+                                    IWICBitmapSource* source,
                                     float cornerFraction)
 {
     if (!wic || !source || cornerFraction <= 0.0f)
@@ -118,22 +119,45 @@ bool DockItem::EnsureIconBitmap(ID2D1RenderTarget* target,
         return false;
     }
 
+    if (iconArtworkSource.Get() != iconSource.Get())
+    {
+        icon.Reset();
+        iconArtworkSource = iconSource;
+        iconArtworkClip.Reset();
+        if (kind == DockItemKind::Pinned || kind == DockItemKind::RunningTransient)
+        {
+            WICRect bounds = GetIconContentBounds(iconSource.Get());
+            ComPtr<IWICBitmapClipper> clipper;
+            if (bounds.Width > 0 && bounds.Height > 0
+                && SUCCEEDED(wic->CreateBitmapClipper(clipper.AddressOf()))
+                && SUCCEEDED(clipper->Initialize(iconSource.Get(), &bounds)))
+            {
+                iconArtworkClip = std::move(clipper);
+            }
+        }
+    }
+
+    IWICBitmapSource* artwork = iconArtworkClip
+        ? static_cast<IWICBitmapSource*>(iconArtworkClip.Get()) : iconSource.Get();
     unsigned int sourceWidth = 0;
     unsigned int sourceHeight = 0;
-    if (FAILED(iconSource->GetSize(&sourceWidth, &sourceHeight)) || sourceWidth == 0)
+    if (FAILED(artwork->GetSize(&sourceWidth, &sourceHeight))
+        || sourceWidth == 0 || sourceHeight == 0)
     {
         return false;
     }
 
     // Never upscale: a 256px source stays 256px, a tiny source stays tiny.
     bitmapScale = ClampF(bitmapScale, 0.4f, 1.5f);
-    const unsigned int wanted = (std::min)(sourceWidth,
-        static_cast<unsigned int>(std::lround(displaySize * bitmapScale)));
+    const unsigned int sourceSize = (std::max)(sourceWidth, sourceHeight);
+    const unsigned int wanted = std::clamp(
+        static_cast<unsigned int>(std::lround(displaySize * bitmapScale)),
+        1u, sourceSize);
 
     if (icon)
     {
-        const D2D1_SIZE_F current = icon->GetSize();
-        if (std::fabs(current.width - static_cast<float>(wanted)) < 0.5f
+        const D2D1_SIZE_U current = icon->GetPixelSize();
+        if ((std::max)(current.width, current.height) == wanted
             && std::fabs(iconCornerFraction - cornerFraction) < 0.0005f
             && std::fabs(iconBitmapScale - bitmapScale) < 0.0005f)
         {
@@ -148,7 +172,7 @@ bool DockItem::EnsureIconBitmap(ID2D1RenderTarget* target,
 
     ComPtr<IWICBitmap> upload;
 
-    if (wanted < sourceWidth)
+    if (wanted < sourceSize)
     {
         // Pre-filter large icon resources with WIC's area-style Fant
         // resampler. It is noticeably cleaner than cubic for the strong
@@ -156,26 +180,29 @@ bool DockItem::EnsureIconBitmap(ID2D1RenderTarget* target,
         // high-contrast diagonal and rounded alpha edges. The result is
         // cached as the target-bound bitmap, so this cost is not paid per
         // frame.
+        const double scale = static_cast<double>(wanted) / sourceSize;
+        const UINT wantedWidth = (std::max)(1u,
+            static_cast<UINT>(std::lround(sourceWidth * scale)));
+        const UINT wantedHeight = (std::max)(1u,
+            static_cast<UINT>(std::lround(sourceHeight * scale)));
         ComPtr<IWICBitmapScaler> scaler;
         if (SUCCEEDED(wic->CreateBitmapScaler(scaler.AddressOf()))
             && SUCCEEDED(scaler->Initialize(
-                iconSource.Get(),
-                static_cast<UINT>(wanted),
-                static_cast<UINT>(wanted),
+                artwork,
+                wantedWidth,
+                wantedHeight,
                 WICBitmapInterpolationModeFant)))
         {
             wic->CreateBitmapFromSource(
                 scaler.Get(), WICBitmapCacheOnLoad, upload.AddressOf());
         }
     }
-
-
-    ComPtr<IWICBitmap> masked = ApplyRoundedMask(wic, upload ? upload.Get() : iconSource.Get(),
-                                                 cornerFraction);
-
-    IWICBitmapSource* source = masked
-        ? masked.Get()
-        : (upload ? upload.Get() : iconSource.Get());
+    IWICBitmapSource* source = upload ? upload.Get() : artwork;
+    ComPtr<IWICBitmap> masked = ApplyRoundedMask(wic, source, cornerFraction);
+    if (masked)
+    {
+        source = masked.Get();
+    }
 
     const HRESULT hr = target->CreateBitmapFromWicBitmap(
         source, nullptr, icon.AddressOf());
