@@ -3,10 +3,13 @@
 #include "Common.h"
 #include "DockTransform.h"
 
+#include <array>
 #include <vector>
 
 namespace ld
 {
+
+struct DigitalClockColors;
 
 /// Owns the off screen 32bpp premultiplied surface that is handed to
 /// UpdateLayeredWindow.
@@ -120,14 +123,11 @@ public:
                             float dpiScale,
                             float presence);
 
-    /// Draws the clock face (digital HH / bar / MM, or analog watch dial with
-    /// hour/minute hands) in upright physical screen coordinates.
-    void DrawClockIcon(const D2D1_RECT_F& iconLogicalRect,
-                       int hour,
-                       int minute,
-                       bool analog,
-                       bool hasPlate,
-                       bool lightPlate);
+    /// Draws clock faces upright on every dock edge.
+    void DrawDigitalClock(const D2D1_RECT_F& iconLogicalRect, int hour, int minute,
+                          const DigitalClockColors& colors);
+    void DrawAnalogClock(const D2D1_RECT_F& iconLogicalRect, int hour, int minute,
+                         bool hasPlate, bool lightPlate);
 
     /// Draws a 2x2 four-tile collection grid (rounded mini-icons + subtle
     /// placeholders for empty slots) in upright physical screen coordinates.
@@ -194,8 +194,17 @@ private:
     ComPtr<ID2D1SolidColorBrush> rimBrush_;
     ComPtr<ID2D1SolidColorBrush> indicatorBrush_;
     ComPtr<ID2D1SolidColorBrush> badgeBrush_;
-    ComPtr<ID2D1StrokeStyle> clockStrokeStyle_;
     ComPtr<ID2D1StrokeStyle> clockRoundStrokeStyle_;
+    struct ClockDigit
+    {
+        ComPtr<ID2D1PathGeometry> outline;
+        D2D1_RECT_F bounds{};
+    };
+    void CreateClockDigits();
+    std::array<ClockDigit, 10> clockDigits_;
+    ComPtr<ID2D1RadialGradientBrush> clockFaceBrush_;
+    COLORREF clockBackground_ = 0;
+    COLORREF clockGlow_ = 0;
     /// Plate brushes, rebuilt whenever an icon asks for different colours.
     ComPtr<ID2D1SolidColorBrush> plateSolid_;
     ComPtr<ID2D1LinearGradientBrush> plateGradient_;

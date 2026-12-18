@@ -131,6 +131,16 @@ struct IconBackdrop
     float iconScale = 1.0f;
 };
 
+struct DigitalClockColors
+{
+    COLORREF background = RGB(29, 29, 29);
+    COLORREF glow = RGB(73, 116, 161);
+    COLORREF border = RGB(65, 102, 165);
+    COLORREF divider = RGB(65, 102, 165);
+    COLORREF hours = RGB(255, 255, 255);
+    COLORREF minutes = RGB(255, 255, 255);
+};
+
 struct DockSettings
 {
     int   iconSize = 50;
@@ -149,6 +159,7 @@ struct DockSettings
     bool trayAppInitialized = false;
     bool builtInPlatesInitialized = false;
     bool clockAnalog = false;
+    DigitalClockColors digitalClockColors;
     float magnification = 1.6f;
     float tooltipOpacity = 0.95f;
     float tooltipFadeSeconds = 0.05f;

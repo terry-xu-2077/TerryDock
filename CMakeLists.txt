@@ -68,6 +68,7 @@ set(LIGHTDOCK_HEADERS
     src/DockWindow.h
     src/WindowPreview.h
     src/DockRenderer.h
+    src/ClockDigitPaths.h
     src/DockLayout.h
     src/DockTransform.h
     src/Animation.h

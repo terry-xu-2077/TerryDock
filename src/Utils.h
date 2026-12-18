@@ -53,4 +53,7 @@ std::wstring MakeStableId(std::wstring_view seed);
 bool ParseHexColor(std::wstring_view text,
                    float& r, float& g, float& b, float& a);
 
+std::wstring HexOf(COLORREF color);
+COLORREF ColorRefOf(const std::wstring& hex, COLORREF fallback);
+
 } // namespace ld
