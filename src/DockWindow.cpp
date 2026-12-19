@@ -1,5 +1,6 @@
 #include "DockWindow.h"
 
+#include <dwmapi.h>
 #include <wtsapi32.h>
 
 namespace ld
@@ -16,8 +17,8 @@ constexpr WPARAM kShellWindowActivated = 4;       // HSHELL_WINDOWACTIVATED
 constexpr WPARAM kShellRudeAppActivated = 0x8004; // HSHELL_RUDEAPPACTIVATED
 constexpr WPARAM kShellFlash = 0x8006;            // HSHELL_FLASH (HSHELL_REDRAW | HSHELL_HIGHBIT)
 
-LRESULT CALLBACK HideIndicatorWndProc(HWND hwnd, UINT message,
-                                      WPARAM wParam, LPARAM lParam)
+LRESULT CALLBACK PassiveWndProc(HWND hwnd, UINT message,
+                                WPARAM wParam, LPARAM lParam)
 {
     if (message == WM_NCHITTEST)
     {
@@ -28,6 +29,52 @@ LRESULT CALLBACK HideIndicatorWndProc(HWND hwnd, UINT message,
         return MA_NOACTIVATE;
     }
     return DefWindowProcW(hwnd, message, wParam, lParam);
+}
+
+bool SystemAllowsGlass()
+{
+    HIGHCONTRASTW contrast{};
+    contrast.cbSize = sizeof(contrast);
+    if (SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0)
+        && (contrast.dwFlags & HCF_HIGHCONTRASTON))
+    {
+        return false;
+    }
+
+    DWORD value = 1;
+    DWORD size = sizeof(value);
+    const LSTATUS result = RegGetValueW(
+        HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+        L"EnableTransparency", RRF_RT_REG_DWORD, nullptr, &value, &size);
+    return result != ERROR_SUCCESS || value != 0;
+}
+
+bool EnableGlass(HWND hwnd)
+{
+    // Desktop Acrylic on Windows 11 22H2+. Use numeric constants so older
+    // Windows 10 SDKs can still compile the compatibility path.
+    constexpr DWORD systemBackdropType = 38;
+    const int transientWindow = 3;
+    if (SUCCEEDED(DwmSetWindowAttribute(hwnd, systemBackdropType,
+                                        &transientWindow, sizeof(transientWindow))))
+    {
+        return true;
+    }
+
+    // Windows 10 has no public backdrop material. Resolve the optional
+    // WCA_ACCENT_POLICY / ACCENT_ENABLE_BLURBEHIND ABI only at runtime.
+    struct AccentPolicy { int state; DWORD flags, color, animation; };
+    struct AttributeData { int attribute; void* data; SIZE_T size; };
+    using SetAttribute = BOOL(WINAPI*)(HWND, const AttributeData*);
+    auto setAttribute = reinterpret_cast<SetAttribute>(GetProcAddress(
+        GetModuleHandleW(L"user32.dll"), "SetWindowCompositionAttribute"));
+    // Without this flag Windows 10 blurs the entire bounding box even
+    // when the input region has correctly rounded corners.
+    constexpr DWORD respectWindowRegion = 0x10;
+    AccentPolicy policy{3, respectWindowRegion, 0, 0};
+    AttributeData data{19, &policy, sizeof(policy)};
+    return setAttribute && setAttribute(hwnd, &data);
 }
 
 using FnSetProcessDpiAwarenessContext = BOOL(WINAPI*)(HANDLE);
@@ -385,7 +432,7 @@ void DockWindow::UpdateHideIndicator(bool visible, int x, int y,
         HINSTANCE instance = GetModuleHandleW(nullptr);
         WNDCLASSEXW windowClass{};
         windowClass.cbSize = sizeof(windowClass);
-        windowClass.lpfnWndProc = HideIndicatorWndProc;
+        windowClass.lpfnWndProc = PassiveWndProc;
         windowClass.hInstance = instance;
         windowClass.lpszClassName = kHideIndicatorClassName;
         RegisterClassExW(&windowClass);
@@ -520,6 +567,117 @@ void DockWindow::UpdateHideIndicator(bool visible, int x, int y,
     else
     {
         ShowWindow(hideIndicator_, SW_HIDE);
+    }
+}
+
+void GlassLayer::Reset()
+{
+    if (glass_)
+    {
+        DestroyWindow(glass_);
+        glass_ = nullptr;
+    }
+    glassUnavailable_ = false;
+}
+
+void DockWindow::UpdateGlass(bool enabled, bool visible,
+                             const D2D1_RECT_F& panel, float radius)
+{
+    backdrop_.Update(hwnd_, enabled, visible, panel, radius);
+}
+
+void GlassLayer::Update(HWND foreground, bool enabled, bool visible,
+                        const D2D1_RECT_F& panel, float radius)
+{
+    if (!enabled)
+    {
+        glassVisible_ = false;
+        Reset();
+        return;
+    }
+
+    // Stay inside the antialiased Direct2D outline. A GDI window region
+    // has only binary coverage and must never leak into the shadow.
+    const RECT rect{static_cast<LONG>(std::ceil(panel.left)),
+                    static_cast<LONG>(std::ceil(panel.top)),
+                    static_cast<LONG>(std::floor(panel.right)),
+                    static_cast<LONG>(std::floor(panel.bottom))};
+    if (!visible || IsRectEmpty(&rect))
+    {
+        if (glassVisible_ && glass_) ShowWindow(glass_, SW_HIDE);
+        glassVisible_ = false;
+        return;
+    }
+
+    const int rounded = (std::max)(0L, std::lround(radius));
+    if (glassVisible_ && rounded == glassRadius_ && EqualRect(&rect, &glassPanel_))
+    {
+        return;
+    }
+
+    const bool reshape = rounded != glassRadius_
+        || rect.right - rect.left != glassPanel_.right - glassPanel_.left
+        || rect.bottom - rect.top != glassPanel_.bottom - glassPanel_.top;
+    glassVisible_ = true;
+    glassPanel_ = rect;
+    glassRadius_ = rounded;
+    Sync(foreground, reshape);
+}
+
+void GlassLayer::Sync(HWND foreground, bool reshape)
+{
+    if (!glassVisible_ || glassUnavailable_ || !IsWindowVisible(foreground)) return;
+
+    const int width = glassPanel_.right - glassPanel_.left;
+    const int height = glassPanel_.bottom - glassPanel_.top;
+    RECT bounds{};
+    if (!GetWindowRect(foreground, &bounds)) return;
+    const int x = bounds.left + glassPanel_.left;
+    const int y = bounds.top + glassPanel_.top;
+    auto fallback = [this]()
+    {
+        Reset();
+        glassUnavailable_ = true; // Retry on settings / composition changes.
+    };
+
+    if (!glass_)
+    {
+        if (!SystemAllowsGlass()) return fallback();
+
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = PassiveWndProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = L"LightDock_Glass";
+        RegisterClassW(&wc);
+        // An owned popup would be forced ABOVE the icons. This passive
+        // surface has no backing bitmap and sits directly below the foreground.
+        glass_ = CreateWindowExW(
+            WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW
+                | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
+            wc.lpszClassName, L"", WS_POPUP, x, y, width, height,
+            nullptr, nullptr, wc.hInstance, nullptr);
+        if (!glass_ || !EnableGlass(glass_)) return fallback();
+        reshape = true;
+    }
+
+    if (reshape)
+    {
+        HRGN region = glassRadius_ > 0
+            ? CreateRoundRectRgn(0, 0, width + 1, height + 1,
+                                 glassRadius_ * 2, glassRadius_ * 2)
+            : CreateRectRgn(0, 0, width, height);
+        if (!region || !SetWindowRgn(glass_, region, FALSE))
+        {
+            if (region) DeleteObject(region); // Ownership transfers on success.
+            return fallback();
+        }
+    }
+
+    if (!SetWindowPos(glass_, foreground, x, y, width, height,
+                      SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW
+                          | (reshape ? 0 : SWP_NOSIZE)))
+    {
+        fallback();
     }
 }
 
@@ -817,6 +975,31 @@ LRESULT DockWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
 
         break;
 
+    case WM_WINDOWPOSCHANGED:
+    {
+        const auto* pos = reinterpret_cast<const WINDOWPOS*>(lParam);
+        if (pos->flags & SWP_HIDEWINDOW)
+        {
+            backdrop_.Reset();
+        }
+        else if ((pos->flags & SWP_SHOWWINDOW)
+                 || !(pos->flags & SWP_NOMOVE) || !(pos->flags & SWP_NOZORDER))
+        {
+            backdrop_.Sync(hwnd_, false);
+        }
+        break;
+    }
+
+    case WM_SETTINGCHANGE:
+        // Avoid recreating the surface on our own AppBar changes.
+        if (wParam == SPI_SETWORKAREA) break;
+        [[fallthrough]];
+    case WM_DWMCOMPOSITIONCHANGED:
+    case WM_THEMECHANGED:
+        backdrop_.Reset();
+        backdrop_.Sync(hwnd_, true);
+        break;
+
     case WM_DISPLAYCHANGE:
         if (host_)
         {
@@ -897,6 +1080,7 @@ LRESULT DockWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
         return 0;
 
     case WM_DESTROY:
+        backdrop_.Reset();
         if (trashRegistration_)
         {
             SHChangeNotifyDeregister(trashRegistration_);

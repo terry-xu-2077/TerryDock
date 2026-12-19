@@ -222,6 +222,11 @@ DockConfig Config::Load()
 
     if (const json::Value* background = root.Find("background"))
     {
+        if (const json::Value* v = background->Find("frostedGlass"))
+        {
+            config.settings.frostedGlass = v->AsBool(config.settings.frostedGlass);
+        }
+
         if (const json::Value* v = background->Find("opacity"))
         {
             config.settings.backgroundOpacity =
@@ -345,6 +350,27 @@ DockConfig Config::Load()
     if (const json::Value* v = root.Find("monitor"))
     {
         config.settings.monitor = Utf8ToWide(v->AsString());
+    }
+
+    if (const auto* value = root.Find("spotlight"))
+    {
+        auto& options = config.search;
+        if (auto v = value->Find("engine")) options.engine = std::clamp(v->AsInt(0), 0, web::kEngines - 1);
+        if (auto v = value->Find("apps")) options.apps = v->AsBool(true);
+        if (auto v = value->Find("web")) options.web = v->AsBool(true);
+        if (auto v = value->Find("suggestions")) options.suggestions = v->AsBool(true);
+        if (auto v = value->Find("types"))
+            for (size_t i = 0; i < kFileKinds && i < v->Items().size(); ++i)
+                options.types[i] = v->Items()[i].AsBool(true);
+        if (auto v = value->Find("excluded"); v && v->IsArray())
+        {
+            options.excluded.clear();
+            for (const auto& item : v->Items())
+            {
+                auto path = SearchDirectory(Utf8ToWide(item.AsString()));
+                if (!path.empty()) options.excluded.push_back(std::move(path));
+            }
+        }
     }
 
     if (const json::Value* hidden = root.Find("launcherHidden"))
@@ -623,6 +649,7 @@ bool Config::Save(const DockConfig& config)
              json::Value(static_cast<double>(
                  config.settings.tooltipCornerRadius)));
     json::Value background(json::Value::Type::Object);
+    background.Set("frostedGlass", json::Value(config.settings.frostedGlass));
     background.Set("opacity",
                    json::Value(static_cast<double>(config.settings.backgroundOpacity)));
     background.Set("cornerRadius",
@@ -774,6 +801,18 @@ bool Config::Save(const DockConfig& config)
         hidden.PushBack(json::Value(WideToUtf8(entry)));
     }
     root.Set("launcherHidden", std::move(hidden));
+
+    json::Value search(json::Value::Type::Object);
+    search.Set("engine", config.search.engine);
+    search.Set("apps", config.search.apps);
+    search.Set("web", config.search.web);
+    search.Set("suggestions", config.search.suggestions);
+    json::Value types(json::Value::Type::Array), excluded(json::Value::Type::Array);
+    for (bool enabled : config.search.types) types.PushBack(enabled);
+    for (const auto& path : config.search.excluded) excluded.PushBack(WideToUtf8(path));
+    search.Set("types", std::move(types));
+    search.Set("excluded", std::move(excluded));
+    root.Set("spotlight", std::move(search));
 
     const std::string text = json::Serialize(root, true);
     const std::wstring path = FilePath();

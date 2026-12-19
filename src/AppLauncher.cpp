@@ -3,6 +3,7 @@
 #include <shobjidl.h>
 #include <tlhelp32.h>
 
+#include "DockWindow.h"
 #include "Utils.h"
 
 #include <algorithm>
@@ -478,6 +479,72 @@ DWORD WINAPI ActivateWindowWorker(void* parameter)
     return 0;
 }
 
+std::wstring WindowExecutable(HWND hwnd)
+{
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process) return {};
+
+    wchar_t path[32768];
+    DWORD length = ARRAYSIZE(path);
+    const BOOL ok = QueryFullProcessImageNameW(process, 0, path, &length);
+    CloseHandle(process);
+    return ok ? std::wstring(path, length) : std::wstring{};
+}
+
+struct WeChatSearch
+{
+    const std::wstring& executable;
+    HWND main = nullptr;
+};
+
+BOOL CALLBACK FindWeChatWindow(HWND hwnd, LPARAM parameter)
+{
+    auto& search = *reinterpret_cast<WeChatSearch*>(parameter);
+    wchar_t name[128]{};
+    GetClassNameW(hwnd, name, ARRAYSIZE(name));
+    const std::wstring_view cls(name);
+    const bool qt = cls.starts_with(L"Qt") && cls.ends_with(L"QWindowIcon");
+    if ((!qt && cls != L"WeChatMainWndForPC") || GetWindow(hwnd, GW_OWNER)
+        || (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)))
+    {
+        return TRUE;
+    }
+
+    if (qt)
+    {
+        // Weixin 4 keeps its small login window alive in the same process
+        // with the same Qt class. Check the normal size even when minimized.
+        wchar_t title[64]{};
+        GetWindowTextW(hwnd, title, ARRAYSIZE(title));
+        if (wcscmp(title, L"微信") != 0 && !EqualsIgnoreCase(title, L"Weixin")
+            && !EqualsIgnoreCase(title, L"WeChat"))
+        {
+            return TRUE;
+        }
+
+        WINDOWPLACEMENT placement{};
+        placement.length = sizeof(placement);
+        if (!GetWindowPlacement(hwnd, &placement)) return TRUE;
+
+        const int dpi = DockWindow::QueryDpi(hwnd);
+        const RECT& rect = placement.rcNormalPosition;
+        if (rect.right - rect.left < MulDiv(420, dpi, 96)
+            || rect.bottom - rect.top < MulDiv(320, dpi, 96))
+        {
+            return TRUE;
+        }
+    }
+
+    if (!EqualsIgnoreCase(WindowExecutable(hwnd), search.executable)) return TRUE;
+
+    // Preserve Z order among visible sessions, then try a tray-hidden main.
+    const bool visible = IsWindowVisible(hwnd) != FALSE;
+    if (!search.main || visible) search.main = hwnd;
+    return !visible;
+}
+
 BOOL CALLBACK FindApplicationWindow(HWND hwnd, LPARAM parameter)
 {
     auto* search = reinterpret_cast<WindowSearch*>(parameter);
@@ -510,27 +577,7 @@ BOOL CALLBACK FindApplicationWindow(HWND hwnd, LPARAM parameter)
         }
     }
 
-    DWORD processId = 0;
-    GetWindowThreadProcessId(hwnd, &processId);
-    if (processId == 0)
-    {
-        return TRUE;
-    }
-
-    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,
-                                 FALSE, processId);
-    if (!process)
-    {
-        return TRUE;
-    }
-
-    wchar_t path[32768]{};
-    DWORD pathLength = ARRAYSIZE(path);
-    const BOOL gotPath = QueryFullProcessImageNameW(
-        process, 0, path, &pathLength);
-    CloseHandle(process);
-    if (!gotPath || !EqualsIgnoreCase(
-            GetFileName(std::wstring(path, pathLength)), search->processName))
+    if (!EqualsIgnoreCase(GetFileName(WindowExecutable(hwnd)), search->processName))
     {
         return TRUE;
     }
@@ -594,6 +641,19 @@ bool AppLauncher::ActivateWindow(HWND target)
     }
 
     return true;
+}
+
+HWND AppLauncher::FindWeChatMainWindow(const std::wstring& executable)
+{
+    const auto file = GetFileName(executable);
+    if (!EqualsIgnoreCase(file, L"Weixin.exe") && !EqualsIgnoreCase(file, L"WeChat.exe"))
+    {
+        return nullptr;
+    }
+
+    WeChatSearch search{executable};
+    EnumWindows(FindWeChatWindow, reinterpret_cast<LPARAM>(&search));
+    return search.main;
 }
 
 HWND AppLauncher::FindRunningWindow(const std::wstring& processName)

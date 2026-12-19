@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Common.h"
+#include "SearchOptions.h"
 
 #include <string>
 #include <vector>
@@ -172,6 +173,7 @@ struct DockSettings
     PanelMode panelMode = PanelMode::Fixed;
     DockEdge dockEdge = DockEdge::Bottom;
 
+    bool frostedGlass = true;
     float backgroundOpacity = 0.39f;
     float cornerRadius = 18.0f;
     float borderOpacity = 0.45f;
@@ -190,6 +192,7 @@ struct DockSettings
 struct DockConfig
 {
     DockSettings settings;
+    SearchOptions search;
     std::vector<AppEntry> apps;
 
     /// Start panel "pinned" row: shell:AppsFolder parsing names, in order.

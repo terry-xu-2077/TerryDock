@@ -2,6 +2,7 @@
 
 #include "Common.h"
 #include "Config.h"
+#include "GlassLayer.h"
 
 #include <shellapi.h>
 
@@ -85,6 +86,10 @@ public:
                              BYTE opacity, COLORREF color);
     RECT GetBounds() const;
 
+    /// Only the rounded panel gets a backdrop. Keep the larger layered
+    /// surface transparent around the icons, previews and drop shadow.
+    void UpdateGlass(bool enabled, bool visible, const D2D1_RECT_F& panel, float radius);
+
     int GetDpi() const { return dpi_; }
     void SetDpi(int dpi) { dpi_ = dpi; }
 
@@ -117,6 +122,7 @@ private:
     LRESULT HandleMessage(UINT message, WPARAM wParam, LPARAM lParam);
 
     HWND hwnd_ = nullptr;
+    GlassLayer backdrop_;
     HWND hideIndicator_ = nullptr;
     Host* host_ = nullptr;
     HICON trayIcon_ = nullptr;

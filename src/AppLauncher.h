@@ -28,6 +28,9 @@ public:
     /// nullptr when that running process has no previewable window.
     static HWND FindRunningWindow(const std::wstring& processName);
 
+    /// Click-time lookup only. Tray-hidden windows must stay out of previews.
+    static HWND FindWeChatMainWindow(const std::wstring& executable);
+
     /// Restores and foregrounds an existing user-facing window for a process.
     /// Returns false when no suitable window is currently open.
     static bool ActivateRunningWindow(const std::wstring& processName);

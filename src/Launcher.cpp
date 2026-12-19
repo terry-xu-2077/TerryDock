@@ -1,7 +1,11 @@
 #include "Launcher.h"
 
 #include "AppLauncher.h"
+#include "Utils.h"
 
+#include <thread>
+
+#include <map>
 #include <shellapi.h>
 #include <shlobj.h>
 
@@ -23,6 +27,9 @@ const PROPERTYKEY kLinkTargetParsingPath =
 constexpr wchar_t kLauncherClass[] = L"LightDock_Launcher";
 constexpr UINT_PTR kFrameTimer = 1;
 constexpr UINT_PTR kCaretTimer = 2;
+constexpr UINT_PTR kAppTimer = 3;
+constexpr UINT_PTR kIconTimer = 4;
+constexpr UINT_PTR kWebTimer = 5;
 constexpr UINT kRefreshMessage = WM_APP + 1;
 
 constexpr float kMargin = 24.0f;      // shadow room around the body
@@ -44,7 +51,12 @@ constexpr float kGroupHeaderH = 40.0f;
 
 // Search layout
 constexpr float kSearchWidth = 640.0f;
-constexpr float kSearchFieldH = 54.0f;
+constexpr float kSearchFieldH = 38.0f;
+constexpr float kSearchBarH = kSearchFieldH + 20.0f;
+constexpr float kSearchInset = 8.0f;
+constexpr float kSearchAppH = 30.0f;
+constexpr float kSearchHeadingH = 27.0f;
+constexpr float kSearchMaxH = 432.0f;
 constexpr float kRowH = 44.0f;
 constexpr int kSearchRows = 8;
 
@@ -149,8 +161,7 @@ bool HasDocumentExtension(const std::wstring& lower)
 /// True for entries that start a program: packaged apps, executables and
 /// app protocols (steam://...). False for manuals, readmes and web links
 /// that installers also drop into the Start menu.
-bool IsProgramEntry(const std::wstring& parsingName, const std::wstring& resolved,
-                    std::wstring& url)
+bool IsProgramEntry(const std::wstring& parsingName, const std::wstring& resolved)
 {
     const std::wstring name = Lower(parsingName);
     const std::wstring target = Lower(resolved);
@@ -178,7 +189,6 @@ bool IsProgramEntry(const std::wstring& parsingName, const std::wstring& resolve
         GetPrivateProfileStringW(L"InternetShortcut", L"URL", L"", buffer,
                                  ARRAYSIZE(buffer), resolved.c_str());
         const std::wstring lowerUrl = Lower(buffer);
-        url = buffer;
         return !lowerUrl.empty() && !IsWebAddress(lowerUrl)
             && lowerUrl.rfind(L"file:", 0) != 0;
     }
@@ -191,220 +201,127 @@ bool IsProgramEntry(const std::wstring& parsingName, const std::wstring& resolve
     return true;
 }
 
-// --- smart groups ------------------------------------------------------------
+// --- Start menu program folders ---------------------------------------------
 
-bool IsAsciiWordChar(wchar_t c)
+// System.AppUserModel.BestShortcut is the Shell's absolute shortcut PIDL.
+// The executable alone cannot distinguish entries such as Python tools or
+// the developer prompts that all point at cmd.exe.
+const PROPERTYKEY kBestShortcut =
+    {{0x9f4c2855, 0x9f79, 0x4b39, {0xa8, 0xd0, 0xe1, 0xd4, 0x2d, 0xe1, 0xd5, 0xf3}}, 10};
+
+std::wstring ProgramsRoot(REFKNOWNFOLDERID id)
 {
-    return (c >= L'a' && c <= L'z') || (c >= L'0' && c <= L'9');
+    PWSTR path = nullptr;
+    std::wstring root;
+    if (SUCCEEDED(SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, nullptr, &path)))
+    {
+        root = path;
+        if (!root.ends_with(L'\\')) root += L'\\';
+    }
+    CoTaskMemFree(path);
+    return root;
 }
 
-/// Plain English keywords ("qq", "photos", "edge") must match a whole word
-/// so they do not fire inside longer names ("Photoshop" is not "photos").
-/// Keywords with punctuation ("steam://", "\\steamapps\\") and Chinese
-/// keywords match as substrings.
-bool HasKeyword(const std::wstring& haystack, const wchar_t* keyword)
+std::wstring FolderDisplayName(const std::wstring& path, const std::wstring& fallback)
 {
-    const size_t length = wcslen(keyword);
-    bool wholeWord = length > 0;
-    for (size_t i = 0; i < length; ++i)
+    SHFILEINFOW info{};
+    if (SHGetFileInfoW(path.c_str(), 0, &info, sizeof(info), SHGFI_DISPLAYNAME)
+        && info.szDisplayName[0] && fallback != info.szDisplayName)
     {
-        wholeWord = wholeWord && IsAsciiWordChar(keyword[i]);
+        return info.szDisplayName;
     }
 
-    size_t at = haystack.find(keyword);
-    while (at != std::wstring::npos)
+    // Some Windows program folders lose their read-only attribute. Explorer
+    // then returns the English disk name despite the localized shell32 entry.
+    const auto ini = path + L"\\desktop.ini";
+    wchar_t resource[MAX_PATH]{};
+    constexpr wchar_t shellResource[] = L"@%SystemRoot%\\system32\\shell32.dll,-";
+    if (GetFileAttributesW(ini.c_str()) != INVALID_FILE_ATTRIBUTES
+        && GetPrivateProfileStringW(L".ShellClassInfo", L"LocalizedResourceName",
+                                    L"", resource, ARRAYSIZE(resource), ini.c_str())
+        && _wcsnicmp(resource, shellResource, ARRAYSIZE(shellResource) - 1) == 0)
     {
-        if (!wholeWord)
+        wchar_t display[MAX_PATH]{};
+        if (SUCCEEDED(SHLoadIndirectString(resource, display, ARRAYSIZE(display), nullptr))
+            && display[0])
         {
-            return true;
+            return display;
         }
-        const bool left = at == 0 || !IsAsciiWordChar(haystack[at - 1]);
-        const bool right = at + length >= haystack.size()
-            || !IsAsciiWordChar(haystack[at + length]);
-        if (left && right)
-        {
-            return true;
-        }
-        at = haystack.find(keyword, at + 1);
     }
-    return false;
+    return fallback;
 }
 
-struct CategoryRule
+struct ProgramFolders
 {
-    int category;
-    std::vector<const wchar_t*> keywords;
+    const std::wstring roots[2] = {ProgramsRoot(FOLDERID_Programs),
+                                   ProgramsRoot(FOLDERID_CommonPrograms)};
+    std::map<std::wstring, std::wstring> names;
+
+    std::wstring FromPath(const std::wstring& path)
+    {
+        for (const auto& root : roots)
+        {
+            if (root.empty() || _wcsnicmp(path.c_str(), root.c_str(), root.size()) != 0)
+            {
+                continue;
+            }
+            // Flatten nested shortcuts into the first folder under Programs.
+            const size_t end = path.find(L'\\', root.size());
+            if (end == std::wstring::npos) return {};
+
+            const auto folder = path.substr(root.size(), end - root.size());
+            auto [it, inserted] = names.try_emplace(Lower(folder), folder);
+            if (inserted)
+            {
+                it->second = FolderDisplayName(path.substr(0, end), folder);
+            }
+            return it->second;
+        }
+        return {};
+    }
+
+    std::wstring ForApp(IShellItem2* item)
+    {
+        if (!item) return {};
+        PROPVARIANT shortcut{};
+        PWSTR path = nullptr;
+        if (SUCCEEDED(item->GetProperty(kBestShortcut, &shortcut))
+            && shortcut.vt == (VT_VECTOR | VT_UI1)
+            && shortcut.caub.cElems >= sizeof(USHORT) && shortcut.caub.pElems)
+        {
+            SHGetNameFromIDList(reinterpret_cast<PCIDLIST_ABSOLUTE>(shortcut.caub.pElems),
+                                SIGDN_FILESYSPATH, &path);
+        }
+        PropVariantClear(&shortcut);
+        std::wstring folder = path ? FromPath(path) : std::wstring{};
+        CoTaskMemFree(path);
+        return folder;
+    }
 };
 
-/// Checked in order; the first rule with a matching keyword wins. Order
-/// matters: "QQ音乐" is media before "qq" can make it a chat app, Acrobat
-/// is office before "adobe" makes it a design tool.
-const std::vector<CategoryRule>& CategoryRules()
+bool MenuNameLess(const std::wstring& a, const std::wstring& b)
 {
-    static const std::vector<CategoryRule> rules =
-    {
-        {AppCatalog::Games, {
-            L"steam://", L"com.epicgames.launcher://", L"uplay://",
-            L"battlenet://", L"origin://", L"goggalaxy://", L"\\steamapps\\",
-            L"\\epic games\\", L"\\riot games\\", L"\\wegame", L"steam",
-            L"epic games", L"battle.net", L"wegame", L"ubisoft", L"ea app",
-            L"gog galaxy", L"xbox", L"minecraft", L"game", L"games", L"游戏",
-            L"原神", L"genshin", L"英雄联盟", L"league of legends"}},
-        {AppCatalog::AI, {
-            L"chatgpt", L"openai", L"claude", L"anthropic", L"codex",
-            L"copilot", L"deepseek", L"kimi", L"豆包", L"doubao", L"通义",
-            L"qwen", L"文心", L"gemini", L"ollama", L"lm studio", L"comfyui",
-            L"stable diffusion", L"midjourney", L"perplexity"}},
-        {AppCatalog::Media, {
-            L"music", L"音乐", L"video", L"视频", L"player", L"播放器",
-            L"抖音", L"douyin", L"tiktok", L"bilibili", L"哔哩", L"spotify",
-            L"netflix", L"vlc", L"potplayer", L"foobar", L"itunes",
-            L"cloudmusic", L"网易云", L"kugou", L"酷狗", L"kuwo", L"酷我",
-            L"爱奇艺", L"iqiyi", L"优酷", L"youku", L"twitch", L"photos",
-            L"照片", L"camera", L"相机", L"直播", L"影音", L"电影", L"podcast"}},
-        {AppCatalog::Communication, {
-            L"wechat", L"weixin", L"微信", L"qq", L"tim", L"telegram",
-            L"discord", L"slack", L"teams", L"zoom", L"skype", L"钉钉",
-            L"dingtalk", L"飞书", L"feishu", L"lark", L"whatsapp", L"line",
-            L"signal", L"mail", L"邮件", L"foxmail", L"thunderbird",
-            L"腾讯会议", L"wemeet", L"wxwork", L"phone link", L"手机连接"}},
-        {AppCatalog::Office, {
-            L"acrobat", L"pdf", L"word", L"excel", L"powerpoint", L"onenote",
-            L"outlook", L"access", L"publisher", L"office", L"wps",
-            L"notion", L"obsidian", L"typora", L"evernote", L"印象笔记",
-            L"有道", L"youdao", L"xmind", L"notepad", L"记事本", L"便笺",
-            L"sticky notes", L"calendar", L"日历", L"to do", L"todo",
-            L"翻译", L"translate", L"词典", L"dictionary", L"文档",
-            L"表格", L"幻灯片"}},
-        {AppCatalog::Design, {
-            L"adobe", L"photoshop", L"illustrator", L"after effects",
-            L"premiere", L"lightroom", L"indesign", L"audition", L"blender",
-            L"maya", L"3ds max", L"cinema 4d", L"c4d", L"houdini", L"zbrush",
-            L"substance", L"figma", L"sketch", L"krita", L"gimp",
-            L"coreldraw", L"affinity", L"davinci", L"resolve", L"capcut",
-            L"剪映", L"pureref", L"unreal", L"marmoset", L"keyshot",
-            L"rhino", L"autocad", L"sketchup", L"clip studio", L"toon boom",
-            L"spine", L"aseprite", L"obs", L"nuke", L"character creator",
-            L"iclone", L"topaz", L"paint", L"画图", L"maxon", L"autodesk",
-            L"sidefx", L"foundry", L"pixologic", L"设计"}},
-        {AppCatalog::Development, {
-            L"visual studio", L"vs code", L"vscode", L"jetbrains",
-            L"intellij", L"pycharm", L"webstorm", L"clion", L"rider",
-            L"goland", L"android studio", L"python", L"node.js", L"nodejs",
-            L"git", L"github", L"powershell", L"terminal", L"终端", L"cmd",
-            L"命令提示符", L"command prompt", L"wsl", L"ubuntu", L"docker",
-            L"postman", L"sublime", L"cmake", L"nsight", L"cuda", L"unity",
-            L"godot", L"eclipse", L"qt creator", L"mingw", L"msys", L"conda",
-            L"jupyter", L"sql", L"navicat", L"dbeaver", L"wireshark",
-            L"fiddler", L"cursor", L"windows kits", L"sdk", L"developer",
-            L"debug", L"开发"}},
-        {AppCatalog::Network, {
-            L"chrome", L"edge", L"firefox", L"browser", L"浏览器", L"opera",
-            L"brave", L"vivaldi", L"vpn", L"radmin", L"parsec", L"parsecvdisplay", L"todesk",
-            L"anydesk", L"teamviewer", L"remote desktop", L"远程", L"sunlogin",
-            L"向日葵", L"clash", L"v2ray", L"proxy", L"download", L"下载",
-            L"迅雷", L"thunder", L"idm", L"qbittorrent", L"utorrent", L"网盘",
-            L"onedrive", L"dropbox", L"google drive", L"filezilla",
-            L"winscp", L"putty", L"xshell", L"ssh"}},
-        {AppCatalog::System, {
-            L"nvidia", L"realtek", L"intel", L"amd", L"advanced micro devices",
-            L"logitech", L"razer", L"corsair", L"asus", L"msi", L"dell",
-            L"lenovo", L"synaptics", L"control panel", L"控制面板",
-            L"settings", L"设置", L"task manager", L"cleanmymac", L"任务管理器", L"registry",
-            L"注册表", L"odbc", L"driver", L"驱动", L"clean", L"defender",
-            L"security", L"安全", L"backup", L"备份", L"7-zip", L"winrar",
-            L"bandizip", L"everything", L"disk", L"磁盘", L"system", L"系统",
-            L"snipping", L"截图", L"calculator", L"计算器", L"character map",
-            L"magnifier", L"放大镜", L"narrator", L"讲述人", L"keyboard",
-            L"recovery", L"恢复", L"update", L"更新", L"store", L"商店",
-            L"clock", L"时钟", L"工具", L"tools", L"utility", L"manager",
-            L"管理器", L"microsoft.windows"}},
-    };
-    return rules;
-}
-
-std::wstring FileCompany(const std::wstring& path)
-{
-    if (path.empty())
-    {
-        return {};
-    }
-    DWORD handle = 0;
-    const DWORD size = GetFileVersionInfoSizeW(path.c_str(), &handle);
-    if (size == 0)
-    {
-        return {};
-    }
-    std::vector<BYTE> data(size);
-    if (!GetFileVersionInfoW(path.c_str(), 0, size, data.data()))
-    {
-        return {};
-    }
-
-    struct Translation
-    {
-        WORD language;
-        WORD codePage;
-    };
-    Translation* translations = nullptr;
-    UINT length = 0;
-    if (!VerQueryValueW(data.data(), L"\\VarFileInfo\\Translation",
-                        reinterpret_cast<void**>(&translations), &length)
-        || length < sizeof(Translation))
-    {
-        return {};
-    }
-
-    wchar_t key[64];
-    swprintf(key, 64, L"\\StringFileInfo\\%04x%04x\\CompanyName",
-             translations[0].language, translations[0].codePage);
-    wchar_t* value = nullptr;
-    UINT valueLength = 0;
-    if (VerQueryValueW(data.data(), key, reinterpret_cast<void**>(&value),
-                       &valueLength)
-        && value && valueLength > 0)
-    {
-        return value;
-    }
-    return {};
-}
-
-int Classify(const std::wstring& name, const std::wstring& parsingName,
-             const std::wstring& resolved, const std::wstring& url,
-             const std::wstring& executable)
-{
-    const std::wstring haystack = Lower(name) + L" | " + Lower(parsingName)
-        + L" | " + Lower(resolved) + L" | " + Lower(url) + L" | "
-        + Lower(FileCompany(executable));
-
-    for (const CategoryRule& rule : CategoryRules())
-    {
-        for (const wchar_t* keyword : rule.keywords)
-        {
-            if (HasKeyword(haystack, keyword))
-            {
-                return rule.category;
-            }
-        }
-    }
-
-    // Anything else that lives in the Windows folder is a system tool.
-    wchar_t windows[MAX_PATH] = {};
-    const UINT written = GetWindowsDirectoryW(windows, MAX_PATH);
-    if (written > 0 && !resolved.empty())
-    {
-        const std::wstring folder = Lower(std::wstring(windows, written)) + L"\\";
-        if (Lower(resolved).rfind(folder, 0) == 0)
-        {
-            return AppCatalog::System;
-        }
-    }
-    return AppCatalog::Other;
+    return CompareStringEx(LOCALE_NAME_USER_DEFAULT, NORM_IGNORECASE | SORT_DIGITSASNUMBERS,
+                           a.c_str(), -1, b.c_str(), -1, nullptr, nullptr, 0)
+        == CSTR_LESS_THAN;
 }
 
 D2D1_RECT_F Inset(const D2D1_RECT_F& r, float dx, float dy)
 {
     return D2D1::RectF(r.left + dx, r.top + dy, r.right - dx, r.bottom - dy);
+}
+
+std::wstring_view Extension(const FileSearch::Hit& file)
+{
+    const std::wstring_view path(file.path);
+    const auto dot = path.find_last_of(L".\\");
+    if (file.directory || dot == path.npos || path[dot] != L'.') return {};
+    return path.substr(dot + 1);
+}
+
+FileKind KindOf(const FileSearch::Hit& file)
+{
+    return ClassifyFile(Extension(file), file.directory);
 }
 
 bool Contains(const D2D1_RECT_F& r, float x, float y)
@@ -530,6 +447,7 @@ void AppCatalog::Refresh(bool force)
         return;
     }
 
+    ProgramFolders folders;
     std::vector<App> fresh;
     while (true)
     {
@@ -586,8 +504,7 @@ void AppCatalog::Refresh(bool force)
 
         // The Start menu folders also hold manuals, readmes and web links.
         // Only keep things that start a program.
-        std::wstring url;
-        if (!IsProgramEntry(app.parsingName, resolved, url))
+        if (!IsProgramEntry(app.parsingName, resolved))
         {
             continue;
         }
@@ -595,22 +512,7 @@ void AppCatalog::Refresh(bool force)
         app.lowerTarget = Lower(FileNameOf(app.targetPath));
         app.item = item;
 
-        // Keep icons and groups that were already worked out for this app.
-        for (App& old : apps_)
-        {
-            if (old.parsingName == app.parsingName)
-            {
-                app.icon = old.icon;
-                app.iconLoaded = old.iconLoaded;
-                app.category = old.category;
-                break;
-            }
-        }
-        if (app.category < 0)
-        {
-            app.category = Classify(app.name, app.parsingName, resolved, url,
-                                    app.targetPath);
-        }
+        app.folder = folders.ForApp(item2.Get());
 
         bool duplicate = false;
         for (const App& existing : fresh)
@@ -629,26 +531,10 @@ void AppCatalog::Refresh(bool force)
 
     std::sort(fresh.begin(), fresh.end(), [](const App& a, const App& b)
     {
-        return CompareStringEx(LOCALE_NAME_USER_DEFAULT,
-                               NORM_IGNORECASE | SORT_DIGITSASNUMBERS,
-                               a.name.c_str(), static_cast<int>(a.name.size()),
-                               b.name.c_str(), static_cast<int>(b.name.size()),
-                               nullptr, nullptr, 0) == CSTR_LESS_THAN;
+        return MenuNameLess(a.name, b.name);
     });
 
-    apps_ = std::move(fresh);
-    refreshedAt_ = now;
-}
-
-const wchar_t* AppCatalog::CategoryTitle(int category)
-{
-    static const wchar_t* const titles[CategoryCount] =
-    {
-        L"设计创作", L"开发工具", L"办公效率", L"AI 助手", L"通讯社交",
-        L"影音娱乐", L"游戏", L"网络与远程", L"系统工具", L"其他",
-    };
-    return category >= 0 && category < CategoryCount ? titles[category]
-                                                     : titles[Other];
+    Adopt(std::move(fresh));
 }
 
 IWICBitmapSource* AppCatalog::Icon(App& app)
@@ -664,6 +550,11 @@ IWICBitmapSource* AppCatalog::Icon(App& app)
         CoCreateInstance(CLSID_WICImagingFactory, nullptr,
                          CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic_));
     }
+    if (!app.item)
+    {
+        const auto path = L"shell:AppsFolder\\" + app.parsingName;
+        SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&app.item));
+    }
     ComPtr<IShellItemImageFactory> factory;
     if (!wic_ || !app.item
         || FAILED(app.item->QueryInterface(IID_PPV_ARGS(&factory))))
@@ -672,7 +563,7 @@ IWICBitmapSource* AppCatalog::Icon(App& app)
     }
 
     // 128px source: big enough to downscale cleanly to every size the
-    // panel draws (grid, list and the small group previews).
+    // panel draws in the grid and search results.
     HBITMAP bitmap = nullptr;
     if (FAILED(factory->GetImage(SIZE{128, 128},
                                  SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK,
@@ -682,13 +573,26 @@ IWICBitmapSource* AppCatalog::Icon(App& app)
         return nullptr;
     }
 
+    DecodeIcon(app, bitmap);
+    DeleteObject(bitmap);
+    return app.icon.Get();
+}
+
+IWICBitmapSource* AppCatalog::DecodeIcon(App& app, HBITMAP bitmap)
+{
+    if (!wic_)
+    {
+        CoCreateInstance(CLSID_WICImagingFactory, nullptr,
+                         CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic_));
+    }
+    if (!wic_ || !bitmap) return nullptr;
+    app.iconLoaded = true;
     ComPtr<IWICBitmap> wicBitmap;
     if (SUCCEEDED(wic_->CreateBitmapFromHBITMAP(
             bitmap, nullptr, WICBitmapUsePremultipliedAlpha, &wicBitmap)))
     {
         wicBitmap->QueryInterface(IID_PPV_ARGS(&app.icon));
     }
-    DeleteObject(bitmap);
 
     // Analyse the artwork once: where it is, whether it is already a
     // full-bleed tile (then it only gets rounded corners) or a free-form
@@ -896,14 +800,41 @@ Launcher::~Launcher()
     Shutdown();
 }
 
-void Launcher::Initialize(HWND owner, Host* host)
+void Launcher::Initialize(HWND owner, Host* host, const SearchOptions& options)
 {
     owner_ = owner;
     host_ = host;
+    options_ = options;
+    search_.Start(options_.excluded);
+    SHSTOCKICONINFO stock{};
+    stock.cbSize = sizeof(stock);
+    if (SUCCEEDED(SHGetStockIconInfo(SIID_FOLDER, SHGSI_ICON | SHGSI_LARGEICON, &stock)))
+    {
+        ComPtr<IWICBitmap> bitmap;
+        if (auto wic = catalog_.Wic(); wic &&
+            SUCCEEDED(wic->CreateBitmapFromHICON(stock.hIcon, &bitmap)))
+            bitmap->QueryInterface(IID_PPV_ARGS(&folderIcon_.icon));
+        DestroyIcon(stock.hIcon);
+    }
+    WarmApplications();
+    PrepareWindow();
+}
+
+void Launcher::ConfigureSearch(const SearchOptions& options)
+{
+    if (visible_ && mode_ == Mode::Search) Hide();
+    if (options_.excluded != options.excluded)
+    {
+        search_.Stop();
+        search_.Start(options.excluded);
+    }
+    options_ = options;
 }
 
 void Launcher::Shutdown()
 {
+    backdrop_.Reset();
+    search_.Stop();
     if (hwnd_)
     {
         DestroyWindow(hwnd_);
@@ -936,7 +867,7 @@ bool Launcher::GridMode() const
     return mode_ == Mode::Start && query_.empty();
 }
 
-void Launcher::Show(Mode mode, const RECT& icon, DockEdge edge)
+void Launcher::PrepareWindow()
 {
     if (!owner_)
     {
@@ -959,7 +890,12 @@ void Launcher::Show(Mode mode, const RECT& icon, DockEdge edge)
     if (!fieldFormat_)
     {
         fieldFormat_ = ui::CreateTextFormat(14.0f, DWRITE_FONT_WEIGHT_NORMAL);
-        bigFieldFormat_ = ui::CreateTextFormat(21.0f, DWRITE_FONT_WEIGHT_NORMAL);
+        bigFieldFormat_ = ui::CreateTextFormat(22.0f, DWRITE_FONT_WEIGHT_NORMAL);
+        searchHintFormat_ = ui::CreateTextFormat(14.0f, DWRITE_FONT_WEIGHT_NORMAL);
+        searchDetailFormat_ = ui::CreateTextFormat(11.5f, DWRITE_FONT_WEIGHT_NORMAL);
+        searchHeadingFormat_ = ui::CreateTextFormat(11.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+        fileBadgeFormat_ = ui::CreateTextFormat(7.0f, DWRITE_FONT_WEIGHT_BOLD);
+        if (fileBadgeFormat_) fileBadgeFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
         itemFormat_ = ui::CreateTextFormat(13.5f, DWRITE_FONT_WEIGHT_NORMAL);
         // Grid labels wrap onto a second line before trimming, like the
         // Windows Start menu, instead of cutting every long name short.
@@ -983,6 +919,8 @@ void Launcher::Show(Mode mode, const RECT& icon, DockEdge edge)
         pinGlyphFormat_ = ui::CreateTextFormat(10.0f, DWRITE_FONT_WEIGHT_NORMAL,
                                                false, ui::IconFont());
         groupFormat_ = ui::CreateTextFormat(13.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+        countFormat_ = ui::CreateTextFormat(12.5f, DWRITE_FONT_WEIGHT_NORMAL);
+        if (countFormat_) countFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
         if (gridFormat_)
         {
             gridFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -1010,16 +948,33 @@ void Launcher::Show(Mode mode, const RECT& icon, DockEdge edge)
         }
     }
 
+}
+
+void Launcher::Show(Mode mode, const RECT& icon, DockEdge edge)
+{
+    PrepareWindow();
+    if (!hwnd_) return;
     mode_ = mode;
     edge_ = edge;
     icon_ = icon;
     dark_ = ui::SystemUsesDarkTheme();
     palette_ = &ui::GetPalette(dark_);
 
-    // The first open enumerates synchronously; later opens show the cached
-    // list immediately and refresh it right after the first frame.
-    const bool refreshLater = !catalog_.Apps().empty() && catalog_.Stale();
-    if (catalog_.Apps().empty())
+    if (applications_.valid() && applications_.wait_for(std::chrono::seconds(0))
+        == std::future_status::ready)
+    {
+        if (catalog_.Stale()) catalog_.Adopt(applications_.get());
+        else applications_.get();
+    }
+    if (mode_ == Mode::Search) bodyH_ = 0.0f;
+    const bool refreshLater = mode_ == Mode::Start
+        && !catalog_.Apps().empty() && catalog_.Stale();
+    if (mode_ == Mode::Search)
+    {
+        WarmApplications();
+        if (applications_.valid()) SetTimer(hwnd_, kAppTimer, 30, nullptr);
+    }
+    else if (catalog_.Apps().empty())
     {
         catalog_.Refresh(true);
     }
@@ -1064,6 +1019,15 @@ void Launcher::Hide()
     hiddenAt_ = GetTickCount64();
     KillTimer(hwnd_, kFrameTimer);
     KillTimer(hwnd_, kCaretTimer);
+    KillTimer(hwnd_, kAppTimer);
+    KillTimer(hwnd_, kIconTimer);
+    KillTimer(hwnd_, kWebTimer);
+    ++webGeneration_;
+    webRows_.clear();
+    labels_.clear();
+    search_.Request(nullptr, {});
+    files_.clear();
+    backdrop_.Update(hwnd_, false, false, {}, 0);
     ShowWindow(hwnd_, SW_HIDE);
     query_.clear();
     hover_ = Hit{};
@@ -1076,9 +1040,198 @@ void Launcher::Hide()
 
 // --- results -------------------------------------------------------------------
 
+// Search opens from a warm list of plain metadata. Shell interfaces stay
+// in their original apartment. The Start grid acquires artwork on demand.
+void Launcher::WarmApplications()
+{
+    if (applications_.valid() || !catalog_.Stale()) return;
+    std::packaged_task<std::vector<AppCatalog::App>()> job([] {
+        std::vector<AppCatalog::App> apps;
+        if (SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)))
+        {
+            {
+                AppCatalog catalog;
+                catalog.Refresh(true);
+                apps = std::move(catalog.Apps());
+                for (auto& app : apps) app.item.Reset();
+            }
+            CoUninitialize();
+        }
+        return apps;
+    });
+    applications_ = job.get_future();
+    std::thread(std::move(job)).detach();
+}
+
+void AppCatalog::Adopt(std::vector<App> apps)
+{
+    if (apps.empty()) return;
+    for (auto& app : apps)
+    {
+        auto previous = std::find_if(apps_.begin(), apps_.end(), [&](const App& old) {
+            return old.parsingName == app.parsingName && old.iconLoaded;
+        });
+        if (previous != apps_.end())
+        {
+            app.icon = previous->icon;
+            app.iconLoaded = true;
+            app.tile = previous->tile;
+            app.lightGlyph = previous->lightGlyph;
+            app.coloredPlate = previous->coloredPlate;
+            app.plateColor = previous->plateColor;
+            app.crop = previous->crop;
+        }
+    }
+    apps_ = std::move(apps);
+    refreshedAt_ = GetTickCount64();
+}
+
+// Delay Shell icon extraction until typing pauses. Pass only the resulting
+// owned GDI bitmaps back to the UI, never a worker's Shell interfaces.
+void Launcher::LoadSearchIcons()
+{
+    if (artwork_.valid() && artwork_.wait_for(std::chrono::seconds(0))
+        != std::future_status::ready) return;
+    KillTimer(hwnd_, kIconTimer);
+    if (mode_ != Mode::Search || !visible_) return;
+    auto& apps = catalog_.Apps();
+    if (artwork_.valid())
+    {
+        for (auto& [name, bitmap] : artwork_.get())
+        {
+            auto it = std::find_if(apps.begin(), apps.end(), [&](const auto& app) {
+                return app.parsingName == name;
+            });
+            if (it == apps.end() || it->iconLoaded) continue;
+            it->iconLoaded = true;
+            catalog_.DecodeIcon(*it, bitmap.get());
+        }
+        Render();
+    }
+
+    std::vector<std::wstring> names;
+    for (int i : results_)
+    {
+        if (!apps[i].iconLoaded) names.push_back(apps[i].parsingName);
+    }
+    if (names.empty()) return;
+    std::packaged_task<std::vector<Artwork>()> job([names = std::move(names)] {
+        std::vector<Artwork> result;
+        if (SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)))
+        {
+            for (const auto& name : names)
+            {
+                const auto parsing = L"shell:AppsFolder\\" + name;
+                ComPtr<IShellItemImageFactory> factory;
+                HBITMAP bitmap = nullptr;
+                if (SUCCEEDED(SHCreateItemFromParsingName(
+                        parsing.c_str(), nullptr, IID_PPV_ARGS(&factory))))
+                {
+                    factory->GetImage(SIZE{128, 128}, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK,
+                                      &bitmap);
+                }
+                result.emplace_back(name, Artwork::second_type(bitmap, DeleteObject));
+            }
+            CoUninitialize();
+        }
+        return result;
+    });
+    artwork_ = job.get_future();
+    std::thread(std::move(job)).detach();
+    SetTimer(hwnd_, kIconTimer, 30, nullptr);
+}
+
+void Launcher::PollWeb()
+{
+    if (mode_ != Mode::Search || !visible_ || webRows_.empty() || !options_.suggestions)
+    {
+        KillTimer(hwnd_, kWebTimer);
+        return;
+    }
+    if (menuOpen_ || pressed_.target != Target::None || GetTickCount64() < webDue_) return;
+    if (suggestions_.valid())
+    {
+        if (suggestions_.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+        {
+            SetTimer(hwnd_, kWebTimer, 45, nullptr);
+            return;
+        }
+        auto labels = suggestions_.get();
+        if (fetching_ == webGeneration_)
+        {
+            KillTimer(hwnd_, kWebTimer);
+            if (labels.empty()) return;
+            const int file = FileAt(selected_);
+            webRows_.insert(webRows_.end(), labels.begin(), labels.end());
+            if (file >= 0) selected_ = FileRow(file);
+            Place();
+            if (scroll_ > 0) Scroll(kSearchAppH * labels.size());
+            else if (file >= 0) EnsureSelectionVisible();
+            Render();
+            return;
+        }
+    }
+    // Keep at most one network operation in flight. The job owns only
+    // copies of its arguments, so closing the panel never waits for I/O.
+    fetching_ = webGeneration_;
+    std::packaged_task<std::vector<std::wstring>()> job(
+        [engine = options_.engine, text = query_] { return web::Suggest(engine, text); });
+    suggestions_ = job.get_future();
+    std::thread(std::move(job)).detach();
+    SetTimer(hwnd_, kWebTimer, 45, nullptr);
+}
+
+void Launcher::ApplyFiles()
+{
+    if (!visible_ || mode_ != Mode::Search || menuOpen_ || pressed_.target != Target::None)
+        return;
+    std::vector<FileSearch::Hit> next;
+    bool partial = false;
+    if (!search_.Take(next, partial)) return;
+    // Keep the best match first. Each following section starts at the
+    // highest-ranked remaining hit, with relevance order inside the group.
+    for (auto first = next.begin(); first != next.end();)
+    {
+        const auto kind = KindOf(*first);
+        first = std::stable_partition(first + 1, next.end(),
+            [kind](const auto& hit) { return KindOf(hit) == kind; });
+    }
+    if (!searching_ && indexing_ == partial && next.size() == files_.size()
+        && std::equal(next.begin(), next.end(), files_.begin(), [](auto& a, auto& b) {
+            return a.directory == b.directory && a.path == b.path;
+        })) return;
+
+    const int file = FileAt(selected_);
+    const int suggestion = WebAt(selected_) ? selected_ - WebStart() : -1;
+    int matched = -1;
+    if (file >= 0)
+    {
+        const auto it = std::find_if(next.begin(), next.end(),
+            [&](auto& hit) { return files_[file].path == hit.path; });
+        if (it != next.end()) matched = static_cast<int>(it - next.begin());
+    }
+    searching_ = false;
+    indexing_ = partial;
+    files_ = std::move(next);
+    if (file >= 0) selected_ = matched < 0 ? 0 : FileRow(matched);
+    else if (suggestion > 0) selected_ = WebStart() + suggestion;
+    PrepareFileLabels();
+    Place();
+    Scroll(0.0f);
+    Render();
+}
+
 void Launcher::UpdateResults()
 {
     results_.clear();
+    files_.clear();
+    labels_.clear();
+    KillTimer(hwnd_, kWebTimer);
+    ++webGeneration_;
+    webRows_.clear();
+    searching_ = false;
+    indexing_ = false;
+    search_.Request(nullptr, {});
     // Search results preselect the best match; the grid starts unselected
     // until the keyboard or pointer picks an app.
     selected_ = GridMode() ? -1 : 0;
@@ -1102,6 +1255,22 @@ void Launcher::UpdateResults()
     if (q.empty())
     {
         return;
+    }
+
+    if (mode_ == Mode::Search)
+    {
+        if (options_.web && web::CanSuggest(query_))
+        {
+            webRows_.push_back(query_);
+            if (options_.suggestions)
+            {
+                webDue_ = GetTickCount64() + 260;
+                SetTimer(hwnd_, kWebTimer, 260, nullptr);
+            }
+        }
+        searching_ = std::any_of(options_.types.begin(), options_.types.end(), [](bool b) { return b; });
+        if (searching_) search_.Request(hwnd_, q, options_.types);
+        if (!options_.apps) return;
     }
 
     auto isSeparator = [](wchar_t c)
@@ -1174,7 +1343,10 @@ void Launcher::UpdateResults()
     for (const auto& entry : scored)
     {
         results_.push_back(entry.second);
+        if (mode_ == Mode::Search && results_.size() == 5) break;
     }
+    if (mode_ == Mode::Search && !results_.empty())
+        SetTimer(hwnd_, kIconTimer, 80, nullptr);
 }
 
 // --- layout --------------------------------------------------------------------
@@ -1188,17 +1360,37 @@ void Launcher::ComputeLayout()
         return;
     }
 
-
     bodyW_ = kSearchWidth;
-    const float fieldBlock = 10.0f + kSearchFieldH + 10.0f;
-    if (query_.empty())
+    searchRows_.clear();
+    float y = 0.0f;
+    for (size_t i = 0; i < results_.size(); ++i)
     {
-        bodyH_ = fieldBlock;
-        return;
+        searchRows_.push_back({y, y + kSearchAppH, nullptr});
+        y += kSearchAppH;
     }
-    const int rows = results_.empty()
-        ? 1 : (std::min)(kSearchRows, static_cast<int>(results_.size()));
-    bodyH_ = 10.0f + kSearchFieldH + 1.0f + 8.0f + rows * kRowH + 8.0f;
+    const size_t featured = FeaturedFile() ? 1 : 0;
+    if (featured)
+    {
+        searchRows_.push_back({y, y + kRowH, nullptr});
+        y += kRowH;
+    }
+    for (size_t i = 0; i < webRows_.size(); ++i)
+    {
+        if (!i) y += kSearchHeadingH;
+        searchRows_.push_back({y, y + kSearchAppH, i == 0 ? L"网页搜索" : nullptr});
+        y += kSearchAppH;
+    }
+    for (size_t i = featured; i < files_.size(); ++i)
+    {
+        const auto kind = KindOf(files_[i]);
+        const bool first = i == featured || KindOf(files_[i - 1]) != kind;
+        if (first) y += kSearchHeadingH;
+        searchRows_.push_back({y, y + kRowH, first ? GroupTitle(kind) : nullptr});
+        y += kRowH;
+    }
+    if (query_.empty()) bodyH_ = kSearchBarH;
+    else if (!searching_ || bodyH_ <= kSearchBarH)
+        bodyH_ = kSearchBarH + 2 * kSearchInset + ContentHeight();
 }
 
 void Launcher::Place()
@@ -1207,7 +1399,8 @@ void Launcher::Place()
     MONITORINFO info{};
     info.cbSize = sizeof(info);
     GetMonitorInfoW(monitor, &info);
-    const RECT bounds = info.rcMonitor;
+    const bool search = mode_ == Mode::Search;
+    const RECT bounds = search ? info.rcWork : info.rcMonitor;
 
     const float newScale = static_cast<float>(ui::MonitorDpi(monitor)) / 96.0f;
     if (std::abs(newScale - scale_) > 0.001f)
@@ -1221,15 +1414,34 @@ void Launcher::Place()
 
     ComputeLayout();
 
-    // Keep the Start panel on screen on small displays.
     const float edgeRoom = 8.0f * s;
-    const bool vertical = edge_ == DockEdge::Left || edge_ == DockEdge::Right;
-    const float available = vertical
-        ? static_cast<float>(bounds.bottom - bounds.top) - 2.0f * edgeRoom
-        : static_cast<float>(bounds.bottom - bounds.top)
-            - static_cast<float>(icon_.bottom - icon_.top)
-            - (kTipGap + kTailLength) * s - 2.0f * edgeRoom;
-    bodyH_ = (std::min)(bodyH_, (std::max)(160.0f, available / s));
+    float left = 0.0f, top = 0.0f;
+    if (search)
+    {
+        // Anchor the input itself so changing result counts never move the caret.
+        top = (bounds.top + bounds.bottom - kSearchBarH * s) * 0.5f;
+        const float bottom = edge_ == DockEdge::Bottom
+            ? static_cast<float>((std::min)(bounds.bottom, icon_.top)) : bounds.bottom;
+        const float room = (std::min)(kSearchMaxH, (bottom - top - edgeRoom) / s);
+        if (bodyH_ > room && !searchRows_.empty())
+        {
+            // End on a complete row, leaving no orphan group heading.
+            bodyH_ = kSearchBarH + searchRows_.front().bottom + 2 * kSearchInset;
+            for (const auto& row : searchRows_)
+            {
+                const float height = kSearchBarH + row.bottom + 2 * kSearchInset;
+                if (height > room) break;
+                bodyH_ = height;
+            }
+        }
+    }
+    else
+    {
+        float available = bounds.bottom - bounds.top - 2.0f * edgeRoom;
+        if (edge_ == DockEdge::Top || edge_ == DockEdge::Bottom)
+            available -= icon_.bottom - icon_.top + (kTipGap + kTailLength) * s;
+        bodyH_ = (std::min)(bodyH_, (std::max)(160.0f, available / s));
+    }
     const float availableW = static_cast<float>(bounds.right - bounds.left)
         - 2.0f * edgeRoom;
     bodyW_ = (std::min)(bodyW_, (std::max)(240.0f, availableW / s));
@@ -1241,9 +1453,12 @@ void Launcher::Place()
     const float gap = kTipGap * s;
     const float tail = kTailLength * s;
 
-    float left = 0.0f, top = 0.0f;
     D2D1_POINT_2F tip{};
-    switch (edge_)
+    if (search)
+    {
+        left = (bounds.left + bounds.right - bw) * 0.5f;
+    }
+    else switch (edge_)
     {
     case DockEdge::Top:
         tip = D2D1::Point2F(cx, icon_.bottom + gap);
@@ -1296,7 +1511,7 @@ D2D1_RECT_F Launcher::ContentRect() const
         return D2D1::RectF(0.0f, kPad + kStartFieldH + 10.0f, bodyW_,
                            bodyH_ - kFooterH);
     }
-    return D2D1::RectF(0.0f, 10.0f + kSearchFieldH + 1.0f, bodyW_, bodyH_);
+    return D2D1::RectF(0.0f, kSearchBarH + kSearchInset, bodyW_, bodyH_ - kSearchInset);
 }
 
 D2D1_RECT_F Launcher::ItemRect(int index) const
@@ -1305,6 +1520,11 @@ D2D1_RECT_F Launcher::ItemRect(int index) const
     {
         return index >= 0 && index < static_cast<int>(cells_.size())
             ? cells_[static_cast<size_t>(index)].rect : D2D1::RectF(0, 0, 0, 0);
+    }
+    if (mode_ == Mode::Search)
+    {
+        const auto& row = searchRows_[index];
+        return D2D1::RectF(10.0f, row.top, bodyW_ - 10.0f, row.bottom);
     }
     const float y = 8.0f + index * kRowH;
     return D2D1::RectF(10.0f, y, bodyW_ - 10.0f, y + kRowH);
@@ -1316,12 +1536,21 @@ float Launcher::ContentHeight() const
     {
         return gridHeight_;
     }
-    return 8.0f + static_cast<int>(results_.size()) * kRowH + 8.0f;
+    if (mode_ == Mode::Search)
+        return searchRows_.empty() ? kRowH : searchRows_.back().bottom;
+    return 8.0f + VisibleCount() * kRowH + 8.0f;
 }
 
 int Launcher::VisibleCount() const
 {
-    return static_cast<int>(GridMode() ? cells_.size() : results_.size());
+    return static_cast<int>(GridMode() ? cells_.size() : FileOffset() + files_.size());
+}
+
+int Launcher::FileAt(int index) const
+{
+    if (mode_ != Mode::Search || index < 0 || index >= VisibleCount() || WebAt(index)) return -1;
+    if (index == 0 && FeaturedFile()) return 0;
+    return index < FileOffset() ? -1 : index - FileOffset();
 }
 
 int Launcher::AppAt(int index) const
@@ -1330,11 +1559,11 @@ int Launcher::AppAt(int index) const
     {
         return -1;
     }
-    return GridMode() ? cells_[static_cast<size_t>(index)].app
-                      : results_[static_cast<size_t>(index)];
+    if (GridMode()) return cells_[index].app;
+    return index < static_cast<int>(results_.size()) ? results_[index] : -1;
 }
 
-// --- pinned row + smart groups ------------------------------------------------
+// --- pinned row + program folders ------------------------------------------------
 
 std::vector<int> Launcher::PinnedApps() const
 {
@@ -1463,13 +1692,13 @@ void Launcher::ToggleHidden(int app)
 void Launcher::ToggleGroup(int section, bool fromSticky)
 {
     if (section < 0 || section >= static_cast<int>(sections_.size())
-        || sections_[static_cast<size_t>(section)].group < 0)
+        || sections_[static_cast<size_t>(section)].groupKey.empty())
     {
         return;
     }
     const Section target = sections_[static_cast<size_t>(section)];
-    const size_t group = static_cast<size_t>(target.group);
-    expanded_[group] = !expanded_[group];
+    if (target.expanded) expanded_.erase(target.groupKey);
+    else expanded_.insert(target.groupKey);
     BuildGrid();
     selected_ = -1;
     if (fromSticky)
@@ -1477,6 +1706,14 @@ void Launcher::ToggleGroup(int section, bool fromSticky)
         // Collapsing from the pinned-to-top header: bring that header back
         // into view instead of leaving the list scrolled past it.
         scroll_ = target.top;
+    }
+    else if (!target.expanded)
+    {
+        // At the bottom of a long folder list, show the first row immediately.
+        const auto view = ContentRect();
+        const float firstRowEnd = target.header.bottom + 4.0f + kCellH;
+        const float reveal = firstRowEnd - (view.bottom - view.top);
+        scroll_ = (std::max)(scroll_, (std::min)(target.top, reveal));
     }
     Scroll(0.0f);
     Render();
@@ -1497,7 +1734,7 @@ int Launcher::StickySection() const
         return -1;
     }
     const Section& section = sections_[static_cast<size_t>(current)];
-    const bool pastHeader = section.group < 0
+    const bool pastHeader = section.groupKey.empty()
         ? scroll_ > section.top + 0.5f
         : scroll_ > section.top + 0.5f && section.expanded;
     return pastHeader ? current : -1;
@@ -1542,40 +1779,19 @@ void Launcher::DrawGroupHeader(const Section& section, const D2D1_RECT_F& rect,
                           1.6f, round.Get());
     }
 
-    // Title and count.
-    float x = rect.left + 30.0f;
-    ComPtr<IDWriteTextLayout> title;
-    if (SUCCEEDED(ui::DirectWrite()->CreateTextLayout(
-            section.title.c_str(), static_cast<UINT32>(section.title.size()),
-            groupFormat_.Get(), 300.0f, rect.bottom - rect.top, &title)))
-    {
-        DWRITE_TEXT_METRICS metrics{};
-        title->GetMetrics(&metrics);
-        brush_->SetColor(p.menuText);
-        target_->DrawTextLayout(D2D1::Point2F(x, rect.top), title.Get(),
-                                brush_.Get());
-        x += metrics.widthIncludingTrailingWhitespace + 8.0f;
-    }
-    const std::wstring count = std::to_wstring(section.count);
-    brush_->SetColor(p.tertiaryText);
-    target_->DrawText(count.c_str(), static_cast<UINT32>(count.size()),
-                      smallFormat_.Get(),
-                      D2D1::RectF(x, rect.top, x + 60.0f, rect.bottom),
+    // Leave the full row available for long folder names and align counts.
+    const float right = rect.right - 14.0f;
+    brush_->SetColor(p.menuText);
+    target_->DrawText(section.title.c_str(), static_cast<UINT32>(section.title.size()),
+                      groupFormat_.Get(),
+                      D2D1::RectF(rect.left + 30.0f, rect.top, right - 50.0f, rect.bottom),
                       brush_.Get());
-
-    // Collapsed groups preview their first apps on the right.
-    if (!section.expanded)
-    {
-        std::vector<AppCatalog::App>& apps = catalog_.Apps();
-        float right = rect.right - 10.0f;
-        for (auto it = section.preview.rbegin(); it != section.preview.rend();
-             ++it)
-        {
-            DrawIcon(apps[static_cast<size_t>(*it)],
-                     D2D1::RectF(right - 22.0f, cy - 11.0f, right, cy + 11.0f));
-            right -= 28.0f;
-        }
-    }
+    const std::wstring count = std::to_wstring(section.count);
+    brush_->SetColor(p.secondaryText);
+    target_->DrawText(count.c_str(), static_cast<UINT32>(count.size()),
+                      countFormat_.Get(),
+                      D2D1::RectF(right - 44.0f, rect.top, right, rect.bottom),
+                      brush_.Get());
 }
 
 void Launcher::BuildGrid()
@@ -1644,47 +1860,45 @@ void Launcher::BuildGrid()
     pinnedArea_ = D2D1::RectF(0.0f, pinnedTop, bodyW_, y);
     y += 10.0f;
 
-    // --- smart groups, then "Hidden"; all collapsed until clicked -------------
-    for (int group = 0; group <= kHiddenGroup; ++group)
+    // Group the sorted catalog once. Hidden apps stay out of their folders.
+    std::map<std::wstring, std::vector<int>, decltype(&MenuNameLess)> folders(&MenuNameLess);
+    std::vector<int> ungrouped;
+    std::vector<int> hidden;
+    for (size_t i = 0; i < apps.size(); ++i)
     {
-        std::vector<int> members;
-        for (size_t i = 0; i < apps.size(); ++i)
-        {
-            const int index = static_cast<int>(i);
-            const bool hidden = IsHidden(index);
-            const int category = apps[i].category < 0 ? AppCatalog::Other
-                                                      : apps[i].category;
-            if (group == kHiddenGroup ? hidden : (!hidden && category == group))
-            {
-                members.push_back(index);
-            }
-        }
-        if (members.empty())
-        {
-            continue;
-        }
+        const int index = static_cast<int>(i);
+        if (IsHidden(index)) hidden.push_back(index);
+        else if (apps[i].folder.empty()) ungrouped.push_back(index);
+        else folders[apps[i].folder].push_back(index);
+    }
+
+    auto addGroup = [&](const std::wstring& key, const std::wstring& title,
+                        const std::vector<int>& members)
+    {
+        if (members.empty()) return;
 
         Section section;
-        section.title = group == kHiddenGroup
-            ? T(L"已隐藏") : T(AppCatalog::CategoryTitle(group));
+        section.title = title;
         section.top = y;
-        section.group = group;
-        section.expanded = expanded_[static_cast<size_t>(group)];
+        section.groupKey = key;
+        section.expanded = expanded_.contains(key);
         section.count = static_cast<int>(members.size());
         section.header = D2D1::RectF(kPad, y, bodyW_ - kPad, y + kGroupHeaderH);
-        for (size_t k = 0; k < members.size() && k < 6; ++k)
-        {
-            section.preview.push_back(members[k]);
-        }
         sections_.push_back(std::move(section));
 
         y += kGroupHeaderH + 4.0f;
-        if (expanded_[static_cast<size_t>(group)])
+        if (sections_.back().expanded)
         {
             addCells(members, false);
             y += 8.0f;
         }
+    };
+    for (const auto& [name, members] : folders)
+    {
+        addGroup(L"folder:" + name, name, members);
     }
+    addGroup(L"ungrouped", T(L"未分组"), ungrouped);
+    addGroup(L"hidden", T(L"已隐藏"), hidden);
 
     gridHeight_ = y + 8.0f;
 }
@@ -1806,7 +2020,13 @@ void Launcher::EnsureSelectionVisible()
     const D2D1_RECT_F content = ContentRect();
     const float viewH = content.bottom - content.top;
     const D2D1_RECT_F item = ItemRect(selected_);
-    if (item.top - 4.0f < scroll_)
+    if (mode_ == Mode::Search)
+    {
+        const float top = item.top - (searchRows_[selected_].heading ? kSearchHeadingH : 0.0f);
+        if (top < scroll_) scroll_ = top;
+        else if (item.bottom > scroll_ + viewH) scroll_ = item.bottom - viewH;
+    }
+    else if (item.top - 4.0f < scroll_)
     {
         scroll_ = (std::max)(0.0f, item.top - (GridMode() ? kGridTitleH : 8.0f));
     }
@@ -1901,9 +2121,23 @@ void Launcher::Render()
 
     ui::FillSoftShadow(target_.Get(), brush_.Get(), body_, kRadius, 18.0f,
                        6.0f, p.dark ? 0.60f : 0.26f);
-    ComPtr<ID2D1PathGeometry> bubble =
-        BubbleGeometry(body_, kRadius, edge_, tip_, kTailHalf);
-    if (bubble)
+    if (mode_ == Mode::Search)
+    {
+        const auto panel = D2D1::RoundedRect(body_, kRadius, kRadius);
+        if (alpha_ && (!host_ || host_->LauncherGlass()))
+        {
+            backdrop_.Update(hwnd_, true, true,
+                D2D1::RectF(body_.left * scale_, body_.top * scale_,
+                            body_.right * scale_, body_.bottom * scale_), kRadius * scale_);
+        }
+        const auto tint = dark_ ? D2D1::ColorF(0.10f, 0.105f, 0.14f, 0.73f)
+                                : D2D1::ColorF(0.98f, 0.98f, 1.0f, 0.72f);
+        brush_->SetColor(backdrop_.Active() ? tint : p.menuBg);
+        target_->FillRoundedRectangle(panel, brush_.Get());
+        brush_->SetColor(dark_ ? D2D1::ColorF(1, 1, 1, 0.24f) : p.menuBorder);
+        target_->DrawRoundedRectangle(panel, brush_.Get(), 1.0f / scale_);
+    }
+    else if (auto bubble = BubbleGeometry(body_, kRadius, edge_, tip_, kTailHalf))
     {
         brush_->SetColor(p.menuBg);
         target_->FillGeometry(bubble.Get(), brush_.Get());
@@ -1920,11 +2154,10 @@ void Launcher::Render()
     {
         if (mode_ == Mode::Search || scroll_ > 0.5f)
         {
+            const float line = mode_ == Mode::Search ? kSearchBarH : content.top;
             brush_->SetColor(p.menuSeparator);
-            target_->FillRectangle(
-                D2D1::RectF(0.0f, content.top - 1.0f / scale_, bodyW_,
-                            content.top),
-                brush_.Get());
+            target_->FillRectangle(D2D1::RectF(0, line - 1.0f / scale_, bodyW_, line),
+                                   brush_.Get());
         }
 
         target_->PushAxisAlignedClip(content, D2D1_ANTIALIAS_MODE_ALIASED);
@@ -1981,9 +2214,8 @@ void Launcher::DrawField()
     if (big)
     {
         field = D2D1::RectF(14.0f, 10.0f, bodyW_ - 14.0f, 10.0f + kSearchFieldH);
-        glyph = D2D1::RectF(field.left + 4.0f, field.top, field.left + 32.0f,
-                            field.bottom);
-        textLeft = field.left + 42.0f;
+        glyph = D2D1::RectF(field.left, field.top, field.left + 24.0f, field.bottom);
+        textLeft = field.left + 32.0f;
     }
     else
     {
@@ -2003,12 +2235,13 @@ void Launcher::DrawField()
                       glyph, brush_.Get());
 
     IDWriteTextFormat* format = big ? bigFieldFormat_.Get() : fieldFormat_.Get();
+    const bool preview = big && selected_ >= 0 && selected_ < VisibleCount();
     const D2D1_RECT_F textArea = D2D1::RectF(textLeft, field.top,
-                                             field.right - 10.0f, field.bottom);
+        field.right - (preview ? 44.0f : 10.0f), field.bottom);
     if (query_.empty())
     {
-        const wchar_t* placeholder = big ? T(L"搜索应用") : T(L"搜索应用");
-        brush_->SetColor(p.tertiaryText);
+        const wchar_t* placeholder = big ? T(L"搜索应用、文件和文件夹") : T(L"搜索应用");
+        brush_->SetColor(big ? WithAlpha(p.menuText, 0.62f) : p.tertiaryText);
         target_->DrawText(placeholder, static_cast<UINT32>(wcslen(placeholder)),
                           format, textArea, brush_.Get());
     }
@@ -2035,6 +2268,32 @@ void Launcher::DrawField()
                                               textArea.top),
                                 layout.Get(), brush_.Get());
         target_->PopAxisAlignedClip();
+    }
+
+    if (preview)
+    {
+        const float center = kSearchBarH * 0.5f;
+        DrawSearchIcon(selected_, D2D1::RectF(field.right - 33, center - 16,
+                                              field.right - 1, center + 16));
+        std::wstring_view name;
+        const int app = AppAt(selected_);
+        if (app >= 0) name = catalog_.Apps()[app].name;
+        else if (WebAt(selected_)) name = webRows_[selected_ - WebStart()];
+        else
+        {
+            name = files_[FileAt(selected_)].path;
+            name.remove_prefix(name.find_last_of(L'\\') + 1);
+        }
+        // The completion is only a hint. It never enters the edit buffer or IME.
+        const float start = textArea.left + textWidth + 10.0f;
+        if (textArea.right - start > 90.0f && !EqualsIgnoreCase(name, query_))
+        {
+            const std::wstring hint = L"—  " + std::wstring(name);
+            brush_->SetColor(WithAlpha(p.menuText, 0.66f));
+            target_->DrawText(hint.data(), static_cast<UINT32>(hint.size()),
+                searchHintFormat_.Get(), D2D1::RectF(start, field.top + 3, textArea.right,
+                                                     field.bottom), brush_.Get());
+        }
     }
 
     // Caret.
@@ -2231,7 +2490,7 @@ void Launcher::DrawGrid()
         {
             continue;
         }
-        if (section.group < 0)
+        if (section.groupKey.empty())
         {
             drawTitle(section.title, section.top);
         }
@@ -2347,7 +2606,7 @@ void Launcher::DrawGrid()
     if (sticky >= 0)
     {
         const Section& section = sections_[static_cast<size_t>(sticky)];
-        const float height = section.group < 0 ? kGridTitleH : kGroupHeaderH + 4.0f;
+        const float height = section.groupKey.empty() ? kGridTitleH : kGroupHeaderH + 4.0f;
         brush_->SetColor(p.menuBg);
         target_->FillRectangle(D2D1::RectF(0.0f, scroll_, bodyW_,
                                            scroll_ + height),
@@ -2356,7 +2615,7 @@ void Launcher::DrawGrid()
         target_->FillRectangle(D2D1::RectF(0.0f, scroll_ + height - 1.0f / scale_,
                                            bodyW_, scroll_ + height),
                                brush_.Get());
-        if (section.group < 0)
+        if (section.groupKey.empty())
         {
             drawTitle(section.title, scroll_);
         }
@@ -2383,23 +2642,240 @@ void Launcher::DrawGrid()
     }
 }
 
+void Launcher::DrawSearchIcon(int index, const D2D1_RECT_F& rect)
+{
+    if (const int app = AppAt(index); app >= 0)
+    {
+        auto& entry = catalog_.Apps()[app];
+        if (entry.icon) DrawIcon(entry, rect);
+        else
+        {
+            brush_->SetColor(palette_->secondaryText);
+            target_->DrawText(L"\uECAA", 1, bigGlyphFormat_.Get(), rect, brush_.Get());
+        }
+        return;
+    }
+
+    // Small vector icons keep the list independent of file I/O, thumbnail
+    // providers and network paths. Draw the preview from the same artwork.
+    if (WebAt(index))
+    {
+        brush_->SetColor(index == selected_ && rect.right - rect.left < 25.0f
+                         ? palette_->onAccent : palette_->accent);
+        target_->DrawText(L"\uE774", 1, bigGlyphFormat_.Get(), rect, brush_.Get());
+        return;
+    }
+    const auto& file = files_[FileAt(index)];
+    const auto kind = KindOf(file);
+    const float unit = (rect.right - rect.left) / 24.0f;
+    auto box = [&](float x, float y, float w, float h) {
+        return D2D1::RectF(rect.left + x * unit, rect.top + y * unit,
+                           rect.left + (x + w) * unit, rect.top + (y + h) * unit);
+    };
+    auto fill = [&](const D2D1_RECT_F& area, float radius, D2D1_COLOR_F color) {
+        brush_->SetColor(color);
+        target_->FillRoundedRectangle(D2D1::RoundedRect(area, radius * unit, radius * unit),
+                                      brush_.Get());
+    };
+    if (kind == FileKind::Folder)
+    {
+        if (auto* icon = ScaledIcon(folderIcon_, static_cast<int>(std::round(24 * unit * scale_))))
+            target_->DrawBitmap(icon, SnapToPixels(rect));
+        else
+        {
+            fill(box(0, 3, 11, 6), 2, D2D1::ColorF(0xf5b835));
+            fill(box(0, 5, 24, 16), 2, D2D1::ColorF(0xe7a629));
+            fill(box(1, 7, 22, 10), 1, D2D1::ColorF(0xfff9e4));
+            fill(box(0, 8, 24, 13), 2, D2D1::ColorF(0xffd15a));
+        }
+        return;
+    }
+
+    auto color = D2D1::ColorF(0x54699b);
+    switch (kind)
+    {
+    case FileKind::Pdf: color = D2D1::ColorF(0xd93b46); break;
+    case FileKind::Document: color = D2D1::ColorF(0x2166d2); break;
+    case FileKind::Image: color = D2D1::ColorF(0x14846c); break;
+    case FileKind::Media: color = D2D1::ColorF(0x9245bd); break;
+    case FileKind::Archive: color = D2D1::ColorF(0xb96515); break;
+    default: break;
+    }
+    fill(box(3, 0, 18, 24), 2.2f, D2D1::ColorF(0xbec7d4));
+    fill(box(3.6f, 0.6f, 16.8f, 22.8f), 1.8f, D2D1::ColorF(0xfbfcff));
+    fill(box(6, 4, 11, 1.3f), 0.5f, D2D1::ColorF(0xa0acbf));
+    fill(box(6, 7, 8, 1.3f), 0.5f, D2D1::ColorF(0xa0acbf));
+    const auto badge = box(1, 11, 22, 10);
+    fill(badge, 2, color);
+    auto ext = Extension(file);
+    if (ext.empty() || ext.size() > 4) ext = L"•••";
+    wchar_t label[5]{};
+    std::copy(ext.begin(), ext.end(), label);
+    CharUpperBuffW(label, static_cast<DWORD>(ext.size()));
+    brush_->SetColor(D2D1::ColorF(0xffffff));
+    target_->DrawText(label, static_cast<UINT32>(ext.size()), fileBadgeFormat_.Get(),
+                      badge, brush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+}
+
+void Launcher::PrepareFileLabels()
+{
+    labels_.clear();
+    labels_.reserve(files_.size());
+    for (const auto& hit : files_)
+    {
+        const std::wstring_view path(hit.path);
+        const auto slash = path.find_last_of(L'\\');
+        const auto name = path.substr(slash + 1);
+        const auto parent = path.substr(0, slash == 2 ? 3 : slash);
+        // Find the shortest parent suffix that identifies this name among
+        // its siblings. Compare whole components, including the drive.
+        size_t start = parent.find_last_of(L'\\') + 1;
+        if (parent.size() == 3) start = 0;
+        bool duplicate = false;
+        for (const auto& other : files_)
+        {
+            if (&hit == &other) continue;
+            const std::wstring_view candidate(other.path);
+            const auto last = candidate.find_last_of(L'\\');
+            if (!EqualsIgnoreCase(name, candidate.substr(last + 1))) continue;
+            duplicate = true;
+            auto otherParent = candidate.substr(0, last == 2 ? 3 : last);
+            while (start > 0)
+            {
+                const auto tail = parent.substr(start);
+                if (tail.size() > otherParent.size()) break;
+                const auto offset = otherParent.size() - tail.size();
+                if ((offset && otherParent[offset - 1] != L'\\')
+                    || !EqualsIgnoreCase(tail, otherParent.substr(offset))) break;
+                start = start < 2 ? 0 : parent.rfind(L'\\', start - 2) + 1;
+            }
+        }
+        FileLabel label{std::wstring(name), std::wstring(parent)};
+        if (duplicate)
+        {
+            const auto suffix = parent.substr(start);
+            label.title += L"   ·   ";
+            if (suffix.size() > 42 && suffix.find(L'\\') != suffix.npos)
+                label.title += std::wstring(suffix.substr(0, suffix.find(L'\\'))) + L"\\…\\"
+                    + std::wstring(suffix.substr(suffix.find_last_of(L'\\') + 1));
+            else label.title += suffix;
+        }
+        // Retain the drive and leaf directories. The DirectWrite trimmer
+        // handles the last few pixels on exceptionally narrow displays.
+        const auto budget = static_cast<size_t>((std::max)(18.0f, (bodyW_ - 95.0f) / 7.5f));
+        if (parent.size() > budget)
+        {
+            auto cut = parent.find(L'\\', parent.size() - budget + 6);
+            if (cut == parent.npos || parent.size() - cut < 14)
+                cut = parent.size() - budget + 6;
+            if (IS_LOW_SURROGATE(parent[cut])) ++cut;
+            label.parent = std::wstring(parent.substr(0, 3)) + L"…" + std::wstring(parent.substr(cut));
+        }
+        labels_.push_back(std::move(label));
+    }
+}
+
+void Launcher::DrawFile(int index, const D2D1_RECT_F& row, bool selected)
+{
+    const auto& p = *palette_;
+    const auto& name = labels_[index].title;
+    const auto& parent = labels_[index].parent;
+    const float left = row.left + 44.0f;
+    const float right = row.right - 12.0f;
+    brush_->SetColor(selected ? p.onAccent : p.menuText);
+    target_->DrawText(name.data(), static_cast<UINT32>(name.size()), itemFormat_.Get(),
+        D2D1::RectF(left, row.top + 3, right, row.top + 23), brush_.Get());
+    brush_->SetColor(WithAlpha(selected ? p.onAccent : p.menuText, selected ? 0.88f : 0.68f));
+    target_->DrawText(parent.data(), static_cast<UINT32>(parent.size()), searchDetailFormat_.Get(),
+        D2D1::RectF(left, row.top + 22, right, row.bottom - 3), brush_.Get());
+}
+
+void Launcher::DrawSearchList(float viewH)
+{
+    const auto& p = *palette_;
+    const float hairline = 1.0f / scale_;
+    for (int i = 0; i < VisibleCount(); ++i)
+    {
+        const auto row = ItemRect(i);
+        const auto heading = searchRows_[i].heading;
+        if (row.bottom < scroll_ || row.top - (heading ? kSearchHeadingH : 0) > scroll_ + viewH)
+            continue;
+        if (heading)
+        {
+            const float y = row.top - kSearchHeadingH;
+            if (i != 0)
+            {
+                brush_->SetColor(p.menuSeparator);
+                target_->FillRectangle(D2D1::RectF(18, y + 3, bodyW_ - 18, y + 3 + hairline),
+                                       brush_.Get());
+            }
+            std::wstring label = T(heading);
+            if (WebAt(i)) label += std::wstring(L"  ·  ") + T(web::Name(options_.engine));
+            brush_->SetColor(WithAlpha(p.menuText, 0.72f));
+            target_->DrawText(label.c_str(), static_cast<UINT32>(label.size()), searchHeadingFormat_.Get(),
+                              D2D1::RectF(19, y + 3, bodyW_ - 19, row.top), brush_.Get());
+        }
+        if (row.top >= scroll_ + viewH) continue;
+        const bool selected = i == selected_;
+        const bool compact = FileAt(i) < 0;
+        if (selected)
+        {
+            brush_->SetColor(dark_ ? D2D1::ColorF(0x1478de, 0.96f)
+                                    : D2D1::ColorF(0x0867cf, 0.95f));
+            target_->FillRoundedRectangle(D2D1::RoundedRect(Inset(row, 0, 1), 6, 6), brush_.Get());
+        }
+        else if (!compact && !heading && i - 1 != selected_)
+        {
+            brush_->SetColor(WithAlpha(p.menuText, 0.09f));
+            target_->FillRectangle(D2D1::RectF(row.left + 44, row.top, row.right - 10,
+                                              row.top + hairline), brush_.Get());
+        }
+        const float half = compact ? 9.5f : 12.0f;
+        const float x = row.left + (compact ? 19.0f : 22.0f);
+        const float y = (row.top + row.bottom) * 0.5f;
+        DrawSearchIcon(i, D2D1::RectF(x - half, y - half, x + half, y + half));
+        if (compact)
+        {
+            const auto& name = WebAt(i) ? webRows_[i - WebStart()] : catalog_.Apps()[results_[i]].name;
+            if (WebAt(i))
+            {
+                brush_->SetColor(WithAlpha(selected ? p.onAccent : p.menuText, 0.68f));
+                target_->DrawText(L"↗", 1, itemFormat_.Get(),
+                    D2D1::RectF(row.right - 26, row.top, row.right - 5, row.bottom), brush_.Get());
+            }
+            brush_->SetColor(selected ? p.onAccent : p.menuText);
+            target_->DrawText(name.data(), static_cast<UINT32>(name.size()), itemFormat_.Get(),
+                D2D1::RectF(row.left + 37, row.top, row.right - 35, row.bottom), brush_.Get());
+        }
+        else DrawFile(FileAt(i), row, selected);
+    }
+}
+
 void Launcher::DrawList()
 {
     const ui::Palette& p = *palette_;
     const D2D1_RECT_F content = ContentRect();
     const float viewH = content.bottom - content.top;
 
-    if (results_.empty())
+    if (VisibleCount() == 0)
     {
-        const wchar_t* text = T(L"没有找到应用");
+        const wchar_t* text = mode_ == Mode::Start ? T(L"没有找到应用")
+            : searching_ || applications_.valid() ? T(L"正在搜索…")
+            : indexing_ ? T(L"正在建立文件索引，结果会自动更新") : T(L"没有找到匹配项");
         brush_->SetColor(p.secondaryText);
+        const float y = mode_ == Mode::Search ? 0.0f : 8.0f;
         target_->DrawText(text, static_cast<UINT32>(wcslen(text)),
                           itemFormat_.Get(),
-                          D2D1::RectF(24.0f, 8.0f, bodyW_ - 24.0f, 8.0f + kRowH),
+                          D2D1::RectF(24.0f, y, bodyW_ - 24.0f, y + kRowH),
                           brush_.Get());
         return;
     }
 
+    if (mode_ == Mode::Search)
+    {
+        DrawSearchList(viewH);
+        return;
+    }
     std::vector<AppCatalog::App>& apps = catalog_.Apps();
     for (int i = 0; i < VisibleCount(); ++i)
     {
@@ -2408,7 +2884,6 @@ void Launcher::DrawList()
         {
             continue;
         }
-        AppCatalog::App& app = apps[static_cast<size_t>(results_[i])];
         const bool selected = i == selected_;
         if (selected)
         {
@@ -2418,9 +2893,9 @@ void Launcher::DrawList()
                 brush_.Get());
         }
 
+        auto& app = apps[results_[i]];
         const float cy = (row.top + row.bottom) * 0.5f;
-        DrawIcon(app, D2D1::RectF(row.left + 10.0f, cy - 14.0f,
-                                  row.left + 38.0f, cy + 14.0f));
+        DrawIcon(app, D2D1::RectF(row.left + 10, cy - 14, row.left + 38, cy + 14));
         brush_->SetColor(selected ? p.onAccent : p.menuText);
         target_->DrawText(app.name.c_str(), static_cast<UINT32>(app.name.size()),
                           itemFormat_.Get(),
@@ -2431,7 +2906,7 @@ void Launcher::DrawList()
         if (selected)
         {
             const wchar_t* hint = T(L"打开");
-            brush_->SetColor(WithAlpha(p.onAccent, 0.8f));
+            brush_->SetColor(selected ? WithAlpha(p.onAccent, 0.9f) : p.secondaryText);
             ComPtr<IDWriteTextLayout> layout;
             if (SUCCEEDED(ui::DirectWrite()->CreateTextLayout(
                     hint, static_cast<UINT32>(wcslen(hint)), smallFormat_.Get(),
@@ -2590,14 +3065,14 @@ Launcher::Hit Launcher::HitTest(float x, float y) const
         if (GridMode())
         {
             const int sticky = StickySection();
-            if (sticky >= 0 && sections_[static_cast<size_t>(sticky)].group >= 0
+            if (sticky >= 0 && !sections_[static_cast<size_t>(sticky)].groupKey.empty()
                 && cy < scroll_ + kGroupHeaderH)
             {
                 return Hit{Target::GroupHeader, sticky};
             }
             for (size_t i = 0; i < sections_.size(); ++i)
             {
-                if (sections_[i].group >= 0
+                if (!sections_[i].groupKey.empty()
                     && Contains(sections_[i].header, bx, cy))
                 {
                     return Hit{Target::GroupHeader, static_cast<int>(i)};
@@ -2694,7 +3169,21 @@ void Launcher::LaunchSelected(bool elevated)
     {
         return;
     }
+    if (WebAt(selected_))
+    {
+        const auto url = web::Url(options_.engine, webRows_[selected_ - WebStart()]);
+        Hide();
+        ShellOpen(url.c_str());
+        return;
+    }
     const int index = AppAt(selected_);
+    if (index < 0 && mode_ == Mode::Search)
+    {
+        const auto path = files_[FileAt(selected_)].path;
+        Hide();
+        ShellOpen(path.c_str());
+        return;
+    }
     if (index < 0)
     {
         return;
@@ -2713,7 +3202,54 @@ void Launcher::ShowItemMenu(int index, POINT screen)
     selected_ = index;
     Render();
 
+    if (WebAt(index))
+    {
+        menuOpen_ = true;
+        const auto command = ui::TrackMenu(hwnd_, {ui::MenuItem::Command(1, T(L"网页搜索"))}, screen);
+        menuOpen_ = false;
+        if (command == 1) LaunchSelected();
+        else ApplyFiles();
+        return;
+    }
     const int appIndex = AppAt(index);
+    if (appIndex < 0 && mode_ == Mode::Search)
+    {
+        const auto path = files_[FileAt(index)].path;
+        std::vector<ui::MenuItem> menu;
+        menu.push_back(ui::MenuItem::Command(1, T(L"打开")));
+        menu.push_back(ui::MenuItem::Command(2, T(L"打开所在文件夹")));
+        menu.push_back(ui::MenuItem::Command(3, T(L"复制完整路径")));
+        menuOpen_ = true;
+        const UINT action = ui::TrackMenu(hwnd_, menu, screen);
+        menuOpen_ = false;
+        if (action == 1 || action == 2)
+        {
+            Hide();
+            if (action == 2) AppLauncher::RevealInExplorer(path);
+            else ShellOpen(path.c_str());
+        }
+        else
+        {
+            if (action == 3 && OpenClipboard(hwnd_))
+            {
+                const auto bytes = (path.size() + 1) * sizeof(wchar_t);
+                HGLOBAL data = GlobalAlloc(GMEM_MOVEABLE, bytes);
+                if (data)
+                {
+                    if (auto dst = GlobalLock(data))
+                    {
+                        std::memcpy(dst, path.c_str(), bytes);
+                        GlobalUnlock(data);
+                        if (EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, data)) data = nullptr;
+                    }
+                    if (data) GlobalFree(data);
+                }
+                CloseClipboard();
+            }
+            ApplyFiles();
+        }
+        return;
+    }
     if (appIndex < 0)
     {
         return;
@@ -2741,6 +3277,7 @@ void Launcher::ShowItemMenu(int index, POINT screen)
     menuOpen_ = true;
     const UINT command = ui::TrackMenu(hwnd_, items, screen);
     menuOpen_ = false;
+    ApplyFiles();
 
     switch (command)
     {
@@ -2903,8 +3440,27 @@ LRESULT Launcher::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
         DestroyCaret();
         return 0;
 
+    case FileSearch::kReady:
+        ApplyFiles();
+        return 0;
+
     case WM_TIMER:
-        if (wParam == kCaretTimer)
+        if (wParam == kWebTimer) PollWeb();
+        else if (wParam == kIconTimer)
+        {
+            LoadSearchIcons();
+        }
+        else if (wParam == kAppTimer && applications_.valid() && !menuOpen_
+            && pressed_.target == Target::None
+            && applications_.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+        {
+            KillTimer(hwnd_, kAppTimer);
+            catalog_.Adopt(applications_.get());
+            UpdateResults();
+            Place();
+            Render();
+        }
+        else if (wParam == kCaretTimer)
         {
             caretOn_ = !caretOn_;
             Render();
@@ -3035,6 +3591,7 @@ LRESULT Launcher::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
         pressed_ = Hit{};
         if (!(hit == pressed))
         {
+            ApplyFiles();
             return 0;
         }
         switch (hit.target)
@@ -3111,6 +3668,13 @@ LRESULT Launcher::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
             }
             return 0;
         case VK_RETURN:
+            if (control && FileAt(selected_) >= 0)
+            {
+                const auto path = files_[FileAt(selected_)].path;
+                Hide();
+                AppLauncher::RevealInExplorer(path);
+                return 0;
+            }
             LaunchSelected(control && shift);
             return 0;
         case VK_UP:
@@ -3189,7 +3753,7 @@ LRESULT Launcher::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
     }
 
     case kRefreshMessage:
-        if (visible_)
+        if (visible_ && mode_ == Mode::Start)
         {
             const float scroll = scroll_;
             catalog_.Refresh(true);
@@ -3201,18 +3765,19 @@ LRESULT Launcher::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
         }
         return 0;
 
+    case WM_DWMCOMPOSITIONCHANGED:
+    case WM_THEMECHANGED:
     case WM_SETTINGCHANGE:
-        if (lParam && wcscmp(reinterpret_cast<const wchar_t*>(lParam),
-                             L"ImmersiveColorSet") == 0)
-        {
-            dark_ = ui::SystemUsesDarkTheme();
-            palette_ = &ui::GetPalette(dark_);
-            Render();
-        }
+        if (message == WM_SETTINGCHANGE && wParam == SPI_SETWORKAREA) break;
+        backdrop_.Update(hwnd_, false, false, {}, 0);
+        dark_ = ui::SystemUsesDarkTheme();
+        palette_ = &ui::GetPalette(dark_);
+        Render();
         break;
 
     case WM_NCDESTROY:
     {
+        backdrop_.Reset();
         HWND hwnd = hwnd_;
         hwnd_ = nullptr;
         visible_ = false;

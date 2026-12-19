@@ -109,6 +109,7 @@ private:
 
     std::string_view text_;
     size_t pos_ = 0;
+    unsigned depth_ = 0;
     std::string error_;
 };
 
@@ -119,9 +120,14 @@ bool Parser::ParseValue(Value& out)
     switch (Peek())
     {
     case '{':
-        return ParseObject(out);
     case '[':
-        return ParseArray(out);
+    {
+        if (depth_ >= 64) return false;
+        ++depth_;
+        const bool ok = Peek() == '{' ? ParseObject(out) : ParseArray(out);
+        --depth_;
+        return ok;
+    }
     case '"':
     {
         std::string text;

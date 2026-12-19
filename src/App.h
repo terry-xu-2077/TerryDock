@@ -60,6 +60,7 @@ public:
 
     // --- Launcher::Host ------------------------------------------------------
     const wchar_t* LauncherText(const wchar_t* chinese) const override;
+    bool LauncherGlass() const override { return config_.settings.frostedGlass; }
     void OnLauncherPin(const std::wstring& path) override;
     void OnLauncherSystemStart() override;
     void OnLauncherVisibilityChanged(bool visible) override;
@@ -100,6 +101,10 @@ private:
         kMenuTrayQuickSettings = 27,
         kMenuTrayNotifications = 28,
         kMenuTraySettings = 29,
+        kMenuSpotlight = 30,
+        kMenuGoogle = 31,
+        kMenuBing = 32,
+        kMenuBaidu = 33,
         kMenuAddRunningBase = 1000,
         kMenuCollectionRemoveEntryBase = 20000,
         kMenuCollectionItemBase = 30000,
@@ -256,6 +261,7 @@ private:
 
     /// How the dock behaves: panel mode, icon size, spacing, magnification,
     /// plus the global plate defaults (shape only, never colours).
+    void ShowSearchSettings();
     bool ShowSettings(int initialPage = 0);
 
     /// File picker with a custom filter and title.
@@ -340,6 +346,7 @@ private:
         bool blockBottomTaskbar = false;
         bool trayCornerHotzone = true;
 
+        bool frostedGlass = true;
         int backgroundOpacity = 39;
         int dockCorner = 18;
         bool gradient = false;

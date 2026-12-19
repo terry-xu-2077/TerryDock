@@ -1862,7 +1862,7 @@ bool App::Initialize(HINSTANCE instance)
     // If the helper window cannot be created on a particular Windows/DWM
     // configuration, keep LightDock running and simply omit thumbnails.
     windowPreview_.Initialize(instance, window_.Handle(), this);
-    launcher_.Initialize(window_.Handle(), this);
+    launcher_.Initialize(window_.Handle(), this, config_.search);
 
     RefreshMonitors();
     DetectRefreshRate();
@@ -2484,6 +2484,7 @@ void App::SaveConfiguration() const
 {
     DockConfig snapshot;
     snapshot.settings = config_.settings;
+    snapshot.search = config_.search;
     snapshot.launcherPins = config_.launcherPins;
     snapshot.launcherHidden = config_.launcherHidden;
     snapshot.apps.reserve(items_.size());
@@ -2791,6 +2792,19 @@ void App::LaunchApplication(size_t index, bool forceNewInstance)
     {
         OpenCollectionMenu(index);
         return;
+    }
+
+    // Check before the cached taskbar list: it may only contain a second
+    // Weixin login window while the signed-in main window is in the tray.
+    if (!forceNewInstance)
+    {
+        const auto& executable = item.resolvedPath.empty()
+            ? item.targetPath : item.resolvedPath;
+        if (HWND main = AppLauncher::FindWeChatMainWindow(executable))
+        {
+            AppLauncher::ActivateWindow(main);
+            return;
+        }
     }
 
     if (item.kind == DockItemKind::RunningTransient)
@@ -6799,7 +6813,15 @@ void App::Render()
         return;
     }
 
-    window_.Present(renderer_.SurfaceDC(), renderer_.Width(), renderer_.Height());
+    if (window_.Present(renderer_.SurfaceDC(), renderer_.Width(), renderer_.Height()))
+    {
+        const auto& settings = config_.settings;
+        const auto panel = dockTransform_.ToPhysical(D2D1::RectF(
+            frame_.panelX, geometry_.panelY, frame_.panelX + frame_.panelWidth,
+            geometry_.panelY + geometry_.panelHeight));
+        window_.UpdateGlass(settings.frostedGlass && settings.backgroundOpacity < 1.0f,
+                            fullscreenVisibility_.value > 0.0f, panel, metrics_.cornerRadius);
+    }
 }
 
 void App::PollProcesses()
@@ -8978,6 +9000,7 @@ const wchar_t* App::UiText(const wchar_t* chinese) const
         {L"整体大小", L"Overall size"},
         {L"背景栏外观", L"Dock background appearance"},
         {L"自定义背景渐变", L"Custom background gradient"},
+        {L"毛玻璃", L"Frosted glass"},
         {L"背景栏不透明度", L"Background opacity"},
         {L"背景栏圆角", L"Background corner radius"},
         {L"顶部颜色", L"Top color"},
@@ -9073,7 +9096,40 @@ const wchar_t* App::UiText(const wchar_t* chinese) const
         {L"移出 Dock", L"Remove from Dock"},
         {L"移除", L"Remove"},
         {L"好", L"OK"},
+        {L"搜索引擎", L"Search engine"},
+        {L"聚焦搜索设置…", L"Spotlight settings…"},
+        {L"搜索结果", L"Search results"},
+        {L"聚焦搜索", L"Spotlight"},
+        {L"网页搜索", L"Web search"},
+        {L"百度", L"Baidu"},
+        {L"联网建议", L"Online suggestions"},
+        {L"复制完整路径", L"Copy full path"},
+        {L"开启联网建议后，输入停顿时会将关键词发送给所选引擎。关闭后仅在打开网页搜索时发送。",
+         L"Online suggestions send your query to the selected engine after you pause typing. Otherwise, it is sent only when you open a web search."},
+        {L"本机结果", L"Local results"},
+        {L"搜索隐私", L"Search privacy"},
+        {L"排除位置", L"Excluded locations"},
+        {L"文件夹或磁盘", L"Folder or drive"},
+        {L"添加…", L"Add…"},
+        {L"选择文件夹或磁盘", L"Choose a folder or drive"},
+        {L"拖入文件夹或磁盘", L"Drop folders or drives here"},
+        {L"整个磁盘", L"Entire drive"},
+        {L"拖入文件夹或磁盘即可排除整个目录。保存后在后台更新索引，移除条目可恢复搜索。",
+         L"Drop folders or drives to exclude them and their contents. Save to update the index. Remove an entry to search it again."},
+        {L"隐藏项目、系统属性项目及其他用户目录始终跳过。排除位置仅影响本机文件搜索。",
+         L"Hidden items, system items and other user profiles are always skipped. Exclusions only apply to local file search."},
         {L"搜索应用", L"Search apps"},
+        {L"搜索应用、文件和文件夹", L"Search apps, files and folders"},
+        {L"正在搜索…", L"Searching…"},
+        {L"正在建立文件索引，结果会自动更新", L"Indexing files. Results will update automatically."},
+        {L"没有找到匹配项", L"No matches found"},
+        {L"文件", L"File"},
+        {L"PDF 文稿", L"PDF Documents"},
+        {L"文稿", L"Documents"},
+        {L"图像", L"Images"},
+        {L"影音", L"Media"},
+        {L"压缩包", L"Archives"},
+        {L"其他文件", L"Other Files"},
         {L"所有应用", L"All apps"},
         {L"没有找到应用", L"No matching apps"},
         {L"打开系统开始菜单", L"Windows Start menu"},
@@ -9085,16 +9141,7 @@ const wchar_t* App::UiText(const wchar_t* chinese) const
         {L"置顶", L"Pinned"},
         {L"取消置顶", L"Unpin"},
         {L"把应用拖到这里，或点击图标右上角的图钉来置顶", L"Drag apps here, or click the pin on an app's icon"},
-        {L"设计创作", L"Design & Creative"},
-        {L"开发工具", L"Developer Tools"},
-        {L"办公效率", L"Productivity"},
-        {L"AI 助手", L"AI Assistants"},
-        {L"通讯社交", L"Communication"},
-        {L"影音娱乐", L"Media & Entertainment"},
-        {L"游戏", L"Games"},
-        {L"网络与远程", L"Internet & Remote"},
-        {L"系统工具", L"System Tools"},
-        {L"其他", L"Other"},
+        {L"未分组", L"Ungrouped"},
         {L"已隐藏", L"Hidden"},
         {L"隐藏", L"Hide"},
         {L"取消隐藏", L"Unhide"},
@@ -9336,6 +9383,16 @@ void App::ShowContextMenu(int index, float x, float y)
         else
         {
             menu.push_back(MenuItem::Command(kMenuOpen, UiText(L"打开")));
+            if (item.kind == DockItemKind::SearchButton)
+            {
+                std::vector<MenuItem> engines;
+                for (int i = 0; i < web::kEngines; ++i)
+                    engines.push_back(MenuItem::Command(kMenuGoogle + i,
+                        UiText(web::Name(i)), true, config_.search.engine == i));
+                menu.push_back(MenuItem::Submenu(UiText(L"搜索引擎"), std::move(engines)));
+                menu.push_back(MenuItem::Command(kMenuSpotlight, UiText(L"聚焦搜索设置…")));
+                menu.push_back(MenuItem::Separator());
+            }
             menu.push_back(MenuItem::Command(kMenuEdit, UiText(L"图标配置…")));
             menu.push_back(MenuItem::Separator());
             menu.push_back(MenuItem::Command(kMenuRemove,
@@ -9501,9 +9558,12 @@ void App::HandleMenuCommand(UINT id)
     switch (id)
     {
     case kMenuOpen:
-        if (menuIndex_ >= 0)
+        if (menuIndex_ >= 0 && static_cast<size_t>(menuIndex_) < items_.size())
         {
-            LaunchApplication(static_cast<size_t>(menuIndex_), true);
+            const size_t index = static_cast<size_t>(menuIndex_);
+            const auto& item = *items_[index];
+            // Only the explicit "Open new window" action bypasses reuse.
+            LaunchApplication(index, item.running || item.kind == DockItemKind::RunningTransient);
         }
 
         break;
@@ -9677,6 +9737,17 @@ void App::HandleMenuCommand(UINT id)
             }
         }
 
+        break;
+
+    case kMenuSpotlight:
+        ShowSearchSettings();
+        break;
+    case kMenuGoogle:
+    case kMenuBing:
+    case kMenuBaidu:
+        config_.search.engine = static_cast<int>(id - kMenuGoogle);
+        launcher_.ConfigureSearch(config_.search);
+        SaveConfiguration();
         break;
 
     case kMenuSettings:
@@ -10774,6 +10845,7 @@ void App::LoadSettingsModel(const DockSettings& s)
     m.blockBottomTaskbar = s.blockBottomTaskbar;
     m.trayCornerHotzone = s.trayCornerHotzone;
 
+    m.frostedGlass = s.frostedGlass;
     m.backgroundOpacity = Percent(s.backgroundOpacity);
     m.dockCorner = static_cast<int>(std::lround(s.cornerRadius));
     m.gradient = !s.backgroundBottom.empty();
@@ -10839,6 +10911,7 @@ void App::PreviewSettings()
     // switch is off. Only the second stop is cleared in solid mode.
     s.backgroundTop = HexOf(m.topColor);
     s.backgroundBottom = m.gradient ? HexOf(m.bottomColor) : std::wstring();
+    s.frostedGlass = m.frostedGlass;
     s.backgroundOpacity = static_cast<float>(m.backgroundOpacity) / 100.0f;
     s.tooltipOpacity = static_cast<float>(m.tooltipOpacity) / 100.0f;
     s.tooltipFadeSeconds = static_cast<float>(m.tooltipFade) / 1000.0f;
@@ -10851,6 +10924,96 @@ void App::PreviewSettings()
     // every change shows up on the dock immediately.
     Render();
     WakeAnimation();
+}
+
+void App::ShowSearchSettings()
+{
+    SearchOptions draft = config_.search;
+    bool saved = false, closed = false;
+    ui::Form form;
+    form.AddPage(UiText(L"搜索结果"));
+    form.AddSection(UiText(L"网页搜索"),
+        UiText(L"开启联网建议后，输入停顿时会将关键词发送给所选引擎。关闭后仅在打开网页搜索时发送。"));
+    form.AddChoice(UiText(L"搜索引擎"), &draft.engine, {L"Google", L"Bing", UiText(L"百度")});
+    form.AddSwitch(UiText(L"网页搜索"), &draft.web);
+    form.AddSwitch(UiText(L"联网建议"), &draft.suggestions);
+    form.AddSection(UiText(L"本机结果"));
+    form.AddSwitch(UiText(L"应用"), &draft.apps);
+    for (size_t i = 0; i < kFileKinds; ++i)
+        form.AddSwitch(UiText(GroupTitle(static_cast<FileKind>(i))), &draft.types[i]);
+
+    const int privacy = form.AddPage(UiText(L"搜索隐私"));
+    const auto add = [&](const std::wstring& path) {
+        const auto dir = SearchDirectory(path);
+        if (dir.empty() || !IsDirectoryPath(dir)) return;
+        if (std::none_of(draft.excluded.begin(), draft.excluded.end(),
+            [&](const auto& item) { return EqualsIgnoreCase(dir, item); }))
+            draft.excluded.insert(draft.excluded.begin(), dir);
+    };
+    form.AddSection(UiText(L"排除位置"),
+        UiText(L"拖入文件夹或磁盘即可排除整个目录。保存后在后台更新索引，移除条目可恢复搜索。"));
+    form.AddAction(UiText(L"文件夹或磁盘"), UiText(L"添加…"), [&] {
+        const auto picked = PickFolder(UiText(L"选择文件夹或磁盘"));
+        if (!picked.empty()) { add(picked); form.Refresh(); }
+    });
+    form.canDropFiles = [&] { return form.CurrentPage() == privacy; };
+    form.onDropFiles = [&](const std::vector<std::wstring>& paths) {
+        if (form.CurrentPage() != privacy) return;
+        for (const auto& path : paths) add(path);
+        form.Refresh();
+    };
+    form.AddSection({}, UiText(L"隐藏项目、系统属性项目及其他用户目录始终跳过。排除位置仅影响本机文件搜索。"));
+    form.AddItemList(UiText(L"拖入文件夹或磁盘"), [&] {
+        std::vector<ui::Form::ListItem> rows;
+        for (const auto& path : draft.excluded)
+        {
+            ui::Form::ListItem row;
+            row.title = path.size() == 3 ? path : GetFileName(path);
+            row.subtitle = path.size() == 3 ? UiText(L"整个磁盘") : path;
+            rows.push_back(std::move(row));
+        }
+        return rows;
+    }, [&](size_t i) {
+        if (i < draft.excluded.size()) draft.excluded.erase(draft.excluded.begin() + i);
+    });
+    form.AddButton(kButtonRestore, UiText(L"恢复默认值"), ui::ButtonRole::Normal, true);
+    form.AddButton(kButtonCancel, UiText(L"取消"));
+    form.AddButton(kButtonSave, UiText(L"保存"), ui::ButtonRole::Primary);
+    form.onClose = [&] { closed = true; };
+    form.onButton = [&](int id) {
+        if (id == kButtonRestore)
+        {
+            if (form.CurrentPage() == privacy) draft.excluded = SystemExclusions();
+            else
+            {
+                auto keep = std::move(draft.excluded);
+                draft = SearchOptions{};
+                draft.excluded = std::move(keep);
+            }
+            form.Refresh();
+            return;
+        }
+        saved = id == kButtonSave;
+        closed = true;
+    };
+    ui::Form::Options options;
+    options.owner = window_.Handle();
+    options.instance = instance_;
+    options.title = UiText(L"聚焦搜索");
+    options.width = 560;
+    options.height = 680;
+    options.navigation = ui::Navigation::Segmented;
+    options.icon = AppIconHandle();
+    options.center = CurrentWorkArea();
+    if (!form.Create(options)) return;
+    RunModal(form.Handle(), closed);
+    form.Destroy();
+    if (saved)
+    {
+        config_.search = std::move(draft);
+        SaveConfiguration();
+        launcher_.ConfigureSearch(config_.search);
+    }
 }
 
 bool App::ShowSettings(int initialPage)
@@ -10903,6 +11066,7 @@ bool App::ShowSettings(int initialPage)
     // --- Dock background ---------------------------------------------------
     form.AddPage(UiText(L"背景栏"), 0xE790, D2D1::ColorF(0x0A84FF));
     form.AddSection(UiText(L"外观"));
+    form.AddSwitch(UiText(L"毛玻璃"), &m.frostedGlass);
     form.AddSlider(UiText(L"不透明度"), &m.backgroundOpacity, 10, 100,
                    FormatPercent);
     form.AddSlider(UiText(L"圆角"), &m.dockCorner, 0, 48, FormatPixels);

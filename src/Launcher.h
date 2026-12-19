@@ -5,23 +5,28 @@
 // Windows 11 draws its Start menu and search flyout in the shell's
 // composition layer and ignores attempts to move them, so they can never
 // open next to a Dock icon. The launcher reads the same "All apps" list
-// (shell:AppsFolder: desktop shortcuts and packaged apps) and shows it in a
-// popup that points at the icon that opened it:
+// (shell:AppsFolder: desktop shortcuts and packaged apps) for both panels.
 //
-//   * Start  - search field + alphabetical app grid + settings/power footer.
+//   * Start  - search field + Start menu folders + settings/power footer.
 //   * Search - Spotlight style: a large search field with ranked results.
 //
-// Drawn with Direct2D on a layered window (rounded body + tail as one
-// shape), matching MacUi menus. Text input is self-drawn and keeps a system
+// Drawn with Direct2D on a layered window, matching MacUi menus.
+// Text input is self-drawn and keeps a system
 // caret so the IME composition/candidate windows follow it.
 
 #include "Common.h"
 #include "Config.h"
+#include "FileSearch.h"
+#include "GlassLayer.h"
+
+#include <future>
+#include <type_traits>
 #include "MacUi.h"
 
 #include <shobjidl.h>
 
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace ld
@@ -41,7 +46,7 @@ public:
         ComPtr<IShellItem> item;
         ComPtr<IWICBitmapSource> icon;
         bool iconLoaded = false;
-        int category = -1;          // AppCatalog::Category
+        std::wstring folder;       // Start menu folder, empty for ungrouped apps
 
         // Icon analysis (see AppCatalog::Icon).
         bool tile = false;          // already a full-bleed square tile
@@ -51,37 +56,26 @@ public:
         WICRect crop{};             // square around the visible artwork
     };
 
-    /// Smart groups, in display order. Anything the rules cannot place
-    /// lands in Other.
-    enum Category : int
-    {
-        Design,
-        Development,
-        Office,
-        AI,
-        Communication,
-        Media,
-        Games,
-        Network,
-        System,
-        Other,
-        CategoryCount,
-    };
-    static const wchar_t* CategoryTitle(int category);
-
     /// Re-enumerates when stale (or always when `force`). Keeps already
     /// loaded icons for apps that are still present.
     void Refresh(bool force = false);
 
     std::vector<App>& Apps() { return apps_; }
+    void Adopt(std::vector<App> apps);
     bool Stale() const { return apps_.empty() || GetTickCount64() - refreshedAt_ > 30000; }
 
     /// Loads (once) and returns the app's icon.
     IWICBitmapSource* Icon(App& app);
+    IWICBitmapSource* DecodeIcon(App& app, HBITMAP bitmap);
 
     static bool Launch(const App& app, bool elevated = false);
 
-    IWICImagingFactory* Wic() const { return wic_.Get(); }
+    IWICImagingFactory* Wic()
+    {
+        if (!wic_) CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                    IID_PPV_ARGS(&wic_));
+        return wic_.Get();
+    }
 
 private:
     std::vector<App> apps_;
@@ -103,6 +97,7 @@ public:
     public:
         virtual ~Host() = default;
         virtual const wchar_t* LauncherText(const wchar_t* chinese) const = 0;
+        virtual bool LauncherGlass() const = 0;
         virtual void OnLauncherPin(const std::wstring& path) = 0;
         virtual void OnLauncherSystemStart() = 0;
         virtual void OnLauncherVisibilityChanged(bool visible) = 0;
@@ -122,10 +117,11 @@ public:
     Launcher(const Launcher&) = delete;
     Launcher& operator=(const Launcher&) = delete;
 
-    void Initialize(HWND owner, Host* host);
+    void Initialize(HWND owner, Host* host, const SearchOptions& options = {});
+    void ConfigureSearch(const SearchOptions& options);
     void Shutdown();
 
-    /// Opens next to `icon` (screen pixels) on a dock anchored at `edge`.
+    /// Start points to the Dock icon. Search centers on the icon's monitor.
     void Show(Mode mode, const RECT& icon, DockEdge edge);
     void Hide();
 
@@ -167,6 +163,22 @@ private:
 
     bool GridMode() const;
     void UpdateResults();
+    void PrepareWindow();
+    void WarmApplications();
+    void LoadSearchIcons();
+    void ApplyFiles();
+    void PollWeb();
+    // Keep web second even if there are no application matches.
+    bool FeaturedFile() const { return results_.empty() && !webRows_.empty() && !files_.empty(); }
+    int WebStart() const { return static_cast<int>(results_.size()) + FeaturedFile(); }
+    int FileOffset() const { return static_cast<int>(results_.size() + webRows_.size()); }
+    bool WebAt(int i) const { return i >= WebStart() && i < WebStart() + static_cast<int>(webRows_.size()); }
+    int FileAt(int i) const;
+    int FileRow(int i) const { return i == 0 && FeaturedFile() ? 0 : i + FileOffset(); }
+    void PrepareFileLabels();
+    void DrawSearchIcon(int index, const D2D1_RECT_F& rect);
+    void DrawSearchList(float viewH);
+    void DrawFile(int index, const D2D1_RECT_F& row, bool selected);
     void ComputeLayout();
     void Place();
     bool EnsureSurface();
@@ -195,14 +207,12 @@ private:
     {
         std::wstring title;
         float top = 0.0f;
-        int group = -1;            // -1 pinned, CategoryCount = hidden
+        std::wstring groupKey;     // Empty for the pinned row.
         bool expanded = true;
         int count = 0;
-        std::vector<int> preview;  // first few apps, shown when collapsed
         D2D1_RECT_F header{};      // content coordinates (groups only)
     };
 
-    static constexpr int kHiddenGroup = AppCatalog::CategoryCount;
     bool IsHidden(int app) const;
     void ToggleHidden(int app);
     void ToggleGroup(int section, bool fromSticky);
@@ -238,15 +248,38 @@ private:
     HWND hwnd_ = nullptr;
     Host* host_ = nullptr;
 
+    GlassLayer backdrop_;
     AppCatalog catalog_;
-    std::vector<int> results_;      // indices into catalog_.Apps()
+    std::future<std::vector<AppCatalog::App>> applications_;
+    using Artwork = std::pair<std::wstring, std::shared_ptr<std::remove_pointer_t<HBITMAP>>>;
+    std::future<std::vector<Artwork>> artwork_;
+    SearchOptions options_;
+    AppCatalog::App folderIcon_;
+    FileSearch search_;
+    std::vector<std::wstring> webRows_;
+    std::future<std::vector<std::wstring>> suggestions_;
+    uint64_t webGeneration_ = 0, fetching_ = 0;
+    ULONGLONG webDue_ = 0;
+    struct FileLabel { std::wstring title, parent; };
+    std::vector<FileLabel> labels_;
+    std::vector<int> results_;      // Apps, then webRows_, then files_
+    std::vector<FileSearch::Hit> files_;
+    // Headers take space but are never selectable. Row indices match the
+    // flat sequence used by the keyboard, pointer and context menus.
+    struct SearchRow
+    {
+        float top, bottom;
+        const wchar_t* heading;
+    };
+    std::vector<SearchRow> searchRows_;
+    bool searching_ = false;
+    bool indexing_ = false;
 
-    // Start grid: pinned row + smart groups.
+    // Start grid: pinned row + Start menu folders.
     std::vector<std::wstring> pins_;
     std::vector<std::wstring> hidden_;
     /// Expanded groups (session only; everything starts collapsed).
-    std::vector<bool> expanded_ =
-        std::vector<bool>(AppCatalog::CategoryCount + 1, false);
+    std::unordered_set<std::wstring> expanded_;
     std::vector<Cell> cells_;
     std::vector<Section> sections_;
     D2D1_RECT_F pinnedArea_{};      // content coordinates
@@ -310,6 +343,10 @@ private:
 
     ComPtr<IDWriteTextFormat> fieldFormat_;
     ComPtr<IDWriteTextFormat> bigFieldFormat_;
+    ComPtr<IDWriteTextFormat> searchHintFormat_;
+    ComPtr<IDWriteTextFormat> searchDetailFormat_;
+    ComPtr<IDWriteTextFormat> searchHeadingFormat_;
+    ComPtr<IDWriteTextFormat> fileBadgeFormat_;
     ComPtr<IDWriteTextFormat> itemFormat_;
     ComPtr<IDWriteTextFormat> gridFormat_;
     ComPtr<IDWriteTextFormat> sectionFormat_;
@@ -318,6 +355,7 @@ private:
     ComPtr<IDWriteTextFormat> bigGlyphFormat_;
     ComPtr<IDWriteTextFormat> pinGlyphFormat_;
     ComPtr<IDWriteTextFormat> groupFormat_;
+    ComPtr<IDWriteTextFormat> countFormat_;
 };
 
 } // namespace ld

@@ -59,6 +59,9 @@ set(LIGHTDOCK_SOURCES
     src/Utils.cpp
     src/MacUi.cpp
     src/Launcher.cpp
+    src/FileSearch.cpp
+    src/SearchOptions.cpp
+    src/SearchOptions.h
     "${CMAKE_CURRENT_BINARY_DIR}/app.generated.rc"
 )
 
@@ -66,6 +69,7 @@ set(LIGHTDOCK_HEADERS
     src/Common.h
     src/App.h
     src/DockWindow.h
+    src/GlassLayer.h
     src/WindowPreview.h
     src/DockRenderer.h
     src/ClockDigitPaths.h
@@ -81,6 +85,7 @@ set(LIGHTDOCK_HEADERS
     src/Utils.h
     src/MacUi.h
     src/Launcher.h
+    src/FileSearch.h
 )
 
 add_executable(LightDock WIN32 ${LIGHTDOCK_SOURCES} ${LIGHTDOCK_HEADERS})
@@ -152,6 +157,7 @@ target_link_libraries(LightDock PRIVATE
     user32
     gdi32
     winmm
+    winhttp
     comctl32
     comdlg32
     version
