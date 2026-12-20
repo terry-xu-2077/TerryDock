@@ -196,6 +196,7 @@ void DockRenderer::ReleaseSurface()
     clockFaceBrush_.Reset();
     plateSolid_.Reset();
     plateGradient_.Reset();
+    plateRadialGradient_.Reset();
     plateReady_ = false;
     shadow_.Reset();
 
@@ -718,15 +719,22 @@ void DockRenderer::DrawBackground(float panelX,
 
 void DockRenderer::EnsurePlateBrush(bool gradient,
                                     const D2D1_COLOR_F& top,
-                                    const D2D1_COLOR_F& bottom)
+                                    const D2D1_COLOR_F& bottom,
+                                    int gradientStyle)
 {
     if (!rt_)
     {
         return;
     }
 
+    const int normalizedStyle = (gradient && gradientStyle != 5)
+        ? std::clamp(gradientStyle, 0, 4)
+        : 5;
+    const bool useGradient = normalizedStyle != 5;
+
     if (plateReady_
-        && gradient == plateGradientActive_
+        && useGradient == plateGradientActive_
+        && normalizedStyle == plateGradientStyle_
         && top.r == plateTop_.r && top.g == plateTop_.g && top.b == plateTop_.b
         && bottom.r == plateBottom_.r && bottom.g == plateBottom_.g
         && bottom.b == plateBottom_.b)
@@ -736,14 +744,16 @@ void DockRenderer::EnsurePlateBrush(bool gradient,
 
     plateSolid_.Reset();
     plateGradient_.Reset();
+    plateRadialGradient_.Reset();
     plateReady_ = false;
 
-    if (gradient)
+    if (useGradient)
     {
+        const bool isRadial = (normalizedStyle == 3 || normalizedStyle == 4);
         const D2D1_GRADIENT_STOP plateStops[] =
         {
-            {0.0f, top},
-            {1.0f, bottom},
+            {0.0f, isRadial ? bottom : top},
+            {1.0f, isRadial ? top : bottom},
         };
 
         ComPtr<ID2D1GradientStopCollection> collection;
@@ -754,14 +764,26 @@ void DockRenderer::EnsurePlateBrush(bool gradient,
                 D2D1_EXTEND_MODE_CLAMP,
                 collection.AddressOf())))
         {
-            // The brush lives in a 0..1 vertical space and is mapped onto the
-            // plate by the draw call, so it can be shared by every icon.
-            rt_->CreateLinearGradientBrush(
-                D2D1::LinearGradientBrushProperties(
-                    D2D1::Point2F(0.0f, 0.0f),
-                    D2D1::Point2F(0.0f, 1.0f)),
-                collection.Get(),
-                plateGradient_.AddressOf());
+            if (isRadial)
+            {
+                rt_->CreateRadialGradientBrush(
+                    D2D1::RadialGradientBrushProperties(
+                        D2D1::Point2F(), D2D1::Point2F(), 1.0f, 1.0f),
+                    collection.Get(),
+                    plateRadialGradient_.AddressOf());
+            }
+            else
+            {
+                const D2D1_POINT_2F endPoint =
+                    normalizedStyle == 1 ? D2D1::Point2F(1.0f, 0.0f) :
+                    normalizedStyle == 2 ? D2D1::Point2F(1.0f, 1.0f) :
+                                           D2D1::Point2F(0.0f, 1.0f);
+                rt_->CreateLinearGradientBrush(
+                    D2D1::LinearGradientBrushProperties(
+                        D2D1::Point2F(0.0f, 0.0f), endPoint),
+                    collection.Get(),
+                    plateGradient_.AddressOf());
+            }
         }
     }
     else
@@ -771,7 +793,8 @@ void DockRenderer::EnsurePlateBrush(bool gradient,
 
     plateTop_ = top;
     plateBottom_ = bottom;
-    plateGradientActive_ = gradient;
+    plateGradientActive_ = useGradient;
+    plateGradientStyle_ = normalizedStyle;
     plateReady_ = true;
 }
 
@@ -780,23 +803,46 @@ void DockRenderer::DrawIconBackdrop(const D2D1_RECT_F& rect,
                                     float opacity,
                                     bool gradient,
                                     const D2D1_COLOR_F& top,
-                                    const D2D1_COLOR_F& bottom)
+                                    const D2D1_COLOR_F& bottom,
+                                    int gradientStyle)
 {
     if (!rt_)
     {
         return;
     }
 
-    EnsurePlateBrush(gradient, top, bottom);
+    EnsurePlateBrush(gradient, top, bottom, gradientStyle);
 
     const D2D1_ROUNDED_RECT plate = D2D1::RoundedRect(rect, radius, radius);
+    const float clampedOpacity = ClampF(opacity, 0.0f, 1.0f);
 
-    if (gradient && plateGradient_)
+    if (plateGradientActive_ && plateRadialGradient_)
     {
-        plateGradient_->SetOpacity(ClampF(opacity, 0.0f, 1.0f));
+        const float w = rect.right - rect.left;
+        const float h = rect.bottom - rect.top;
+        const float cx = (rect.left + rect.right) * 0.5f;
+        const bool bottomGlow = (plateGradientStyle_ == 3);
+        plateRadialGradient_->SetOpacity(clampedOpacity);
+        plateRadialGradient_->SetTransform(D2D1::Matrix3x2F::Identity());
+        plateRadialGradient_->SetCenter(D2D1::Point2F(
+            cx, bottomGlow ? rect.bottom : (rect.top + rect.bottom) * 0.5f));
+        plateRadialGradient_->SetRadiusX(w * (bottomGlow ? 0.67f : 0.58f));
+        plateRadialGradient_->SetRadiusY(h * (bottomGlow ? 0.49f : 0.58f));
+        rt_->FillRoundedRectangle(plate, plateRadialGradient_.Get());
+        return;
+    }
+
+    if (plateGradientActive_ && plateGradient_)
+    {
+        const float w = rect.right - rect.left;
+        const float h = rect.bottom - rect.top;
+        plateGradient_->SetOpacity(clampedOpacity);
         plateGradient_->SetTransform(
-            D2D1::Matrix3x2F(1.0f, 0.0f, 0.0f, rect.bottom - rect.top,
-                             0.0f, rect.top));
+            plateGradientStyle_ == 1
+                ? D2D1::Matrix3x2F(w, 0.0f, 0.0f, 1.0f, rect.left, 0.0f)
+                : plateGradientStyle_ == 2
+                    ? D2D1::Matrix3x2F(w, 0.0f, 0.0f, h, rect.left, rect.top)
+                    : D2D1::Matrix3x2F(1.0f, 0.0f, 0.0f, h, 0.0f, rect.top));
 
         rt_->FillRoundedRectangle(plate, plateGradient_.Get());
         return;
@@ -804,7 +850,7 @@ void DockRenderer::DrawIconBackdrop(const D2D1_RECT_F& rect,
 
     if (plateSolid_)
     {
-        plateSolid_->SetOpacity(ClampF(opacity, 0.0f, 1.0f));
+        plateSolid_->SetOpacity(clampedOpacity);
         rt_->FillRoundedRectangle(plate, plateSolid_.Get());
     }
 }
@@ -979,7 +1025,8 @@ void DockRenderer::CreateClockDigits()
 
 void DockRenderer::DrawDigitalClock(const D2D1_RECT_F& iconLogicalRect,
                                     int hour, int minute,
-                                    const DigitalClockColors& colors)
+                                    const DigitalClockColors& colors,
+                                    bool hasPlate)
 {
     if (!rt_ || !badgeBrush_)
     {
@@ -1017,29 +1064,32 @@ void DockRenderer::DrawDigitalClock(const D2D1_RECT_F& iconLogicalRect,
     rt_->SetTransform(identity);
     const float cx = (face.left + face.right) * 0.5f;
     const float cy = (face.top + face.bottom) * 0.5f;
-    const float rim = size * 0.035f;
-    const float inset = rim * 0.5f;
-    const float radius = size * 0.215f;
-    const auto frame = D2D1::RoundedRect(
-        D2D1::RectF(face.left + inset, face.top + inset,
-                    face.right - inset, face.bottom - inset),
-        radius, radius);
+    if (!hasPlate)
+    {
+        const float rim = size * 0.035f;
+        const float inset = rim * 0.5f;
+        const float radius = size * 0.215f;
+        const auto frame = D2D1::RoundedRect(
+            D2D1::RectF(face.left + inset, face.top + inset,
+                        face.right - inset, face.bottom - inset),
+            radius, radius);
 
-    ID2D1Brush* fill = badgeBrush_.Get();
-    if (clockFaceBrush_)
-    {
-        clockFaceBrush_->SetCenter(D2D1::Point2F(cx, face.bottom));
-        clockFaceBrush_->SetRadiusX((face.right - face.left) * 0.67f);
-        clockFaceBrush_->SetRadiusY(size * 0.49f);
-        fill = clockFaceBrush_.Get();
+        ID2D1Brush* fill = badgeBrush_.Get();
+        if (clockFaceBrush_)
+        {
+            clockFaceBrush_->SetCenter(D2D1::Point2F(cx, face.bottom));
+            clockFaceBrush_->SetRadiusX((face.right - face.left) * 0.67f);
+            clockFaceBrush_->SetRadiusY(size * 0.49f);
+            fill = clockFaceBrush_.Get();
+        }
+        else
+        {
+            badgeBrush_->SetColor(ClockColor(colors.background));
+        }
+        rt_->FillRoundedRectangle(frame, fill);
+        badgeBrush_->SetColor(ClockColor(colors.border));
+        rt_->DrawRoundedRectangle(frame, badgeBrush_.Get(), rim);
     }
-    else
-    {
-        badgeBrush_->SetColor(ClockColor(colors.background));
-    }
-    rt_->FillRoundedRectangle(frame, fill);
-    badgeBrush_->SetColor(ClockColor(colors.border));
-    rt_->DrawRoundedRectangle(frame, badgeBrush_.Get(), rim);
 
     const float divider = size * 0.022f;
     const float dividerHalfWidth = size * 0.343f;

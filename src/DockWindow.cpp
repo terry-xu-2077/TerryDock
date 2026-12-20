@@ -323,6 +323,36 @@ bool DockWindow::SetAppBarReservation(const RECT& monitorRect,
 
     if (!appBarRegistered_)
     {
+        const wchar_t* stateFile = L"LightDock.appbar.hwnd";
+        wchar_t tempDir[MAX_PATH]{};
+        const DWORD tempLen = GetTempPathW(MAX_PATH, tempDir);
+        const std::wstring statePath = (tempLen > 0 && tempLen < MAX_PATH)
+            ? std::wstring(tempDir) + stateFile
+            : std::wstring();
+        if (!statePath.empty())
+        {
+            HANDLE file = CreateFileW(statePath.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                                      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (file != INVALID_HANDLE_VALUE)
+            {
+                uintptr_t staleValue = 0;
+                DWORD bytesRead = 0;
+                if (ReadFile(file, &staleValue, sizeof(staleValue), &bytesRead, nullptr)
+                    && bytesRead == sizeof(staleValue) && staleValue != 0)
+                {
+                    HWND staleHwnd = reinterpret_cast<HWND>(staleValue);
+                    if (staleHwnd != hwnd_ && !IsWindow(staleHwnd))
+                    {
+                        APPBARDATA stale{};
+                        stale.cbSize = sizeof(stale);
+                        stale.hWnd = staleHwnd;
+                        SHAppBarMessage(ABM_REMOVE, &stale);
+                    }
+                }
+                CloseHandle(file);
+            }
+        }
+
         APPBARDATA registration{};
         registration.cbSize = sizeof(registration);
         registration.hWnd = hwnd_;
@@ -332,6 +362,19 @@ bool DockWindow::SetAppBarReservation(const RECT& monitorRect,
             return false;
         }
         appBarRegistered_ = true;
+
+        if (!statePath.empty())
+        {
+            HANDLE file = CreateFileW(statePath.c_str(), GENERIC_WRITE, 0, nullptr,
+                                      CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (file != INVALID_HANDLE_VALUE)
+            {
+                const auto value = reinterpret_cast<uintptr_t>(hwnd_);
+                DWORD written = 0;
+                WriteFile(file, &value, sizeof(value), &written, nullptr);
+                CloseHandle(file);
+            }
+        }
     }
 
     APPBARDATA data{};
@@ -408,6 +451,12 @@ void DockWindow::RemoveAppBarReservation()
     appBarUpdating_ = true;
     SHAppBarMessage(ABM_REMOVE, &data);
     appBarUpdating_ = false;
+    wchar_t tempDir[MAX_PATH]{};
+    const DWORD tempLen = GetTempPathW(MAX_PATH, tempDir);
+    if (tempLen > 0 && tempLen < MAX_PATH)
+    {
+        DeleteFileW((std::wstring(tempDir) + L"LightDock.appbar.hwnd").c_str());
+    }
     appBarHeight_ = 0;
     appBarEdge_ = DockEdge::Bottom;
     appBarMonitor_ = RECT{};

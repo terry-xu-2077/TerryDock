@@ -313,6 +313,7 @@ private:
         int opacity = 100;
         COLORREF topColor = RGB(255, 255, 255);
         bool customBottom = false;
+        int gradientStyle = 0;
         COLORREF bottomColor = RGB(235, 235, 235);
         bool customMenuColor = false;
         COLORREF menuColor = 0;

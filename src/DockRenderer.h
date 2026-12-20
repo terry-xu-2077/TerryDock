@@ -58,7 +58,8 @@ public:
                           float opacity,
                           bool gradient,
                           const D2D1_COLOR_F& top,
-                          const D2D1_COLOR_F& bottom);
+                          const D2D1_COLOR_F& bottom,
+                          int gradientStyle = 0);
 
     void DrawShadow(float panelX, float panelY, float panelWidth);
     void DrawBackground(float panelX,
@@ -126,7 +127,8 @@ public:
 
     /// Draws clock faces upright on every dock edge.
     void DrawDigitalClock(const D2D1_RECT_F& iconLogicalRect, int hour, int minute,
-                          const DigitalClockColors& colors);
+                          const DigitalClockColors& colors,
+                          bool hasPlate = false);
     void DrawAnalogClock(const D2D1_RECT_F& iconLogicalRect, int hour, int minute,
                          bool hasPlate, bool lightPlate);
 
@@ -168,7 +170,8 @@ private:
     void EnsureBrushes();
     void EnsurePlateBrush(bool gradient,
                           const D2D1_COLOR_F& top,
-                          const D2D1_COLOR_F& bottom);
+                          const D2D1_COLOR_F& bottom,
+                          int gradientStyle);
     void BuildShadow();
 
     ComPtr<ID2D1Factory> d2d_;
@@ -209,9 +212,11 @@ private:
     /// Plate brushes, rebuilt whenever an icon asks for different colours.
     ComPtr<ID2D1SolidColorBrush> plateSolid_;
     ComPtr<ID2D1LinearGradientBrush> plateGradient_;
+    ComPtr<ID2D1RadialGradientBrush> plateRadialGradient_;
     D2D1_COLOR_F plateTop_{};
     D2D1_COLOR_F plateBottom_{};
     bool plateGradientActive_ = true;
+    int plateGradientStyle_ = 0;
     bool plateReady_ = false;
 
     ComPtr<ID2D1Bitmap> shadow_;

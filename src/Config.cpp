@@ -525,6 +525,13 @@ DockConfig Config::Load()
                         Utf8ToWide(plate->Find("bottom")->AsString());
                 }
 
+                if (plate->Find("gradientStyle"))
+                {
+                    item.plate.gradientStyle = std::clamp(
+                        plate->Find("gradientStyle")->AsInt(item.plate.gradientStyle),
+                        0, 5);
+                }
+
                 if (plate->Find("strokeColor"))
                 {
                     item.plate.strokeColor =
@@ -789,6 +796,10 @@ bool Config::Save(const DockConfig& config)
             plate.Set("customBottom", json::Value(item.plate.customBottom));
             plate.Set("top", json::Value(WideToUtf8(item.plate.top)));
             plate.Set("bottom", json::Value(WideToUtf8(item.plate.bottom)));
+            if (item.plate.gradientStyle != 0)
+            {
+                plate.Set("gradientStyle", json::Value(item.plate.gradientStyle));
+            }
             if (!item.plate.strokeColor.empty())
             {
                 plate.Set("strokeColor",

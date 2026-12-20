@@ -36,6 +36,10 @@ struct PlateStyle
     /// Only used while `customBottom` is true.
     std::wstring bottom = L"#EBEBEB";
 
+    /// 0 = vertical, 1 = horizontal, 2 = diagonal, 3 = radial bottom glow,
+    /// 4 = radial center glow, 5 = solid.
+    int gradientStyle = 0;
+
     /// Optional per-icon override for the plate's inner rim. Empty uses white.
     std::wstring strokeColor;
 

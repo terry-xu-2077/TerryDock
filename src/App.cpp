@@ -6419,10 +6419,13 @@ void App::Render()
 
         if (item->kind == DockItemKind::ClockWidget)
         {
+            const float plateWidth = (!config_.settings.clockAnalog && item->wideClock)
+                ? (2.0f * size + metrics_.spacing * dropScale)
+                : size;
             const D2D1_RECT_F plate = D2D1::RectF(
-                item->centerX - size * 0.5f,
+                item->centerX - plateWidth * 0.5f,
                 bottom - size,
-                item->centerX + size * 0.5f,
+                item->centerX + plateWidth * 0.5f,
                 bottom);
 
             const float clockFill = ClampF(
@@ -6437,13 +6440,6 @@ void App::Render()
                 faceTop,
                 item->centerX + faceWidth * 0.5f,
                 faceTop + faceSize);
-
-            if (!config_.settings.clockAnalog)
-            {
-                renderer_.DrawDigitalClock(faceRect, clockHour_, clockMinute_,
-                                           config_.settings.digitalClockColors);
-                continue;
-            }
 
             const float plateOpacity = ClampF(
                 own.opacity >= 0.0f ? own.opacity : backdrop.opacity,
@@ -6461,7 +6457,8 @@ void App::Render()
                     plateOpacity,
                     true,
                     top,
-                    bottomColor);
+                    bottomColor,
+                    own.gradientStyle);
             }
 
             const float topLuma =
@@ -6475,12 +6472,21 @@ void App::Render()
             const bool clipped = plateOn && renderer_.PushRoundedClip(
                 D2D1::RoundedRect(plate, baseRadius * visualScale,
                                   baseRadius * visualScale));
-            renderer_.DrawAnalogClock(
-                faceRect,
-                clockHour_,
-                clockMinute_,
-                plateOn,
-                lightPlate);
+            if (!config_.settings.clockAnalog)
+            {
+                renderer_.DrawDigitalClock(faceRect, clockHour_, clockMinute_,
+                                           config_.settings.digitalClockColors,
+                                           plateOn);
+            }
+            else
+            {
+                renderer_.DrawAnalogClock(
+                    faceRect,
+                    clockHour_,
+                    clockMinute_,
+                    plateOn,
+                    lightPlate);
+            }
             if (clipped)
             {
                 renderer_.PopClip();
@@ -6670,7 +6676,8 @@ void App::Render()
                 plateOpacity,
                 true,
                 top,
-                bottomColor);
+                bottomColor,
+                own.gradientStyle);
         }
 
         const float iconSize = size * iconFill;
@@ -11735,6 +11742,7 @@ void App::PreviewPlate()
     plate.opacity = m.customOpacity
         ? static_cast<float>(m.opacity) / 100.0f : -1.0f;
     plate.customBottom = m.customBottom;
+    plate.gradientStyle = m.gradientStyle;
     plate.top = HexOf(m.topColor);
     plate.bottom = HexOf(m.bottomColor);
     plate.strokeColor = m.customStroke ? HexOf(m.strokeColor) : std::wstring();
@@ -11800,6 +11808,7 @@ bool App::EditItem(size_t index, int initialPage)
     m.opacity = Percent(own.opacity >= 0.0f ? own.opacity : global.opacity);
     m.topColor = ColorRefOf(own.top, RGB(59, 66, 82));
     m.customBottom = own.customBottom;
+    m.gradientStyle = own.gradientStyle;
     m.bottomColor = own.customBottom
         ? ColorRefOf(own.bottom, DerivedColor(m.topColor))
         : DerivedColor(m.topColor);
@@ -12257,9 +12266,9 @@ bool App::EditItem(size_t index, int initialPage)
 
     // --- Appearance page -----------------------------------------------------
     auto analogStyle = [this]() { return editor_.clockStyle == 1; };
-    auto plateOn = [this, isClock, analogStyle]()
+    auto plateOn = [this]()
     {
-        return editor_.plateEnabled && (!isClock || analogStyle());
+        return editor_.plateEnabled;
     };
 
     form.AddPage(UiText(L"图标外观"));
@@ -12276,9 +12285,6 @@ bool App::EditItem(size_t index, int initialPage)
             form.AddColor(UiText(label), &color, [&color]() { return HexOf(color); })
                 .enabled = [analogStyle]() { return !analogStyle(); };
         };
-        addClockColor(L"底色", m.digitalClockColors.background);
-        addClockColor(L"底部光晕", m.digitalClockColors.glow);
-        addClockColor(L"外边框", m.digitalClockColors.border);
         addClockColor(L"分隔线", m.digitalClockColors.divider);
         addClockColor(L"小时数字", m.digitalClockColors.hours);
         addClockColor(L"分钟数字", m.digitalClockColors.minutes);
@@ -12327,12 +12333,8 @@ bool App::EditItem(size_t index, int initialPage)
     else
     {
         form.AddSection(UiText(L"底板"));
-        auto& plateSwitch = form.AddSwitch(UiText(L"启用圆角底板"), &m.plateEnabled);
-        if (isClock)
-        {
-            plateSwitch.enabled = analogStyle;
-        }
-        else
+        form.AddSwitch(UiText(L"启用圆角底板"), &m.plateEnabled);
+        if (!isClock)
         {
             form.AddSlider(UiText(L"图标比例"), &m.iconScale, 50, 150, FormatPercent)
                 .enabled = plateOn;
@@ -12345,11 +12347,18 @@ bool App::EditItem(size_t index, int initialPage)
             };
 
         form.AddSection(UiText(L"颜色"));
+        form.AddChoice(UiText(L"渐变样式"), &m.gradientStyle,
+                       {UiText(L"垂直渐变"), UiText(L"水平渐变"), UiText(L"对角渐变"),
+                        UiText(L"底部光晕"), UiText(L"中心光晕"), UiText(L"纯色")})
+            .enabled = plateOn;
         form.AddColor(UiText(L"顶部颜色"), &m.topColor,
                       [this]() { return HexOf(editor_.topColor); })
             .enabled = plateOn;
         form.AddSwitch(UiText(L"自定义第二颜色（渐变）"), &m.customBottom)
-            .enabled = plateOn;
+            .enabled = [this, plateOn]()
+            {
+                return plateOn() && editor_.gradientStyle != 5;
+            };
         form.AddColor(UiText(L"底部颜色"), &m.bottomColor, [this]()
         {
             return editor_.customBottom
@@ -12357,7 +12366,7 @@ bool App::EditItem(size_t index, int initialPage)
                 : HexOf(DerivedColor(editor_.topColor)) + UiText(L"（自动）");
         }).enabled = [this, plateOn]()
         {
-            return plateOn() && editor_.customBottom;
+            return plateOn() && editor_.gradientStyle != 5 && editor_.customBottom;
         };
 
         form.AddSection(UiText(L"内描边"));
@@ -12470,6 +12479,7 @@ bool App::EditItem(size_t index, int initialPage)
                 editor_.customOpacity = true;
                 editor_.opacity = 82;
                 editor_.customBottom = true;
+                editor_.gradientStyle = 0;
                 editor_.topColor = RGB(0x2B, 0x3B, 0x54);
                 editor_.bottomColor = RGB(0x18, 0x22, 0x33);
                 editor_.customStroke = false;
@@ -12501,6 +12511,7 @@ bool App::EditItem(size_t index, int initialPage)
                 editor_.customOpacity = false;
                 editor_.opacity = Percent(backdrop.opacity);
                 editor_.customBottom = false;
+                editor_.gradientStyle = 0;
                 editor_.customStroke = false;
                 editor_.customStrokeOpacity = false;
                 editor_.strokeOpacity = Percent(backdrop.strokeOpacity);
@@ -12535,6 +12546,7 @@ bool App::EditItem(size_t index, int initialPage)
                 editor_.customOpacity = false;
                 editor_.opacity = Percent(backdrop.opacity);
                 editor_.customBottom = false;
+                editor_.gradientStyle = 0;
                 editor_.customStroke = false;
                 editor_.customStrokeOpacity = false;
                 editor_.strokeOpacity = Percent(backdrop.strokeOpacity);
