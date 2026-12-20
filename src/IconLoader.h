@@ -67,6 +67,8 @@ public:
     /// Loads the native Windows Recycle Bin icon (empty or full) via the
     /// shell stock icon / jumbo image list.
     ComPtr<IWICBitmap> LoadRecycleBinIcon(bool full, unsigned int size);
+    ComPtr<IWICBitmap> LoadDownloadsIcon(unsigned int size);
+    ComPtr<IWICBitmap> LoadMediaThumbnail(const std::wstring& path, unsigned int size);
 
     /// Stores an icon in the cache directory as PNG.
     bool SaveToCache(IWICBitmap* bitmap, const std::wstring& file);
@@ -89,7 +91,7 @@ private:
                                            unsigned int size);
 
     ComPtr<IWICBitmap> ExtractViaShellItem(const std::wstring& path,
-                                           unsigned int size);
+                                           unsigned int size, bool thumbnail = false);
 
     /// Direct resource extraction without the shell image list.
     ComPtr<IWICBitmap> ExtractViaPrivateIcons(const std::wstring& path,

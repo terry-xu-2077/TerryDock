@@ -113,6 +113,7 @@ struct MenuItem
     bool checked = false;
     bool enabled = true;
     std::vector<MenuItem> children;
+    std::wstring folderAction;
 
     static MenuItem Command(UINT id, std::wstring text, bool enabled = true,
                             bool checked = false);
@@ -130,8 +131,11 @@ struct MenuOptions
     /// Center the menu horizontally on `anchor.x`.
     bool alignCenterX = false;
 
-    /// Larger 22px icons and roomier 32 DIP rows (for Dock collection stacks).
-    bool largeIcons = false;
+    // Collection menus use the resting Dock icon size in menu DIPs.
+    float dockIconSize = 0.0f;
+    float IconSize() const { return dockIconSize > 0.f ? dockIconSize : 16.f; }
+    float RowHeight() const { return IconSize() + 8.f; }
+    float IconSlot() const { return IconSize() + 8.f; }
 
     // A live tip in screen pixels opts the root menu into Dock bubble styling.
     std::function<POINT()> bubbleTip;

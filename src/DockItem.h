@@ -22,6 +22,7 @@ enum class DockItemKind
     StartButton,
     SearchButton,
     ClockWidget,
+    DownloadsWidget,
     TrashWidget,
     SystemTray,
 
@@ -34,6 +35,7 @@ inline bool IsBuiltInDockKind(DockItemKind kind)
     return kind == DockItemKind::StartButton
         || kind == DockItemKind::SearchButton
         || kind == DockItemKind::ClockWidget
+        || kind == DockItemKind::DownloadsWidget
         || kind == DockItemKind::TrashWidget
         || kind == DockItemKind::SystemTray;
 }
@@ -112,6 +114,14 @@ struct DockItem
 
     /// Collection (stack) state and 2x2 preview tile cache.
     bool collectionIsFolder = false;
+    bool IsDownloads() const { return kind == DockItemKind::DownloadsWidget; }
+
+    enum class Group { Launchers, Running, Utilities };
+    Group group() const
+    {
+        if (kind == DockItemKind::TrashWidget || IsDownloads()) return Group::Utilities;
+        return kind == DockItemKind::RunningTransient ? Group::Running : Group::Launchers;
+    }
     CollectionColors collectionColors;
     ULONGLONG collectionFolderStamp = 0;
     std::vector<CollectionEntry> collectionEntries;
@@ -159,6 +169,8 @@ struct DockItem
 
     /// Rendered icon size (iconSize * scale).
     float size = 0.0f;
+    bool wideClock = false;
+    float width = 0.0f;
 
     /// Horizontal centre of the rendered icon.
     float centerX = 0.0f;

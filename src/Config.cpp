@@ -83,10 +83,7 @@ DockConfig Config::Load()
         config.settings.iconSize = v->AsInt(config.settings.iconSize);
     }
 
-    if (const json::Value* v = root.Find("iconSpacing"))
-    {
-        config.settings.iconSpacing = v->AsInt(config.settings.iconSpacing);
-    }
+
 
     if (const json::Value* v = root.Find("overallScale"))
     {
@@ -145,6 +142,18 @@ DockConfig Config::Load()
     {
         config.settings.trashAppInitialized = v->AsBool(config.settings.trashAppInitialized);
     }
+    if (const auto* v = root.Find("downloadsInitialized"))
+        config.settings.downloadsInitialized = v->AsBool(false);
+    if (const auto* v = root.Find("downloadDisplay"))
+        config.settings.downloadDisplay = std::clamp(v->AsInt(2), 0, 2);
+    if (const auto* folders = root.Find("downloadFolders"); folders && folders->IsArray())
+    {
+        for (const auto& value : folders->Items())
+        {
+            auto path = Utf8ToWide(value.AsString());
+            if (!path.empty()) config.settings.downloadFolders.push_back(std::move(path));
+        }
+    }
 
     if (const json::Value* v = root.Find("trayAppInitialized"))
     {
@@ -162,6 +171,8 @@ DockConfig Config::Load()
         config.settings.clockAnalog = v->AsBool(config.settings.clockAnalog);
     }
 
+    if (const auto* v = root.Find("clockWide"))
+        config.settings.clockWide = v->AsBool(false);
     if (const json::Value* colors = root.Find("digitalClockColors"))
     {
         for (const auto& [key, field] : kDigitalClockColorFields)
@@ -531,6 +542,7 @@ DockConfig Config::Load()
             const bool isBuiltIn = item.id == L"__lightdock_start"
                 || item.id == L"__lightdock_search"
                 || item.id == L"__lightdock_clock"
+                || item.id == L"__lightdock_downloads"
                 || item.id == L"__lightdock_trash";
             if (isBuiltIn)
             {
@@ -622,12 +634,19 @@ bool Config::Save(const DockConfig& config)
              json::Value(config.settings.dockAppsInitialized));
     root.Set("trashAppInitialized",
              json::Value(config.settings.trashAppInitialized));
+    root.Set("downloadsInitialized", json::Value(config.settings.downloadsInitialized));
+    json::Value folders(json::Value::Type::Array);
+    for (const auto& path : config.settings.downloadFolders)
+        folders.PushBack(json::Value(WideToUtf8(path)));
+    root.Set("downloadFolders", std::move(folders));
+    root.Set("downloadDisplay", json::Value(config.settings.downloadDisplay));
     root.Set("trayAppInitialized",
              json::Value(config.settings.trayAppInitialized));
     root.Set("builtInPlatesInitialized",
              json::Value(config.settings.builtInPlatesInitialized));
     root.Set("clockAnalog",
              json::Value(config.settings.clockAnalog));
+    root.Set("clockWide", json::Value(config.settings.clockWide));
     json::Value clockColors(json::Value::Type::Object);
     for (const auto& [key, field] : kDigitalClockColorFields)
     {

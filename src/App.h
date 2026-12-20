@@ -105,6 +105,10 @@ private:
         kMenuGoogle = 31,
         kMenuBing = 32,
         kMenuBaidu = 33,
+        kMenuToggleDownloads = 34,
+        kMenuAddDownloads = 35,
+        kMenuDownloadDisplayBase = 36, // 36..38
+        kMenuRemoveDownloadsBase = 31000,
         kMenuAddRunningBase = 1000,
         kMenuCollectionRemoveEntryBase = 20000,
         kMenuCollectionItemBase = 30000,
@@ -159,6 +163,7 @@ private:
     void ToggleBuiltInDockApp(DockItemKind kind);
     void RefreshClock();
     void RefreshTrash(bool force = false);
+    void RefreshDownloadStack();
     void EmptyTrash();
     void OpenTrashProperties();
     void LoadItems();
@@ -289,6 +294,7 @@ private:
         PlateStyle originalPlate;
         ComPtr<IWICBitmap> originalIconSource;
         bool originalClockAnalog = false;
+        bool originalClockWide = false;
         DigitalClockColors originalDigitalClockColors;
 
         std::wstring pendingIconPath;
@@ -337,7 +343,8 @@ private:
         int mode = 0;
         int edge = 0;
         int overallScale = 89;
-        int spacing = 8;
+        int downloadDisplay = 2;
+
         int magnify = 16;
         bool autoHide = false;
         int autoHideDelay = 250;
@@ -560,6 +567,15 @@ private:
     int clockDayOfMonth_ = 1;
     int clockDay_ = -1;
     std::future<std::pair<int64_t, int64_t>> trashQuery_;
+    struct DownloadPreview
+    {
+        std::vector<std::wstring> folders;
+        std::vector<ULONGLONG> stamps;
+        ComPtr<IWICBitmap> images[3];
+    };
+    std::future<DownloadPreview> downloadQuery_;
+    std::vector<std::wstring> previewFolders_;
+    std::vector<ULONGLONG> previewStamps_;
     std::chrono::steady_clock::time_point nextTrashQuery_{};
     std::chrono::steady_clock::time_point trashBurstDeadline_{};
     int64_t trashItemCount_ = -1;

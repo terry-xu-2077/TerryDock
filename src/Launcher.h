@@ -11,8 +11,8 @@
 //   * Search - Spotlight style: a large search field with ranked results.
 //
 // Drawn with Direct2D on a layered window, matching MacUi menus.
-// Text input is self-drawn and keeps a system
-// caret so the IME composition/candidate windows follow it.
+// Preedit text stays inline and separate from the committed query.
+// Windows owns candidate selection and the candidate window.
 
 #include "Common.h"
 #include "Config.h"
@@ -243,6 +243,9 @@ private:
     void ShowPowerMenu();
     void InsertText(const std::wstring& text);
     void Backspace();
+    void UpdateComposition(LPARAM flags);
+    void PositionCandidates(DWORD mask = 1);
+    void CancelComposition();
 
     HWND owner_ = nullptr;
     HWND hwnd_ = nullptr;
@@ -294,6 +297,17 @@ private:
     D2D1_POINT_2F pressPoint_{};    // content coordinates
     D2D1_POINT_2F dragPoint_{};     // content coordinates
     std::wstring query_;
+    struct Composition
+    {
+        bool active = false;
+        std::wstring text;
+        UINT32 cursor = 0;
+        RECT line{};        // Visible edit line, in physical client pixels
+        POINT start{};      // Anchor for the candidate list
+        POINT caret{};
+        float origin = 0;   // Shifted layout origin, in client DIPs
+        ComPtr<IDWriteTextLayout> layout;
+    } ime_;
     int selected_ = 0;
     float scroll_ = 0.0f;
     Hit hover_;

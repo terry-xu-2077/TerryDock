@@ -6,6 +6,7 @@
 #include <thread>
 
 #include <map>
+#include <imm.h>
 #include <shellapi.h>
 #include <shlobj.h>
 
@@ -1016,6 +1017,7 @@ void Launcher::Hide()
         return;
     }
     visible_ = false;
+    CancelComposition();
     hiddenAt_ = GetTickCount64();
     KillTimer(hwnd_, kFrameTimer);
     KillTimer(hwnd_, kCaretTimer);
@@ -1148,7 +1150,7 @@ void Launcher::PollWeb()
         KillTimer(hwnd_, kWebTimer);
         return;
     }
-    if (menuOpen_ || pressed_.target != Target::None || GetTickCount64() < webDue_) return;
+    if (ime_.active || menuOpen_ || pressed_.target != Target::None || GetTickCount64() < webDue_) return;
     if (suggestions_.valid())
     {
         if (suggestions_.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
@@ -1279,6 +1281,32 @@ void Launcher::UpdateResults()
             || c == L'（';
     };
 
+    // Accept skipped letters only within a single word, starting at its
+    // first letter. Keep these matches below direct names and initials.
+    const bool allowGaps = q.size() >= 2 && std::all_of(q.begin(), q.end(),
+        [](wchar_t c) { return c >= L'a' && c <= L'z'; });
+    auto matchesWord = [&](std::wstring_view name)
+    {
+        size_t matched = 0;
+        bool start = true;
+        for (wchar_t c : name)
+        {
+            if (isSeparator(c))
+            {
+                matched = 0;
+                start = true;
+                continue;
+            }
+            if ((start || matched > 0) && c == q[matched])
+            {
+                ++matched;
+                if (matched == q.size()) return true;
+            }
+            start = false;
+        }
+        return false;
+    };
+
     std::vector<std::pair<int, int>> scored;   // score, index
     for (size_t i = 0; i < apps.size(); ++i)
     {
@@ -1329,6 +1357,10 @@ void Launcher::UpdateResults()
                      && app.lowerTarget.find(q) != std::wstring::npos)
             {
                 score = 5;
+            }
+            else if (allowGaps && matchesWord(name))
+            {
+                score = 6;
             }
         }
 
@@ -2235,10 +2267,10 @@ void Launcher::DrawField()
                       glyph, brush_.Get());
 
     IDWriteTextFormat* format = big ? bigFieldFormat_.Get() : fieldFormat_.Get();
-    const bool preview = big && selected_ >= 0 && selected_ < VisibleCount();
+    const bool preview = big && !ime_.active && selected_ >= 0 && selected_ < VisibleCount();
     const D2D1_RECT_F textArea = D2D1::RectF(textLeft, field.top,
         field.right - (preview ? 44.0f : 10.0f), field.bottom);
-    if (query_.empty())
+    if (query_.empty() && ime_.text.empty())
     {
         const wchar_t* placeholder = big ? T(L"搜索应用、文件和文件夹") : T(L"搜索应用");
         brush_->SetColor(big ? WithAlpha(p.menuText, 0.62f) : p.tertiaryText);
@@ -2246,20 +2278,33 @@ void Launcher::DrawField()
                           format, textArea, brush_.Get());
     }
 
-    float textWidth = 0.0f;
+    const auto committed = static_cast<UINT32>(query_.size());
+    const auto pending = static_cast<UINT32>(ime_.text.size());
+    const auto display = query_ + ime_.text;
+    float textWidth = 0.0f, preeditStart = 0.0f, cursor = 0.0f;
     ComPtr<IDWriteTextLayout> layout;
-    if (!query_.empty() && ui::DirectWrite()
+    if (!display.empty() && ui::DirectWrite()
         && SUCCEEDED(ui::DirectWrite()->CreateTextLayout(
-            query_.c_str(), static_cast<UINT32>(query_.size()), format,
+            display.c_str(), static_cast<UINT32>(display.size()), format,
             10000.0f, textArea.bottom - textArea.top, &layout)))
     {
         DWRITE_TEXT_METRICS metrics{};
         layout->GetMetrics(&metrics);
         textWidth = metrics.widthIncludingTrailingWhitespace;
+        cursor = preeditStart = textWidth;
+        if (pending)
+        {
+            layout->SetUnderline(TRUE, DWRITE_TEXT_RANGE{committed, pending});
+            DWRITE_HIT_TEST_METRICS hit{};
+            float y = 0;
+            layout->HitTestTextPosition(committed, FALSE, &preeditStart, &y, &hit);
+            if (ime_.cursor < pending)
+                layout->HitTestTextPosition(committed + ime_.cursor, FALSE, &cursor, &y, &hit);
+        }
     }
 
     const float available = textArea.right - textArea.left - 4.0f;
-    const float shift = (std::max)(0.0f, textWidth - available);
+    const float shift = (std::min)(cursor, (std::max)(0.0f, textWidth - available));
     if (layout)
     {
         target_->PushAxisAlignedClip(textArea, D2D1_ANTIALIAS_MODE_ALIASED);
@@ -2297,7 +2342,7 @@ void Launcher::DrawField()
     }
 
     // Caret.
-    const float caretX = textArea.left + textWidth - shift + 1.0f;
+    const float caretX = textArea.left + cursor - shift + 1.0f;
     const float caretH = big ? 24.0f : 17.0f;
     const float cy = (field.top + field.bottom) * 0.5f;
     if (caretOn_)
@@ -2309,11 +2354,16 @@ void Launcher::DrawField()
                                brush_.Get());
     }
 
-    // The system caret only tells the IME where to put its windows.
-    const int x = static_cast<int>(std::lround((body_.left + caretX) * scale_));
-    const int y = static_cast<int>(std::lround(
-        (body_.top + cy - caretH * 0.5f) * scale_));
-    SetCaretPos(x, y);
+    // A layered window has no native EDIT. Keep its IME coordinates in
+    // sync with the same DirectWrite layout used to paint the field.
+    const auto px = [&](float dip) { return static_cast<LONG>(std::lround(dip * scale_)); };
+    ime_.line = {px(body_.left + textArea.left), px(body_.top + cy - caretH * 0.5f),
+                 px(body_.left + textArea.right), px(body_.top + cy + caretH * 0.5f + 4)};
+    ime_.origin = body_.left + textArea.left - shift;
+    ime_.start = {(std::max)(ime_.line.left, px(ime_.origin + preeditStart)), ime_.line.top};
+    ime_.caret = {px(body_.left + caretX), ime_.line.top};
+    if (ime_.active) ime_.layout = layout;
+    if (GetFocus() == hwnd_) SetCaretPos(ime_.caret.x, ime_.caret.y);
 }
 
 D2D1_RECT_F Launcher::SnapToPixels(const D2D1_RECT_F& rect) const
@@ -3355,6 +3405,70 @@ void Launcher::ShowPowerMenu()
     }
 }
 
+void Launcher::PositionCandidates(DWORD mask)
+{
+    if (!visible_ || GetFocus() != hwnd_) return;
+    HIMC context = ImmGetContext(hwnd_);
+    if (!context) return;
+    for (DWORD i = 0; i < 4; ++i)
+    {
+        if (!(mask & (1u << i))) continue;
+        CANDIDATEFORM form{};
+        form.dwIndex = i;
+        form.dwStyle = CFS_EXCLUDE;
+        form.ptCurrentPos = ime_.start;
+        form.rcArea = ime_.line;
+        ImmSetCandidateWindow(context, &form);
+    }
+    ImmReleaseContext(hwnd_, context);
+}
+
+void Launcher::CancelComposition()
+{
+    if (!ime_.active) return;
+    ime_ = {};
+    if (HIMC context = ImmGetContext(hwnd_))
+    {
+        ImmNotifyIME(context, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+        ImmReleaseContext(hwnd_, context);
+    }
+}
+
+void Launcher::UpdateComposition(LPARAM flags)
+{
+    if (!visible_) return;
+    HIMC context = ImmGetContext(hwnd_);
+    if (!context) return;
+    const auto read = [context](DWORD kind) {
+        const LONG bytes = ImmGetCompositionStringW(context, kind, nullptr, 0);
+        if (bytes <= 0 || bytes % sizeof(wchar_t)) return std::wstring{};
+        std::wstring text(bytes / sizeof(wchar_t), L'\0');
+        const LONG copied = ImmGetCompositionStringW(context, kind, text.data(), bytes);
+        text.resize(copied > 0 ? copied / sizeof(wchar_t) : 0);
+        return text;
+    };
+
+    // An IME may commit one clause and start the next in the same message.
+    std::wstring result;
+    if (flags & GCS_RESULTSTR)
+    {
+        result = read(GCS_RESULTSTR);
+        ime_.text.clear();
+    }
+    if (flags & GCS_COMPSTR) ime_.text = read(GCS_COMPSTR);
+    if (!flags) ime_.text.clear();
+    const LONG cursor = ImmGetCompositionStringW(context, GCS_CURSORPOS, nullptr, 0);
+    ImmReleaseContext(hwnd_, context);
+
+    ime_.cursor = cursor < 0 ? static_cast<UINT32>(ime_.text.size())
+        : (std::min)(static_cast<UINT32>(cursor), static_cast<UINT32>(ime_.text.size()));
+    ime_.active = !ime_.text.empty();
+    caretOn_ = true;
+    if (!result.empty()) InsertText(result);
+    else Render();
+    if (ime_.active) PositionCandidates();
+}
+
 void Launcher::InsertText(const std::wstring& text)
 {
     for (wchar_t c : text)
@@ -3430,6 +3544,63 @@ LRESULT Launcher::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
         }
         break;
 
+    case WM_IME_SETCONTEXT:
+        // The IME still handles candidates. Suppress only its floating
+        // composition window, since DrawField paints the preedit inline.
+        return DefWindowProcW(hwnd_, message, wParam,
+                              lParam & ~static_cast<LPARAM>(ISC_SHOWUICOMPOSITIONWINDOW));
+
+    case WM_IME_STARTCOMPOSITION:
+        if (visible_)
+        {
+            ime_.active = true;
+            caretOn_ = true;
+            PositionCandidates();
+        }
+        return 0;
+
+    case WM_IME_COMPOSITION:
+        UpdateComposition(lParam);
+        return 0; // DefWindowProc would emit the committed string again.
+
+    case WM_IME_ENDCOMPOSITION:
+        ime_.active = false;
+        ime_.text.clear();
+        ime_.cursor = 0;
+        ime_.layout.Reset();
+        caretOn_ = true;
+        Render();
+        return 0;
+
+    case WM_IME_NOTIFY:
+        if (wParam == IMN_OPENCANDIDATE) PositionCandidates(static_cast<DWORD>(lParam));
+        break;
+
+    case WM_IME_REQUEST:
+        if (wParam == IMR_QUERYCHARPOSITION && lParam && visible_)
+        {
+            auto* position = reinterpret_cast<IMECHARPOSITION*>(lParam);
+            if (position->dwSize < sizeof(*position) || position->dwCharPos > ime_.text.size())
+                return FALSE;
+            POINT pt = ime_.start;
+            if (position->dwCharPos && ime_.layout)
+            {
+                DWRITE_HIT_TEST_METRICS hit{};
+                float x = 0, y = 0;
+                const auto offset = static_cast<UINT32>(query_.size()) + position->dwCharPos;
+                if (SUCCEEDED(ime_.layout->HitTestTextPosition(offset, FALSE, &x, &y, &hit)))
+                    pt.x = std::clamp(std::lround((ime_.origin + x) * scale_),
+                                      ime_.line.left, ime_.line.right);
+            }
+            ClientToScreen(hwnd_, &pt);
+            position->pt = pt;
+            position->cLineHeight = ime_.line.bottom - ime_.line.top;
+            position->rcDocument = ime_.line;
+            MapWindowPoints(hwnd_, nullptr, reinterpret_cast<POINT*>(&position->rcDocument), 2);
+            return TRUE;
+        }
+        break;
+
     case WM_SETFOCUS:
         CreateCaret(hwnd_, nullptr, 2,
                     static_cast<int>(std::lround(22.0f * scale_)));
@@ -3437,6 +3608,7 @@ LRESULT Launcher::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
         return 0;
 
     case WM_KILLFOCUS:
+        CancelComposition();
         DestroyCaret();
         return 0;
 
@@ -3650,6 +3822,11 @@ LRESULT Launcher::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
 
     case WM_KEYDOWN:
     {
+        if (ime_.active)
+        {
+            if (wParam == VK_ESCAPE) { CancelComposition(); Render(); return 0; }
+            break;
+        }
         const bool control = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
         switch (wParam)
@@ -3732,6 +3909,7 @@ LRESULT Launcher::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
 
     case WM_CHAR:
     {
+        if (!visible_ || ime_.active) return 0;
         const wchar_t c = static_cast<wchar_t>(wParam);
         if (c == 8)
         {

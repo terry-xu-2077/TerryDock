@@ -841,6 +841,38 @@ void DockRenderer::DrawDivider(float x, float top, float bottom)
     indicatorBrush_->SetOpacity(oldOpacity);
 }
 
+void DockRenderer::DrawDownloadStack(ID2D1Bitmap* const* images, int count,
+                                     const D2D1_RECT_F& bounds)
+{
+    if (!rt_ || !badgeBrush_ || count < 1) return;
+    const DockTransform transform(edge_, logicalWidth_, logicalHeight_);
+    const auto face = transform.ToPhysical(bounds);
+    const float size = face.right - face.left;
+    const float cx = (face.left + face.right) * 0.5f;
+    const float cy = (face.top + face.bottom) * 0.5f;
+    for (int i = count - 1; i >= 0; --i)
+    {
+        const float layer = count > 1 ? float(i) / (count - 1) : 0.f;
+        const float half = size * (count > 1 ? 0.404f - layer * 0.056f : 0.47f);
+        const float y = cy + (count > 1 ? size * (0.082f - 0.175f * layer) : 0.f);
+        const float angle = i == 0 ? 0.f : (i == 1 ? -8.f : 9.f);
+        rt_->SetTransform(D2D1::Matrix3x2F::Rotation(angle, D2D1::Point2F(cx, y)));
+        const float rim = size * 0.029f;
+        const float radius = size * 0.075f;
+        const auto card = D2D1::RoundedRect(D2D1::RectF(cx-half, y-half, cx+half, y+half), radius, radius);
+        badgeBrush_->SetColor(D2D1::ColorF(0.f, 0.f, 0.f, 0.38f));
+        rt_->DrawRoundedRectangle(card, badgeBrush_.Get(), rim);
+        badgeBrush_->SetColor(D2D1::ColorF(0.97f, 0.98f, 1.f));
+        rt_->FillRoundedRectangle(card, badgeBrush_.Get());
+        const auto pixels = images[i]->GetPixelSize();
+        const float scale = (half - rim) / (std::max)(pixels.width, pixels.height);
+        const float w = pixels.width * scale, h = pixels.height * scale;
+        rt_->DrawBitmap(images[i], D2D1::RectF(cx-w, y-h, cx+w, y+h), 1.f,
+                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+    }
+    rt_->SetTransform(transform.Matrix());
+}
+
 void DockRenderer::DrawIcon(ID2D1Bitmap* bitmap, const D2D1_RECT_F& destination)
 {
     if (!rt_ || !bitmap)
@@ -1004,7 +1036,7 @@ void DockRenderer::DrawDigitalClock(const D2D1_RECT_F& iconLogicalRect,
     if (clockFaceBrush_)
     {
         clockFaceBrush_->SetCenter(D2D1::Point2F(cx, face.bottom));
-        clockFaceBrush_->SetRadiusX(size * 0.67f);
+        clockFaceBrush_->SetRadiusX((face.right - face.left) * 0.67f);
         clockFaceBrush_->SetRadiusY(size * 0.49f);
         fill = clockFaceBrush_.Get();
     }
@@ -1019,13 +1051,21 @@ void DockRenderer::DrawDigitalClock(const D2D1_RECT_F& iconLogicalRect,
     const float divider = size * 0.022f;
     const float dividerHalfWidth = size * 0.343f;
     badgeBrush_->SetColor(ClockColor(colors.divider));
+    const bool wide = face.right - face.left > size * 1.5f;
+    if (wide)
+    {
+        for (float dy : {-0.12f, 0.12f})
+            rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy + dy * size),
+                size * 0.046f, size * 0.046f), badgeBrush_.Get());
+    }
+    else
     rt_->FillRoundedRectangle(
         D2D1::RoundedRect(D2D1::RectF(cx - dividerHalfWidth, cy - divider,
                                       cx + dividerHalfWidth, cy + divider),
                           divider, divider),
         badgeBrush_.Get());
 
-    auto drawRow = [&](int value, float centerY, COLORREF color)
+    auto drawRow = [&](float x, int value, float centerY, COLORREF color)
     {
         badgeBrush_->SetColor(ClockColor(color));
         for (int column = 0; column < 2; ++column)
@@ -1036,10 +1076,10 @@ void DockRenderer::DrawDigitalClock(const D2D1_RECT_F& iconLogicalRect,
                 continue;
             }
             const auto& bounds = digit.bounds;
-            const float scaleY = size * 0.335f / (bounds.bottom - bounds.top);
-            const float scaleX = (std::min)(scaleY * 1.27f,
-                                           size * 0.282f / (bounds.right - bounds.left));
-            const float centerX = cx + (column == 0 ? -0.198f : 0.198f) * size;
+            const float scaleY = size * (wide ? 0.55f : 0.335f) / (bounds.bottom - bounds.top);
+            const float scaleX = (std::min)(scaleY * (wide ? 1.0f : 1.27f),
+                                           size * (wide ? 0.35f : 0.282f) / (bounds.right - bounds.left));
+            const float centerX = x + (column == 0 ? -0.198f : 0.198f) * size;
             rt_->SetTransform(D2D1::Matrix3x2F(
                 scaleX, 0.0f, 0.0f, scaleY,
                 centerX - scaleX * (bounds.left + bounds.right) * 0.5f,
@@ -1047,8 +1087,10 @@ void DockRenderer::DrawDigitalClock(const D2D1_RECT_F& iconLogicalRect,
             rt_->FillGeometry(digit.outline.Get(), badgeBrush_.Get());
         }
     };
-    drawRow(std::clamp(hour, 0, 23), cy - size * 0.245f, colors.hours);
-    drawRow(std::clamp(minute, 0, 59), cy + size * 0.245f, colors.minutes);
+    const float dx = wide ? (face.right - face.left) * 0.25f : 0.0f;
+    const float dy = wide ? 0.0f : size * 0.245f;
+    drawRow(cx - dx, std::clamp(hour, 0, 23), cy - dy, colors.hours);
+    drawRow(cx + dx, std::clamp(minute, 0, 59), cy + dy, colors.minutes);
     rt_->SetTransform(transform.Matrix());
 }
 

@@ -90,7 +90,7 @@ LayoutMetrics MakeMetrics(const DockSettings& settings, float dpiScale);
 
 DockGeometry ComputeGeometry(int itemCount, const LayoutMetrics& metrics,
                              DockEdge edge = DockEdge::Bottom,
-                             bool hasGroupDivider = false);
+                             int dividerCount = 0);
 
 SurfaceMargins ComputeMargins(const LayoutMetrics& metrics,
                               DockEdge edge = DockEdge::Bottom);

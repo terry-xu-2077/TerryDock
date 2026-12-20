@@ -619,7 +619,7 @@ namespace
 
 constexpr float kMenuMargin = 14.0f;   // shadow area around the body
 constexpr float kMenuPad = 5.0f;
-constexpr float kMenuItemH = 24.0f;
+
 constexpr float kMenuSepH = 9.0f;
 constexpr float kMenuHeaderH = 22.0f;
 constexpr float kMenuRadius = 9.0f;
@@ -655,6 +655,7 @@ public:
         dark_ = SystemUsesDarkTheme();
         palette_ = &GetPalette(dark_);
         text_ = MakeFormat(13.0f, DWRITE_FONT_WEIGHT_NORMAL);
+        folderTitle_ = MakeFormat(14.f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
         header_ = options_.bubbleTip
             ? MakeFormat(11.0f, DWRITE_FONT_WEIGHT_NORMAL)
             : MakeFormat(11.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
@@ -901,7 +902,9 @@ private:
         {
             if (item.type == MenuItem::Type::Command)
             {
-                textW = std::max(textW, Measure(item.text, text_.Get()));
+                const float width = item.folderAction.empty() ? Measure(item.text, text_.Get())
+                    : Measure(item.text, folderTitle_.Get()) + Measure(item.folderAction, text_.Get()) + 52.f;
+                textW = std::max(textW, width);
                 level->hasCheck = level->hasCheck || item.checked;
                 level->hasIcon = level->hasIcon || static_cast<bool>(item.icon);
                 level->hasChildren =
@@ -913,8 +916,8 @@ private:
             }
         }
 
-        const float itemH = options_.largeIcons ? 32.0f : kMenuItemH;
-        const float iconSlot = options_.largeIcons ? 30.0f : 24.0f;
+        const float itemH = options_.RowHeight();
+        const float iconSlot = options_.IconSlot();
 
         level->textLeft = kMenuPad + 10.0f
             + (level->hasCheck ? 16.0f : 0.0f)
@@ -933,7 +936,7 @@ private:
         {
             const float h = item.type == MenuItem::Type::Separator ? kMenuSepH
                 : item.type == MenuItem::Type::Header ? kMenuHeaderH
-                                                      : itemH;
+                : !item.folderAction.empty() ? 26.f : itemH;
             level->rects.push_back(D2D1::RectF(kMenuPad, y, width - kMenuPad,
                                                y + h));
             y += h;
@@ -1228,6 +1231,47 @@ private:
             const D2D1_COLOR_F color = !item.enabled ? (options_.bubbleTip ? row.menuText : row.menuDisabledText)
                 : highlighted ? row.onAccent : row.menuText;
 
+            if (!item.folderAction.empty())
+            {
+                if (!highlighted)
+                    FillRoundRect(rt, brush, r, kMenuItemRadius, Fade(color, 0.075f));
+                constexpr float arrowScale = 12.f;
+                const float cx = r.right - 17.f;
+                const float end = cx - 12.f;
+                const float start = end - std::ceil(Measure(item.folderAction, text_.Get())) - 2.f;
+                brush->SetColor(color);
+                rt->DrawText(item.text.c_str(), static_cast<UINT32>(item.text.size()), folderTitle_.Get(),
+                    D2D1::RectF(r.left + 10.f, r.top, start - 8.f, r.bottom), brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                brush->SetColor(Fade(color, highlighted ? 1.f : 0.78f));
+                rt->DrawText(item.folderAction.c_str(), static_cast<UINT32>(item.folderAction.size()),
+                    text_.Get(), D2D1::RectF(start, r.top, end, r.bottom), brush);
+
+                auto point = [&](float x, float y) {
+                    return D2D1::Point2F(cx + x * arrowScale, cy + y * arrowScale);
+                };
+                ComPtr<ID2D1Factory> factory;
+                rt->GetFactory(factory.AddressOf());
+                ComPtr<ID2D1PathGeometry> path;
+                ComPtr<ID2D1GeometrySink> sink;
+                if (SUCCEEDED(factory->CreatePathGeometry(path.AddressOf()))
+                    && SUCCEEDED(path->Open(sink.AddressOf())))
+                {
+                    sink->BeginFigure(point(-0.58f, 0.36f), D2D1_FIGURE_BEGIN_FILLED);
+                    sink->AddBezier(D2D1::BezierSegment(point(-0.54f, -0.12f),
+                        point(-0.22f, -0.26f), point(0.07f, -0.26f)));
+                    sink->AddLine(point(0.07f, -0.5f));
+                    sink->AddLine(point(0.58f, -0.03f));
+                    sink->AddLine(point(0.07f, 0.43f));
+                    sink->AddLine(point(0.07f, 0.17f));
+                    sink->AddBezier(D2D1::BezierSegment(point(-0.2f, 0.12f),
+                        point(-0.38f, 0.15f), point(-0.58f, 0.36f)));
+                    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+
+                    if (SUCCEEDED(sink->Close())) rt->FillGeometry(path.Get(), brush);
+                }
+                continue;
+            }
+
             float x = r.left + 10.0f;
             if (level.hasCheck)
             {
@@ -1239,13 +1283,17 @@ private:
             }
             if (level.hasIcon)
             {
-                const float iconSz = options_.largeIcons ? 22.0f : 16.0f;
-                const float iconSlot = options_.largeIcons ? 30.0f : 24.0f;
+                const float iconSz = options_.IconSize();
+                const float iconSlot = options_.IconSlot();
                 if (level.icons[i])
                 {
+                    const auto pixels = level.icons[i]->GetPixelSize();
+                    const float scale = iconSz / (std::max)({1u, pixels.width, pixels.height});
+                    const float halfW = pixels.width * scale * 0.5f;
+                    const float halfH = pixels.height * scale * 0.5f;
+                    const float cx = x + iconSz * 0.5f;
                     rt->DrawBitmap(level.icons[i].Get(),
-                                   D2D1::RectF(x, cy - iconSz * 0.5f,
-                                               x + iconSz, cy + iconSz * 0.5f),
+                                   D2D1::RectF(cx - halfW, cy - halfH, cx + halfW, cy + halfH),
                                    item.enabled ? 1.0f : 0.4f);
                 }
                 x += iconSlot;
@@ -1612,6 +1660,7 @@ private:
     const Palette* palette_ = nullptr;
     ComPtr<IDWriteTextFormat> text_;
     ComPtr<IDWriteTextFormat> header_;
+    ComPtr<IDWriteTextFormat> folderTitle_;
     std::vector<std::unique_ptr<Level>> levels_;
     Pending pendingOpen_;
     Pending pendingClose_;

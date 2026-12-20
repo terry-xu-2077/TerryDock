@@ -155,6 +155,7 @@ target_link_libraries(LightDock PRIVATE
     shell32
     shlwapi
     user32
+    imm32
     gdi32
     winmm
     winhttp

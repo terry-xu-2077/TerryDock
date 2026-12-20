@@ -954,6 +954,7 @@ enum class SystemDockGlyph
     Search,
     Clock,
     Collection,
+
     SystemTray,
 };
 
@@ -1115,6 +1116,7 @@ ComPtr<IWICBitmap> CreateSystemDockGlyph(IWICImagingFactory* wic,
         drawSeg(cx, cy, cx, cy - 48.0f, 7.5f, r, g, b);
         drawSeg(cx, cy, cx + 36.0f, cy + 20.0f, 7.5f, 255, 159, 10);
     }
+
     else if (glyph == SystemDockGlyph::Collection)
     {
         // Four clean rounded tiles forming a 2x2 stack grid.
@@ -1385,6 +1387,23 @@ std::wstring NormalizeFolderPath(std::wstring path)
     return path;
 }
 
+const std::wstring& DownloadsPath()
+{
+    static const std::wstring path = [] {
+        PWSTR raw = nullptr;
+        SHGetKnownFolderPath(FOLDERID_Downloads, KF_FLAG_DEFAULT, nullptr, &raw);
+        std::wstring result = raw ? NormalizeFolderPath(raw) : std::wstring{};
+        CoTaskMemFree(raw);
+        return result;
+    }();
+    return path;
+}
+
+bool IsDownloadsPath(const std::wstring& path)
+{
+    return !DownloadsPath().empty() && EqualsIgnoreCase(NormalizeFolderPath(path), DownloadsPath());
+}
+
 ULONGLONG FolderWriteStamp(const std::wstring& folderPath)
 {
     WIN32_FILE_ATTRIBUTE_DATA data{};
@@ -1419,7 +1438,7 @@ std::wstring FriendlyCollectionItemName(const std::wstring& fileName,
 }
 
 std::vector<CollectionEntry> EnumerateFolderCollectionEntries(
-    const std::wstring& folderPath)
+    const std::wstring& folderPath, bool downloads = false, size_t limit = 3)
 {
     std::vector<CollectionEntry> result;
     if (!IsDirectoryPath(folderPath))
@@ -1439,8 +1458,10 @@ std::vector<CollectionEntry> EnumerateFolderCollectionEntries(
     {
         CollectionEntry entry;
         bool isDir = false;
+
     };
     std::vector<RawItem> items;
+
 
     WIN32_FIND_DATAW fd{};
     HANDLE find = FindFirstFileW(pattern.c_str(), &fd);
@@ -1464,6 +1485,14 @@ std::vector<CollectionEntry> EnumerateFolderCollectionEntries(
 
         const bool isDir =
             (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        if (downloads)
+        {
+            const auto ext = GetFileExtension(fileName);
+            if (ext == L".crdownload" || ext == L".part" || ext == L".tmp"
+                || ext == L".downloading" || ext == L".download" || ext == L".td"
+                || ext == L".xltd" || ext == L".aria2" || ext == L".bc!") continue;
+        }
+        if (downloads && isDir) continue;
         std::wstring fullPath = base;
         if (!fullPath.empty() && fullPath.back() != L'\\')
         {
@@ -1472,12 +1501,13 @@ std::vector<CollectionEntry> EnumerateFolderCollectionEntries(
         fullPath += fileName;
 
         CollectionEntry entry;
-        entry.name = FriendlyCollectionItemName(fileName, isDir);
+        entry.name = downloads ? fileName : FriendlyCollectionItemName(fileName, isDir);
         entry.path = std::move(fullPath);
         entry.resolvedPath = entry.path;
 
         RawItem raw;
         raw.entry = std::move(entry);
+        raw.entry.created = fd.ftCreationTime;
         raw.isDir = isDir;
         items.push_back(std::move(raw));
     }
@@ -1486,14 +1516,20 @@ std::vector<CollectionEntry> EnumerateFolderCollectionEntries(
     FindClose(find);
 
     std::sort(items.begin(), items.end(),
-              [](const RawItem& a, const RawItem& b)
+              [downloads](const RawItem& a, const RawItem& b)
               {
+                  if (downloads)
+                  {
+                      const LONG order = CompareFileTime(&a.entry.created, &b.entry.created);
+                      if (order != 0) return order > 0;
+                  }
                   if (a.isDir != b.isDir)
                   {
                       return a.isDir > b.isDir;
                   }
                   return _wcsicmp(a.entry.name.c_str(), b.entry.name.c_str()) < 0;
               });
+    if (downloads && items.size() > limit) items.resize(limit);
 
     result.reserve(items.size());
     for (RawItem& raw : items)
@@ -1945,6 +1981,13 @@ std::unique_ptr<DockItem> App::CreateBuiltInDockItem(DockItemKind kind)
             icons_.Factory(), SystemDockGlyph::Search);
         break;
 
+    case DockItemKind::DownloadsWidget:
+        item->id = L"__lightdock_downloads";
+        item->name = UiText(L"下载");
+        item->iconSource = icons_.LoadDownloadsIcon(256);
+        if (!item->iconSource) item->iconSource = icons_.Inspect(DownloadsPath(), 256).icon;
+        break;
+
     case DockItemKind::TrashWidget:
         item->id = L"__lightdock_trash";
         item->name = UiText(L"回收站");
@@ -2071,6 +2114,61 @@ void App::OnTrashChanged()
         trashBurstDeadline_ = now + std::chrono::seconds(4);
     }
     nextTrashQuery_ = (std::min)(now + std::chrono::milliseconds(750), trashBurstDeadline_);
+}
+
+void App::RefreshDownloadStack()
+{
+    auto pos = std::find_if(items_.begin(), items_.end(),
+        [](const auto& item) { return item->IsDownloads(); });
+    if (pos == items_.end() || !config_.settings.downloadDisplay)
+    {
+        previewFolders_.clear();
+        return;
+    }
+    auto& item = **pos;
+    const auto& folders = config_.settings.downloadFolders;
+    if (downloadQuery_.valid())
+    {
+        if (downloadQuery_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+        auto result = downloadQuery_.get();
+        if (result.folders == folders)
+        {
+            previewFolders_ = std::move(result.folders);
+            previewStamps_ = std::move(result.stamps);
+            for (int i = 0; i < 3; ++i)
+                item.collectionPreviewSources[i] = std::move(result.images[i]);
+            item.ResetCollectionBitmaps();
+            WakeAnimation();
+        }
+    }
+    std::vector<ULONGLONG> stamps;
+    for (const auto& path : folders) stamps.push_back(FolderWriteStamp(path));
+    if (folders == previewFolders_ && stamps == previewStamps_) return;
+    downloadQuery_ = QueueShellQuery<DownloadPreview>([folders, stamps] {
+        DownloadPreview result;
+        result.folders = folders;
+        result.stamps = stamps;
+        IconLoader loader;
+        if (!loader.Initialize()) return result;
+        std::vector<CollectionEntry> recent;
+        for (const auto& path : folders)
+        {
+            auto batch = EnumerateFolderCollectionEntries(path, true);
+            recent.insert(recent.end(), batch.begin(), batch.end());
+        }
+        std::stable_sort(recent.begin(), recent.end(), [](const auto& a, const auto& b) {
+            return CompareFileTime(&a.created, &b.created) > 0;
+        });
+        int count = 0;
+        for (const auto& entry : recent)
+        {
+            auto image = loader.LoadMediaThumbnail(entry.path, 256);
+            if (!image) image = loader.Inspect(entry.path, 256).icon;
+            if (image) result.images[count++] = std::move(image);
+            if (count == 3) break;
+        }
+        return result;
+    });
 }
 
 void App::RefreshTrash(bool force)
@@ -2278,6 +2376,19 @@ void App::LoadItems()
     const std::wstring cacheDirectory = GetIconCacheDir();
     bool migratedPackagedPins = false;
 
+    auto& sources = config_.settings.downloadFolders;
+    if (sources.empty() && !DownloadsPath().empty())
+    {
+        sources.push_back(DownloadsPath());
+        migratedPackagedPins = true;
+    }
+    if (!config_.settings.downloadsInitialized)
+    {
+        items_.push_back(CreateBuiltInDockItem(DockItemKind::DownloadsWidget));
+        config_.settings.downloadsInitialized = true;
+        migratedPackagedPins = true;
+    }
+
     auto addBuiltInFromEntry = [&](DockItemKind kind, const AppEntry& entry)
     {
         if (HasBuiltInDockItem(kind))
@@ -2306,6 +2417,13 @@ void App::LoadItems()
 
     for (const AppEntry& entry : config_.apps)
     {
+        if (entry.id == L"__lightdock_downloads"
+            || (entry.collectionIsFolder && IsDownloadsPath(entry.targetPath)))
+        {
+            addBuiltInFromEntry(DockItemKind::DownloadsWidget, entry);
+            if (entry.id != L"__lightdock_downloads") migratedPackagedPins = true;
+            continue;
+        }
         if (entry.id == L"__lightdock_start")
         {
             addBuiltInFromEntry(DockItemKind::StartButton, entry);
@@ -2471,6 +2589,12 @@ void App::LoadItems()
 
 void App::RebuildItemPointers()
 {
+
+    // Preserve manual ordering within the launcher and running groups.
+    std::stable_sort(items_.begin(), items_.end(), [](const auto& a, const auto& b) {
+        if (a->group() != b->group()) return a->group() < b->group();
+        return a->IsDownloads() && b->kind == DockItemKind::TrashWidget;
+    });
     pointers_.clear();
     pointers_.reserve(items_.size());
 
@@ -2788,7 +2912,7 @@ void App::LaunchApplication(size_t index, bool forceNewInstance)
         return;
     }
 
-    if (item.kind == DockItemKind::Collection)
+    if (item.kind == DockItemKind::Collection || item.IsDownloads())
     {
         OpenCollectionMenu(index);
         return;
@@ -3970,7 +4094,7 @@ void App::AddMenuColorControls(ui::Form& form, bool& custom, COLORREF& color)
 void App::OpenCollectionMenu(size_t index)
 {
     if (index >= items_.size()
-        || items_[index]->kind != DockItemKind::Collection)
+        || (items_[index]->kind != DockItemKind::Collection && !items_[index]->IsDownloads()))
     {
         return;
     }
@@ -3992,9 +4116,12 @@ void App::OpenCollectionMenu(size_t index)
     std::vector<CollectionEntry> entries = item.collectionEntries;
     const bool isFolder = item.collectionIsFolder;
     const std::wstring folderPath = item.targetPath;
+    const auto sources = item.IsDownloads() ? config_.settings.downloadFolders
+                                             : std::vector<std::wstring>{};
+    constexpr UINT openSourceBase = 1000;
 
     ui::MenuOptions options;
-    options.largeIcons = true;
+
     options.minWidth = static_cast<int>(std::lround(210.0f * dpiScale_));
     const DockEdge edge = config_.settings.dockEdge;
     const bool vertical = edge == DockEdge::Left || edge == DockEdge::Right;
@@ -4020,11 +4147,23 @@ void App::OpenCollectionMenu(size_t index)
 
     using ui::MenuItem;
     std::vector<MenuItem> menu;
-    menu.push_back(MenuItem::Header(item.name));
+    if (!item.IsDownloads()) menu.push_back(MenuItem::Header(item.name));
+
 
     const std::wstring cacheDir = GetIconCacheDir();
+    const POINT tip = options.bubbleTip();
+    const HMONITOR monitor = MonitorFromPoint(tip, MONITOR_DEFAULTTONEAREST);
+    const float dpi = ui::MonitorDpi(monitor) / 96.0f;
+    options.dockIconSize = metrics_.iconSize / dpi;
+    const unsigned int sourceSize = (std::max)(96u,
+        static_cast<unsigned int>(std::ceil(metrics_.iconSize * 1.5f)));
     auto iconForEntry = [&](const CollectionEntry& entry) -> ComPtr<IWICBitmap>
     {
+        if (item.IsDownloads())
+        {
+            if (auto preview = icons_.LoadMediaThumbnail(entry.path, sourceSize))
+                return preview;
+        }
         if (!isFolder && !entry.iconFile.empty())
         {
             if (ComPtr<IWICBitmap> cached =
@@ -4033,10 +4172,80 @@ void App::OpenCollectionMenu(size_t index)
                 return cached;
             }
         }
-        return icons_.Inspect(entry.path, 48).icon;
+        return icons_.Inspect(entry.path, sourceSize).icon;
+    };
+    auto fileRow = [&](size_t index)
+    {
+        auto row = MenuItem::Command(kMenuCollectionItemBase + static_cast<UINT>(index),
+                                     entries[index].name);
+        auto bmp = iconForEntry(entries[index]);
+        row.icon = AsBitmapSource(bmp.Get());
+        return row;
     };
 
-    if (entries.empty())
+    MONITORINFO info{};
+    info.cbSize = sizeof(info);
+    GetMonitorInfoW(monitor, &info);
+    const RECT screen = info.rcMonitor;
+
+    float available = static_cast<float>(screen.bottom - screen.top);
+    if (!vertical)
+    {
+        available = (edge == DockEdge::Bottom ? tip.y - screen.top : screen.bottom - tip.y)
+            - options.bubbleTail - (std::max)(0.0f, metrics_.iconSize * metrics_.magnification - item.size);
+    }
+    const float rowHeight = options.RowHeight();
+    if (item.IsDownloads())
+    {
+        // Rank across all sources first, then group the winning rows for display.
+        constexpr int maxFiles = 12;
+        const float reserved = 12.f + options.bubbleBottomPadding + 35.f * sources.size();
+        const int capacity = std::clamp(static_cast<int>((available / dpi - reserved)
+            / options.RowHeight()), 0, maxFiles);
+        struct Candidate { size_t source; CollectionEntry file; };
+        std::vector<Candidate> candidates;
+        for (size_t i = 0; i < sources.size(); ++i)
+            for (auto& file : EnumerateFolderCollectionEntries(sources[i], true, maxFiles))
+                candidates.push_back({i, std::move(file)});
+        std::stable_sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) {
+            return CompareFileTime(&a.file.created, &b.file.created) > 0;
+        });
+        auto ticks = [](FILETIME t) {
+            return (static_cast<ULONGLONG>(t.dwHighDateTime) << 32) | t.dwLowDateTime;
+        };
+        constexpr ULONGLONG window = 14ULL * 86400 * 10000000;
+        const auto newest = candidates.empty() ? 0ULL : ticks(candidates.front().file.created);
+        std::vector<std::vector<CollectionEntry>> groups(sources.size());
+        std::vector<size_t> order;
+        int remaining = capacity;
+        for (auto& candidate : candidates)
+        {
+            if (!remaining || newest - ticks(candidate.file.created) > window) break;
+            auto& group = groups[candidate.source];
+            if (group.empty()) order.push_back(candidate.source);
+            group.push_back(std::move(candidate.file));
+            --remaining;
+        }
+        for (size_t i = 0; i < groups.size(); ++i)
+            if (groups[i].empty()) order.push_back(i);
+
+        for (size_t i : order)
+        {
+            if (!menu.empty()) menu.push_back(MenuItem::Separator());
+            auto name = GetFileName(sources[i]);
+            if (name.empty()) name = sources[i];
+            auto open = MenuItem::Command(openSourceBase + static_cast<UINT>(i), name);
+            open.folderAction = UiText(L"查看更多");
+            menu.push_back(std::move(open));
+            for (auto& entry : groups[i])
+            {
+                entries.push_back(std::move(entry));
+                menu.push_back(fileRow(entries.size() - 1));
+            }
+        }
+    }
+    else if (entries.empty())
+
     {
         menu.push_back(MenuItem::Command(
             kMenuCollectionItemBase,
@@ -4047,22 +4256,14 @@ void App::OpenCollectionMenu(size_t index)
     {
         // Reserve the pointer and optional folder action before splitting
         // long lists. Keep the original command IDs across overflow pages.
-        const POINT tip = options.bubbleTip();
-        const HMONITOR monitor = MonitorFromPoint(tip, MONITOR_DEFAULTTONEAREST);
-        MONITORINFO info{};
-        info.cbSize = sizeof(info);
-        GetMonitorInfoW(monitor, &info);
-        const RECT screen = info.rcMonitor;
-        const float dpi = ui::MonitorDpi(monitor) / 96.0f;
-        float available = static_cast<float>(screen.bottom - screen.top);
-        if (!vertical)
-        {
-            available = (edge == DockEdge::Bottom ? tip.y - screen.top : screen.bottom - tip.y)
-                - options.bubbleTail - (std::max)(0.0f, metrics_.iconSize * metrics_.magnification - item.size);
-        }
-        const float reserved = 34.0f + options.bubbleBottomPadding + (isFolder ? 41.0f : 0.0f);
-        const int slots = static_cast<int>((available / dpi - reserved) / 32.0f);
-        const size_t page = static_cast<size_t>(std::clamp(slots - 1, 1, 24));
+
+
+        const float reserved = 12.f + options.bubbleBottomPadding
+            + 22.f // header
+            + (isFolder ? rowHeight + 9.f : 0.f); // folder command and separator
+        const int slots = static_cast<int>((available / dpi - reserved) / rowHeight);
+        const bool needsMore = static_cast<int>(entries.size()) > slots;
+        const size_t page = static_cast<size_t>(std::clamp(slots - (needsMore ? 1 : 0), 1, 24));
         const size_t limit = (std::min)(entries.size(), size_t{100});
         std::vector<MenuItem> more;
         for (size_t first = ((limit - 1) / page) * page; ; first -= page)
@@ -4070,11 +4271,7 @@ void App::OpenCollectionMenu(size_t index)
             std::vector<MenuItem> rows;
             for (size_t i = first; i < (std::min)(limit, first + page); ++i)
             {
-                auto row = MenuItem::Command(kMenuCollectionItemBase + static_cast<UINT>(i),
-                                             entries[i].name);
-                auto bmp = iconForEntry(entries[i]);
-                row.icon = AsBitmapSource(bmp.Get());
-                rows.push_back(std::move(row));
+                rows.push_back(fileRow(i));
             }
             if (!more.empty())
             {
@@ -4130,7 +4327,12 @@ void App::OpenCollectionMenu(size_t index)
         return;
     }
 
-    if (cmd == kMenuCollectionOpenFolder)
+    if (cmd >= openSourceBase && cmd < kMenuCollectionItemBase
+        && cmd - openSourceBase < sources.size())
+    {
+        AppLauncher::Open(sources[cmd - openSourceBase]);
+    }
+    else if (cmd == kMenuCollectionOpenFolder)
     {
         AppLauncher::Open(folderPath);
     }
@@ -4185,8 +4387,8 @@ RECT App::ItemScreenRect(const DockItem& item) const
 {
     const float bottom = item.baselineBottom + item.bounceOffset;
     const D2D1_RECT_F logical = D2D1::RectF(
-        item.centerX - item.size * 0.5f, bottom - item.size,
-        item.centerX + item.size * 0.5f, bottom);
+        item.centerX - item.width * 0.5f, bottom - item.size,
+        item.centerX + item.width * 0.5f, bottom);
     const D2D1_RECT_F physical = dockTransform_.ToPhysical(logical);
     const RECT bounds = window_.GetBounds();
     return RECT{
@@ -4440,18 +4642,20 @@ void App::RebuildMetrics()
 
 void App::UpdateSurfaceAndGeometry()
 {
-    // The separator owns real horizontal space, so the surface, shadow,
-    // panel and hit bounds all include it when transient apps exist.
-    const auto firstTransient = std::find_if(
-        items_.begin(), items_.end(),
-        [](const std::unique_ptr<DockItem>& item)
-        {
-            return item->kind == DockItemKind::RunningTransient;
-        });
-    const bool hasGroupDivider =
-        firstTransient != items_.end() && firstTransient != items_.begin();
-    geometry_ = ComputeGeometry(static_cast<int>(items_.size()), metrics_,
-                                config_.settings.dockEdge, hasGroupDivider);
+    int dividerCount = 0;
+    for (size_t i = 1; i < items_.size(); ++i)
+        if (items_[i - 1]->group() != items_[i]->group()) ++dividerCount;
+    int slots = static_cast<int>(items_.size());
+    for (auto& item : items_)
+    {
+        item->wideClock = item->kind == DockItemKind::ClockWidget
+            && config_.settings.clockWide && !config_.settings.clockAnalog
+            && config_.settings.dockEdge != DockEdge::Left
+            && config_.settings.dockEdge != DockEdge::Right;
+        if (item->wideClock) ++slots;
+    }
+    geometry_ = ComputeGeometry(slots, metrics_,
+                                config_.settings.dockEdge, dividerCount);
     dockTransform_ = DockTransform(config_.settings.dockEdge,
         static_cast<float>(geometry_.surfaceWidth),
         static_cast<float>(geometry_.surfaceHeight));
@@ -5508,7 +5712,7 @@ float App::HoverStrength() const
     if (!items_.empty())
     {
         coreLeft = (std::min)(coreLeft, items_.front()->x);
-        coreRight = (std::max)(coreRight, items_.back()->x + items_.back()->size);
+        coreRight = (std::max)(coreRight, items_.back()->x + items_.back()->width);
     }
     return RowInfluenceFade(mouseX_, coreLeft, coreRight, fadeDistance);
 }
@@ -5701,7 +5905,7 @@ void App::Tick(double dt)
 
         for (int i = 0; i < static_cast<int>(items_.size()); ++i)
         {
-            if (!IsPersistentDockKind(items_[static_cast<size_t>(i)]->kind))
+            if (items_[static_cast<size_t>(i)]->group() != DockItem::Group::Launchers)
             {
                 continue;
             }
@@ -5759,7 +5963,7 @@ void App::Tick(double dt)
             && visualTarget != from
             && dragPlaceholderAmount_ > 0.001f)
         {
-            const float slot = items_[static_cast<size_t>(from)]->size
+            const float slot = items_[static_cast<size_t>(from)]->width
                 + metrics_.spacing;
 
             if (visualTarget > from)
@@ -6123,22 +6327,14 @@ void App::Render()
                              config_.settings.backgroundOpacity,
                              config_.settings.borderOpacity);
 
-    // macOS-style boundary between persistent launchers and temporary
-    // running applications. It follows the animated item centres, so the
-    // divider remains visually attached to the two groups while magnifying.
-    const auto firstTransient = std::find_if(
-        items_.begin(), items_.end(),
-        [](const std::unique_ptr<DockItem>& item)
-        {
-            return item->kind == DockItemKind::RunningTransient;
-        });
-    if (firstTransient != items_.end() && firstTransient != items_.begin())
+    for (size_t i = 1; i < items_.size(); ++i)
     {
-        const DockItem& right = **firstTransient;
-        const DockItem& left = **(firstTransient - 1);
+        const DockItem& left = *items_[i - 1];
+        const DockItem& right = *items_[i];
+        if (left.group() == right.group()) continue;
         // Centre the line in the visible empty gap, even when the two
         // neighbouring icons have different animated magnification.
-        const float dividerX = (left.x + left.size + right.x) * 0.5f;
+        const float dividerX = (left.x + left.width + right.x) * 0.5f;
         const float inset = metrics_.paddingY * 0.7f;
         renderer_.DrawDivider(
             dividerX,
@@ -6233,11 +6429,13 @@ void App::Render()
                 own.iconScale > 0.0f ? own.iconScale : 1.0f,
                 0.5f, 1.5f);
             const float faceSize = size * clockFill;
+            const float faceWidth = item->wideClock
+                ? (2.0f * size + metrics_.spacing * dropScale) * clockFill : faceSize;
             const float faceTop = plate.top + (size - faceSize) * 0.5f;
             const D2D1_RECT_F faceRect = D2D1::RectF(
-                item->centerX - faceSize * 0.5f,
+                item->centerX - faceWidth * 0.5f,
                 faceTop,
-                item->centerX + faceSize * 0.5f,
+                item->centerX + faceWidth * 0.5f,
                 faceTop + faceSize);
 
             if (!config_.settings.clockAnalog)
@@ -6307,6 +6505,37 @@ void App::Render()
                         }
                         return D2D1::ColorF(1, 1, 1, 1);
                     }());
+            }
+            continue;
+        }
+
+        if (item->IsDownloads())
+        {
+            if (config_.settings.downloadDisplay && item->collectionPreviewSources[0])
+            {
+                item->EnsureCollectionBitmaps(renderer_.Target(), renderer_.Wic(), displaySize);
+                ID2D1Bitmap* images[3]{};
+                int count = 0;
+                const int limit = config_.settings.downloadDisplay == 1 ? 1 : 3;
+                while (count < limit && item->collectionPreviewBitmaps[count])
+                {
+                    images[count] = item->collectionPreviewBitmaps[count].Get();
+                    ++count;
+                }
+                if (count)
+                {
+                    renderer_.DrawDownloadStack(images, count, D2D1::RectF(
+                        item->centerX - size * 0.5f, bottom - size,
+                        item->centerX + size * 0.5f, bottom));
+                    continue;
+                }
+            }
+            if (item->EnsureIconBitmap(renderer_.Target(), renderer_.Wic(), displaySize, 0.f, 1.f))
+            {
+                const float half = size * 0.5f * (own.iconScale > 0.f ? own.iconScale : 1.f);
+                const float cy = bottom - size * 0.5f;
+                renderer_.DrawIcon(item->icon.Get(), D2D1::RectF(
+                    item->centerX - half, cy - half, item->centerX + half, cy + half));
             }
             continue;
         }
@@ -6556,9 +6785,9 @@ void App::Render()
 
             const float bottom = item.baselineBottom + item.bounceOffset;
             const D2D1_RECT_F logicalIcon = D2D1::RectF(
-                item.centerX - item.size * 0.5f,
+                item.centerX - item.width * 0.5f,
                 bottom - item.size,
-                item.centerX + item.size * 0.5f,
+                item.centerX + item.width * 0.5f,
                 bottom);
             const D2D1_RECT_F iconRect =
                 dockTransform_.ToPhysical(logicalIcon);
@@ -6828,6 +7057,7 @@ void App::PollProcesses()
 {
     RefreshClock();
     RefreshTrash();
+    RefreshDownloadStack();
     for (auto& item : items_)
     {
         if (item->kind == DockItemKind::Collection && item->collectionIsFolder)
@@ -7709,12 +7939,12 @@ bool App::HitTest(float x, float y)
     if (!items_.empty())
     {
         float left = items_.front()->x;
-        float right = items_.front()->x + items_.front()->size;
+        float right = items_.front()->x + items_.front()->width;
 
         for (const auto& item : items_)
         {
             left = (std::min)(left, item->x);
-            right = (std::max)(right, item->x + item->size);
+            right = (std::max)(right, item->x + item->width);
         }
 
         coreLeft = (std::min)(coreLeft, left - metrics_.hitMargin);
@@ -7739,7 +7969,7 @@ bool App::HitTest(float x, float y)
         }
 
         const float bottom = item->baselineBottom + item->bounceOffset;
-        const float half = item->size * 0.5f;
+        const float half = item->width * 0.5f;
 
         if (x >= item->centerX - half && x <= item->centerX + half
             && y >= bottom - item->size && y <= bottom)
@@ -7763,7 +7993,7 @@ int App::IndexAtPoint(float x, float y) const
         }
 
         const float bottom = item.baselineBottom + item.bounceOffset;
-        const float half = item.size * 0.5f;
+        const float half = item.width * 0.5f;
 
         if (x >= item.centerX - half && x <= item.centerX + half
             && y >= bottom - item.size && y <= bottom)
@@ -7875,8 +8105,7 @@ void App::OnMouseMove(float x, float y)
 
         if (dx * dx + dy * dy >= threshold * threshold
             && pressedIndex_ < static_cast<int>(items_.size())
-            && IsPersistentDockKind(
-                items_[static_cast<size_t>(pressedIndex_)]->kind))
+            && items_[static_cast<size_t>(pressedIndex_)]->group() == DockItem::Group::Launchers)
         {
             draggingIndex_ = pressedIndex_;
             pressedIndex_ = -1;
@@ -8171,7 +8400,7 @@ void App::FinishIconDrag(float x, float y)
 
     for (int i = 0; i < static_cast<int>(items_.size()); ++i)
     {
-        if (!IsPersistentDockKind(items_[static_cast<size_t>(i)]->kind))
+        if (items_[static_cast<size_t>(i)]->group() != DockItem::Group::Launchers)
         {
             continue;
         }
@@ -8591,7 +8820,7 @@ void App::OnExternalDragEnter(const std::vector<std::wstring>& paths,
 
     externalDragActive_ = true;
     lastExternalDragFrame_ = std::chrono::steady_clock::now();
-    draggingIndex_ = static_cast<int>(items_.size()) - 1;
+    draggingIndex_ = FindItemIndex(items_, kExternalDragPreviewId);
     pressedIndex_ = -1;
     dragLift_ = 0.0f;
     dragPlaceholderAmount_ = 0.0f;
@@ -8987,7 +9216,7 @@ const wchar_t* App::UiText(const wchar_t* chinese) const
         {L"左侧（竖排）", L"Left (vertical)"},
         {L"右侧（竖排）", L"Right (vertical)"},
         {L"图标大小", L"Icon size"},
-        {L"图标间距", L"Icon spacing"},
+
         {L"放大倍率", L"Magnification"},
         {L"自动隐藏/覆盖模式（不占用桌面下方空间）", L"Auto-hide/overlay (does not reserve screen space)"},
         {L"自动隐藏/覆盖模式", L"Auto-hide/overlay mode"},
@@ -9151,6 +9380,7 @@ const wchar_t* App::UiText(const wchar_t* chinese) const
         {L"时钟显示", L"Clock display"},
         {L"显示样式", L"Display style"},
         {L"数字显示", L"Digital"},
+        {L"双格数字", L"Wide digital"},
         {L"数字时钟配色", L"Digital clock colors"},
         {L"底色", L"Background color"},
         {L"底部光晕", L"Bottom glow"},
@@ -9171,6 +9401,14 @@ const wchar_t* App::UiText(const wchar_t* chinese) const
         {L"跟随图标底板", L"Use icon background"},
         {L"添加合集", L"Add collection"},
         {L"新建自定义合集", L"New custom collection"},
+        {L"下载", L"Downloads"},
+        {L"最近下载", L"Recent downloads"},
+        {L"下载图标", L"Downloads icon"},
+        {L"系统图标", L"System icon"},
+        {L"最新文件", L"Latest file"},
+        {L"文件堆栈", L"File stack"},
+        {L"添加下载文件夹…", L"Add download folder…"},
+        {L"移除下载来源", L"Remove download source"},
         {L"添加文件夹合集…", L"Add folder collection..."},
         {L"新建合集", L"New Collection"},
         {L"打开菜单", L"Open menu"},
@@ -9182,6 +9420,7 @@ const wchar_t* App::UiText(const wchar_t* chinese) const
         {L"文件夹为空", L"Folder is empty"},
         {L"合集为空（可拖入文件或图标）", L"Collection is empty (drag files or Dock icons here)"},
         {L"更多项目", L"More items"},
+        {L"查看更多", L"View more"},
         {L"选择文件夹", L"Select folder"},
         {L"添加到合集", L"Add to collection"},
         {L"文件夹", L"Folder"},
@@ -9343,6 +9582,27 @@ void App::ShowContextMenu(int index, float x, float y)
             menu.push_back(MenuItem::Command(
                 kMenuRemove, UiText(L"从 Dock 移除")));
         }
+        else if (item.IsDownloads())
+        {
+            menu.push_back(MenuItem::Command(kMenuOpen, UiText(L"最近下载")));
+            std::vector<MenuItem> modes;
+            for (const auto* label : {L"系统图标", L"最新文件", L"文件堆栈"})
+            {
+                const int mode = static_cast<int>(modes.size());
+                modes.push_back(MenuItem::Command(kMenuDownloadDisplayBase + mode,
+                    UiText(label), true, config_.settings.downloadDisplay == mode));
+            }
+            menu.push_back(MenuItem::Submenu(UiText(L"下载图标"), std::move(modes)));
+            menu.push_back(MenuItem::Command(kMenuAddDownloads, UiText(L"添加下载文件夹…")));
+            const auto& folders = config_.settings.downloadFolders;
+            std::vector<MenuItem> remove;
+            for (size_t i = 0; i < folders.size(); ++i)
+                remove.push_back(MenuItem::Command(kMenuRemoveDownloadsBase + static_cast<UINT>(i),
+                                                   folders[i], folders.size() > 1));
+            menu.push_back(MenuItem::Submenu(UiText(L"移除下载来源"), std::move(remove)));
+            menu.push_back(MenuItem::Separator());
+            menu.push_back(MenuItem::Command(kMenuRemove, UiText(L"从 Dock 移除")));
+        }
         else if (item.kind == DockItemKind::TrashWidget)
         {
             menu.push_back(MenuItem::Command(
@@ -9445,6 +9705,13 @@ void App::ShowContextMenu(int index, float x, float y)
                        DockItemKind::SearchButton, SystemDockGlyph::Search);
         addBuiltInMenu(kMenuToggleDockClock, L"数字时钟",
                        DockItemKind::ClockWidget, SystemDockGlyph::Clock);
+        {
+            auto downloads = MenuItem::Command(kMenuToggleDownloads, UiText(L"下载"), true,
+                HasBuiltInDockItem(DockItemKind::DownloadsWidget));
+            auto icon = icons_.LoadDownloadsIcon(48);
+            downloads.icon = AsBitmapSource(icon.Get());
+            dockApps.push_back(std::move(downloads));
+        }
         {
             MenuItem trashEntry = MenuItem::Command(
                 kMenuToggleDockTrash, UiText(L"回收站"), true,
@@ -9550,6 +9817,19 @@ void App::HandleMenuCommand(UINT id)
             RemoveEntryFromCollection(
                 static_cast<size_t>(menuIndex_),
                 static_cast<size_t>(id - kMenuCollectionRemoveEntryBase));
+        }
+        menuIndex_ = -1;
+        return;
+    }
+
+    if (id >= kMenuRemoveDownloadsBase && id < kMenuMonitorBase)
+    {
+        auto& folders = config_.settings.downloadFolders;
+        const size_t index = id - kMenuRemoveDownloadsBase;
+        if (folders.size() > 1 && index < folders.size())
+        {
+            folders.erase(folders.begin() + index);
+            SaveConfiguration();
         }
         menuIndex_ = -1;
         return;
@@ -9672,6 +9952,34 @@ void App::HandleMenuCommand(UINT id)
     case kMenuToggleDockClock:
         ToggleBuiltInDockApp(DockItemKind::ClockWidget);
         break;
+
+    case kMenuDownloadDisplayBase:
+    case kMenuDownloadDisplayBase + 1:
+    case kMenuDownloadDisplayBase + 2:
+        config_.settings.downloadDisplay = id - kMenuDownloadDisplayBase;
+        RefreshDownloadStack();
+        SaveConfiguration();
+        Render();
+        break;
+    case kMenuToggleDownloads:
+        ToggleBuiltInDockApp(DockItemKind::DownloadsWidget);
+        previewFolders_.clear();
+        RefreshDownloadStack();
+        break;
+    case kMenuAddDownloads:
+    {
+        const auto path = NormalizeFolderPath(PickFolder(UiText(L"选择文件夹")));
+        auto& folders = config_.settings.downloadFolders;
+        if (!path.empty() && IsDirectoryPath(path) &&
+            std::none_of(folders.begin(), folders.end(), [&](const auto& existing) {
+                return EqualsIgnoreCase(existing, path);
+            }))
+        {
+            folders.push_back(path);
+            SaveConfiguration();
+        }
+        break;
+    }
 
     case kMenuToggleDockTrash:
         ToggleBuiltInDockApp(DockItemKind::TrashWidget);
@@ -10836,7 +11144,8 @@ void App::LoadSettingsModel(const DockSettings& s)
         : s.dockEdge == DockEdge::Left ? 2
         : s.dockEdge == DockEdge::Right ? 3 : 0;
     m.overallScale = Percent(s.overallScale);
-    m.spacing = s.iconSpacing;
+    m.downloadDisplay = s.downloadDisplay;
+
     m.magnify = static_cast<int>(std::lround(s.magnification * 10.0f));
     m.autoHide = s.autoHide;
     m.autoHideDelay = s.autoHideDelayMs;
@@ -10878,8 +11187,9 @@ void App::PreviewSettings()
     // Keep the legacy base icon size fixed. Overall size is the only
     // dock-wide sizing control exposed to users.
     s.iconSize = 50;
-    s.iconSpacing = m.spacing;
+
     s.overallScale = static_cast<float>(m.overallScale) / 100.0f;
+    s.downloadDisplay = m.downloadDisplay;
     s.autoHide = m.autoHide;
     s.autoHideDelayMs = m.autoHideDelay;
     s.autoHideAnimationMs = m.autoHideSpeed;
@@ -11040,7 +11350,9 @@ bool App::ShowSettings(int initialPage)
                     UiText(L"弹性跟随图标"),
                     UiText(L"无动画（名称气泡正常）")});
     form.AddSlider(UiText(L"整体大小"), &m.overallScale, 50, 150, FormatPercent);
-    form.AddSlider(UiText(L"图标间距"), &m.spacing, 0, 32, FormatPixels);
+    form.AddChoice(UiText(L"下载图标"), &m.downloadDisplay,
+                   {UiText(L"系统图标"), UiText(L"最新文件"), UiText(L"文件堆栈")});
+
     form.AddSlider(UiText(L"放大倍率"), &m.magnify, 10, 25, [](int value)
     {
         wchar_t text[16];
@@ -11329,6 +11641,11 @@ void App::PreviewPlate()
     if (m.item->kind == DockItemKind::ClockWidget)
     {
         config_.settings.clockAnalog = (m.clockStyle == 1);
+        if (config_.settings.clockWide != (m.clockStyle == 2))
+        {
+            config_.settings.clockWide = m.clockStyle == 2;
+            UpdateSurfaceAndGeometry();
+        }
         config_.settings.digitalClockColors = m.digitalClockColors;
     }
 
@@ -11380,6 +11697,7 @@ bool App::EditItem(size_t index, int initialPage)
     m.originalPlate = item.plate;
     m.originalIconSource = item.iconSource;
     m.originalClockAnalog = config_.settings.clockAnalog;
+    m.originalClockWide = config_.settings.clockWide;
     m.originalDigitalClockColors = config_.settings.digitalClockColors;
 
     m.name = item.name;
@@ -11389,7 +11707,7 @@ bool App::EditItem(size_t index, int initialPage)
         ? (item.iconFile.empty() ? std::wstring(UiText(L"使用默认图标"))
                                  : item.iconFile)
         : item.iconFile;
-    m.clockStyle = m.originalClockAnalog ? 1 : 0;
+    m.clockStyle = m.originalClockAnalog ? 1 : (m.originalClockWide ? 2 : 0);
     m.digitalClockColors = m.originalDigitalClockColors;
 
     const PlateStyle& own = item.plate;
@@ -11869,7 +12187,7 @@ bool App::EditItem(size_t index, int initialPage)
     {
         form.AddSection(UiText(L"时钟显示"));
         form.AddChoice(UiText(L"显示样式"), &m.clockStyle,
-                       {UiText(L"数字显示"), UiText(L"表盘显示")});
+                       {UiText(L"数字显示"), UiText(L"表盘显示"), UiText(L"双格数字")});
         form.AddSlider(UiText(L"图标比例"), &m.iconScale, 50, 150, FormatPercent);
 
         form.AddSection(UiText(L"数字时钟配色"));
@@ -11996,6 +12314,11 @@ bool App::EditItem(size_t index, int initialPage)
             if (editor_.item->kind == DockItemKind::ClockWidget)
             {
                 config_.settings.clockAnalog = editor_.originalClockAnalog;
+                if (config_.settings.clockWide != editor_.originalClockWide)
+                {
+                    config_.settings.clockWide = editor_.originalClockWide;
+                    UpdateSurfaceAndGeometry();
+                }
                 config_.settings.digitalClockColors = editor_.originalDigitalClockColors;
             }
             editor_.item->plate = editor_.originalPlate;
@@ -12249,6 +12572,9 @@ bool App::EditItem(size_t index, int initialPage)
                     colName = UiText(L"合集");
                 }
                 target.name = colName;
+                RebuildItemPointers();
+                UpdateSurfaceAndGeometry();
+                RepositionWindow();
 
                 PreviewPlate();
                 PlateStyle& plate = target.plate;

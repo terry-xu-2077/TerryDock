@@ -93,21 +93,26 @@ for /r "%TOOLCHAIN_DIR%" %%F in (default-manifest.o) do (
     )
 )
 
-rem A stale cache from another generator/toolchain can make CMake configure
-rem successfully in an unexpected layout or fail before the real build.
-rem build_mingw belongs exclusively to this bundled MinGW build, so reset only
-rem its CMake metadata when the cached generator is not MinGW Makefiles.
-if exist "%BUILD_DIR%\CMakeCache.txt" (
-    findstr /b /c:"CMAKE_GENERATOR:INTERNAL=MinGW Makefiles" "%BUILD_DIR%\CMakeCache.txt" >nul
-    if errorlevel 1 (
-        echo [INFO] Stale CMake cache detected. Resetting build_mingw metadata...
-        if exist "%BUILD_DIR%\CMakeCache.txt" del /f /q "%BUILD_DIR%\CMakeCache.txt" >nul 2>nul
-        if exist "%BUILD_DIR%\CMakeFiles" rmdir /s /q "%BUILD_DIR%\CMakeFiles"
-    )
-)
+rem CMake caches absolute paths and the generator. Regenerate its metadata
+rem when either directory changes or the cache came from another generator.
+set "CMAKE_FRESH="
+set "CACHE_FILE=%BUILD_DIR%\CMakeCache.txt"
+if not exist "%CACHE_FILE%" goto :configure_cmake
 
+findstr /l /x /c:"CMAKE_GENERATOR:INTERNAL=MinGW Makefiles" "%CACHE_FILE%" >nul
+if errorlevel 1 goto :refresh_cache
+findstr /i /l /x /c:"CMAKE_HOME_DIRECTORY:INTERNAL=%PROJECT_ROOT:\=/%" "%CACHE_FILE%" >nul
+if errorlevel 1 goto :refresh_cache
+findstr /i /l /x /c:"CMAKE_CACHEFILE_DIR:INTERNAL=%BUILD_DIR:\=/%" "%CACHE_FILE%" >nul
+if not errorlevel 1 goto :configure_cmake
+
+:refresh_cache
+echo [INFO] CMake cache paths or generator changed. Regenerating CMake metadata...
+set "CMAKE_FRESH=--fresh"
+
+:configure_cmake
 echo [1/3] Configuring LightDock...
-"%CMAKE%" ^
+"%CMAKE%" %CMAKE_FRESH% ^
     -G "MinGW Makefiles" ^
     -S "%PROJECT_ROOT%" ^
     -B "%BUILD_DIR%" ^

@@ -50,6 +50,7 @@ struct CollectionEntry
     std::wstring resolvedPath;
     std::wstring arguments;
     std::wstring iconFile;
+    FILETIME created{};
 };
 
 struct CollectionColors
@@ -145,7 +146,7 @@ struct DigitalClockColors
 struct DockSettings
 {
     int   iconSize = 50;
-    int   iconSpacing = 8;
+    static constexpr int iconSpacing = 14;
     float overallScale = 0.89f;
     /// When enabled, the dock overlays the desktop instead of reserving
     /// its bottom strip. Fullscreen apps hide the dock regardless.
@@ -157,9 +158,13 @@ struct DockSettings
     bool trayCornerHotzone = true;
     bool dockAppsInitialized = false;
     bool trashAppInitialized = false;
+    bool downloadsInitialized = false;
+    std::vector<std::wstring> downloadFolders;
+    int downloadDisplay = 2; // System icon, latest file, stack.
     bool trayAppInitialized = false;
     bool builtInPlatesInitialized = false;
     bool clockAnalog = false;
+    bool clockWide = false;
     DigitalClockColors digitalClockColors;
     float magnification = 1.6f;
     float tooltipOpacity = 0.95f;

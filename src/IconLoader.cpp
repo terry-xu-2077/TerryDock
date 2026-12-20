@@ -1,5 +1,6 @@
 #include "IconLoader.h"
 
+#include <string_view>
 #include "Utils.h"
 
 #include <ocidl.h>
@@ -632,8 +633,29 @@ ComPtr<IWICBitmap> IconLoader::ExtractViaJumboList(const std::wstring& path,
     return bitmap;
 }
 
+ComPtr<IWICBitmap> IconLoader::LoadDownloadsIcon(unsigned int size)
+{
+    return ExtractViaShellItem(L"shell:Downloads", size);
+}
+
+ComPtr<IWICBitmap> IconLoader::LoadMediaThumbnail(const std::wstring& path, unsigned int size)
+{
+    const auto ext = GetFileExtension(path);
+    if (ext.empty()) return {};
+    const std::wstring key = L"|" + ext + L"|";
+    constexpr std::wstring_view images =
+        L"|.jpg|.jpeg|.jfif|.png|.gif|.webp|.bmp|.tif|.tiff|.heic|.heif|.avif|.ico|.svg|.jxl|.dng|.cr2|.nef|.arw|";
+    constexpr std::wstring_view videos =
+        L"|.mp4|.mov|.avi|.mkv|.webm|.wmv|.m4v|.mpg|.mpeg|.flv|.ts|.mts|.m2ts|.3gp|.ogv|.vob|.mxf|";
+    const bool image = images.find(key) != std::wstring_view::npos;
+    if (!image && videos.find(key) == std::wstring_view::npos) return {};
+    auto preview = ExtractViaShellItem(path, size, true);
+    if (!preview && image) return LoadImageFile(path, size);
+    return preview;
+}
+
 ComPtr<IWICBitmap> IconLoader::ExtractViaShellItem(const std::wstring& path,
-                                                   unsigned int size)
+                                                   unsigned int size, bool thumbnail)
 {
     if (!wic_ || path.empty())
     {
@@ -656,8 +678,9 @@ ComPtr<IWICBitmap> IconLoader::ExtractViaShellItem(const std::wstring& path,
     HBITMAP native = nullptr;
     const SIZE request{static_cast<LONG>(size), static_cast<LONG>(size)};
 
-    const HRESULT hr = factory->GetImage(
-        request, SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK | SIIGBF_ICONONLY, &native);
+    const auto flags = thumbnail ? SIIGBF_THUMBNAILONLY
+                                 : (SIIGBF_BIGGERSIZEOK | SIIGBF_ICONONLY);
+    const HRESULT hr = factory->GetImage(request, flags, &native);
 
     if (FAILED(hr) || native == nullptr)
     {

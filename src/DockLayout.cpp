@@ -43,7 +43,7 @@ LayoutMetrics MakeMetrics(const DockSettings& settings, float dpiScale)
 
     metrics.iconSize = static_cast<float>(settings.iconSize) * dpiScale;
     metrics.spacing = static_cast<float>(settings.iconSpacing) * dpiScale;
-    metrics.groupSpacing = 24.0f * dpiScale;
+    metrics.groupSpacing = 2.0f * metrics.spacing; // Three gaps total, split evenly around the divider.
     metrics.cornerRadius = settings.cornerRadius * dpiScale;
     metrics.magnification = settings.panelMode == PanelMode::Static
         ? 1.0f
@@ -99,12 +99,12 @@ SurfaceMargins ComputeMargins(const LayoutMetrics& metrics, DockEdge edge)
 }
 
 DockGeometry ComputeGeometry(int itemCount, const LayoutMetrics& metrics,
-                             DockEdge edge, bool hasGroupDivider)
+                             DockEdge edge, int dividerCount)
 {
     const int safeCount = (itemCount > 0) ? itemCount : 1;
     const float count = static_cast<float>(safeCount);
     const float dividerSpace =
-        (hasGroupDivider && safeCount > 1) ? metrics.groupSpacing : 0.0f;
+        dividerCount * metrics.groupSpacing;
 
     const float baseRowWidth =
         count * metrics.iconSize + (count - 1.0f) * metrics.spacing
@@ -184,31 +184,23 @@ void UpdateScaleTargets(std::vector<DockItem*>& items,
                         float mouseX,
                         float presence,
                         const LayoutMetrics& metrics,
-                        float panelExpansion)
+                        float /*panelExpansion*/)
 {
     if (items.empty())
     {
         return;
     }
 
-    // Predict the space left for the gaps after one Gaussian magnification
-    // wave. Never feed the last frame's displaced centres back into the wave.
     const float peak = (metrics.magnification - 1.0f) * presence;
-    constexpr float kGaussianArea = 2.5066283f; // sqrt(2 * pi)
-    const float waveWidth = kGaussianArea * metrics.sigmaFactor * peak * metrics.iconSize;
-    const float spread = items.size() > 1
-        ? (std::max)(0.0f, panelExpansion - waveWidth) : 0.0f;
-    const float gapExtra = items.size() > 1
-        ? spread / static_cast<float>(items.size() - 1) : 0.0f;
-    const float sigma = metrics.sigmaFactor * (metrics.iconSize + metrics.spacing + gapExtra);
-    const float focus = std::clamp(mouseX,
-        items.front()->baseCenterX - spread * 0.5f,
-        items.back()->baseCenterX + spread * 0.5f);
+    const float sigma = metrics.sigmaFactor * (metrics.iconSize + metrics.spacing);
+    const float focus = std::clamp(mouseX, items.front()->baseCenterX, items.back()->baseCenterX);
     for (size_t i = 0; i < items.size(); ++i)
     {
         DockItem& item = *items[i];
-        const float center = item.baseCenterX + static_cast<float>(i) * gapExtra - spread * 0.5f;
-        const float distance = (focus - center) / sigma;
+        const float offset = std::fabs(focus - item.baseCenterX);
+        const float distance = (item.wideClock
+            ? (std::max)(0.0f, offset - (metrics.iconSize + metrics.spacing) * 0.5f)
+            : offset) / sigma;
         // At five sigma the remaining tail is below a thousandth of a pixel.
         const float weight = peak > 0.0f && std::fabs(distance) < 5.0f
             ? std::exp(-0.5f * distance * distance) : 0.0f;
@@ -241,17 +233,12 @@ LayoutFrame ApplyLayout(std::vector<DockItem*>& items,
 
     const size_t count = items.size();
     const bool fixedPanel = panelWidth > 0.0f;
-    const bool hasGroupDivider = std::adjacent_find(
-        items.begin(), items.end(),
-        [](const DockItem* left, const DockItem* right)
-        {
-            return left->kind != DockItemKind::RunningTransient
-                && right->kind == DockItemKind::RunningTransient;
-        }) != items.end();
-    const float dividerSpace =
-        hasGroupDivider ? metrics.groupSpacing : 0.0f;
+    float dividerSpace = 0.0f;
+    for (size_t i = 1; i < count; ++i)
+        if (items[i - 1]->group() != items[i]->group())
+            dividerSpace += metrics.groupSpacing;
 
-    const float baseRowWidth =
+    float baseRowWidth =
         static_cast<float>(count) * metrics.iconSize
         + static_cast<float>(count - 1) * metrics.spacing + dividerSpace;
 
@@ -259,6 +246,11 @@ LayoutFrame ApplyLayout(std::vector<DockItem*>& items,
     for (DockItem* item : items)
     {
         rowWidth += metrics.iconSize * item->scale;
+        if (item->wideClock)
+        {
+            baseRowWidth += cell;
+            rowWidth += metrics.iconSize * item->scale + metrics.spacing;
+        }
     }
     rowWidth += metrics.spacing * static_cast<float>(count - 1)
         + dividerSpace;
@@ -267,52 +259,15 @@ LayoutFrame ApplyLayout(std::vector<DockItem*>& items,
     // fixed reference point that scale targets are measured against.
     const float baseContentLeft = (surfaceWidth - baseRowWidth) * 0.5f;
 
-    float rowLeft = baseContentLeft;
-
-    // Gap between neighbouring icons. The Fixed mode stretches this so the
-    // row uses the width its panel just gained; Elastic keeps the base gap.
-    float gap = metrics.spacing;
-
-    if (fixedPanel)
-    {
-        // macOS style: the panel expands once, and the row spreads to use
-        // the width it just gained. The slack between the expanded panel
-        // and the currently magnified row is shared out between the gaps,
-        // so an enlarging icon pushes its neighbours outward into the
-        // reserved side space instead of leaving the row huddled in the
-        // middle with dead margins on both ends.
-        const float panelX = (surfaceWidth - panelWidth) * 0.5f;
-        const float available = panelWidth - metrics.paddingX * 2.0f;
-        const float slack = available - rowWidth;
-
-        if (slack > 0.0f && count > 1)
-        {
-            gap += slack / static_cast<float>(count - 1);
-            rowLeft = panelX + metrics.paddingX;
-        }
-        else
-        {
-            rowLeft = panelX + (panelWidth - rowWidth) * 0.5f;
-        }
-    }
-    else
-    {
-        // Elastic means the panel follows the changing width of the icon row,
-        // not the cursor position. Keep the row centre fixed in the surface
-        // while individual icons magnify. This removes the left/right
-        // feedback loop that made the whole dock sway as the pointer crossed
-        // neighbouring icons.
-        rowLeft = (surfaceWidth - rowWidth) * 0.5f;
-    }
+    const float rowLeft = (surfaceWidth - rowWidth) * 0.5f;
+    const float gap = metrics.spacing;
 
     float cursor = rowLeft;
     float baseDividerOffset = 0.0f;
     for (size_t i = 0; i < count; ++i)
     {
         DockItem* item = items[i];
-        if (i > 0
-            && items[i - 1]->kind != DockItemKind::RunningTransient
-            && item->kind == DockItemKind::RunningTransient)
+        if (i > 0 && items[i - 1]->group() != item->group())
         {
             // Reserve equal empty space on both sides of the divider.
             cursor += metrics.groupSpacing;
@@ -323,7 +278,9 @@ LayoutFrame ApplyLayout(std::vector<DockItem*>& items,
 
         item->size = size;
         item->x = cursor;
-        item->centerX = cursor + size * 0.5f;
+        item->width = item->wideClock ? 2.0f * size + gap : size;
+        item->centerX = cursor + item->width * 0.5f;
+        if (item->wideClock) baseDividerOffset += cell * 0.5f;
         item->baseCenterX =
             baseContentLeft + metrics.iconSize * 0.5f
             + static_cast<float>(i) * cell + baseDividerOffset;
@@ -331,7 +288,8 @@ LayoutFrame ApplyLayout(std::vector<DockItem*>& items,
             ? geometry.panelY + metrics.paddingY + size
             : geometry.iconBaselineBottom;
 
-        cursor += size + gap;
+        if (item->wideClock) baseDividerOffset += cell * 0.5f;
+        cursor += item->width + gap;
     }
 
     if (fixedPanel)
