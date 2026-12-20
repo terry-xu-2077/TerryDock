@@ -844,7 +844,7 @@ void DockRenderer::DrawDivider(float x, float top, float bottom)
 void DockRenderer::DrawDownloadStack(ID2D1Bitmap* const* images, int count,
                                      const D2D1_RECT_F& bounds)
 {
-    if (!rt_ || !badgeBrush_ || count < 1) return;
+    if (!rt_ || count < 1) return;
     const DockTransform transform(edge_, logicalWidth_, logicalHeight_);
     const auto face = transform.ToPhysical(bounds);
     const float size = face.right - face.left;
@@ -853,21 +853,14 @@ void DockRenderer::DrawDownloadStack(ID2D1Bitmap* const* images, int count,
     for (int i = count - 1; i >= 0; --i)
     {
         const float layer = count > 1 ? float(i) / (count - 1) : 0.f;
-        const float half = size * (count > 1 ? 0.404f - layer * 0.056f : 0.47f);
+        const float half = size * (count > 1 ? 0.42f - layer * 0.055f : 0.48f);
         const float y = cy + (count > 1 ? size * (0.082f - 0.175f * layer) : 0.f);
         const float angle = i == 0 ? 0.f : (i == 1 ? -8.f : 9.f);
         rt_->SetTransform(D2D1::Matrix3x2F::Rotation(angle, D2D1::Point2F(cx, y)));
-        const float rim = size * 0.029f;
-        const float radius = size * 0.075f;
-        const auto card = D2D1::RoundedRect(D2D1::RectF(cx-half, y-half, cx+half, y+half), radius, radius);
-        badgeBrush_->SetColor(D2D1::ColorF(0.f, 0.f, 0.f, 0.38f));
-        rt_->DrawRoundedRectangle(card, badgeBrush_.Get(), rim);
-        badgeBrush_->SetColor(D2D1::ColorF(0.97f, 0.98f, 1.f));
-        rt_->FillRoundedRectangle(card, badgeBrush_.Get());
         const auto pixels = images[i]->GetPixelSize();
-        const float scale = (half - rim) / (std::max)(pixels.width, pixels.height);
+        const float scale = half / (std::max)(pixels.width, pixels.height);
         const float w = pixels.width * scale, h = pixels.height * scale;
-        rt_->DrawBitmap(images[i], D2D1::RectF(cx-w, y-h, cx+w, y+h), 1.f,
+        rt_->DrawBitmap(images[i], D2D1::RectF(cx - w, y - h, cx + w, y + h), 1.f,
                         D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
     }
     rt_->SetTransform(transform.Matrix());

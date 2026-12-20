@@ -106,9 +106,7 @@ private:
         kMenuBing = 32,
         kMenuBaidu = 33,
         kMenuToggleDownloads = 34,
-        kMenuAddDownloads = 35,
-        kMenuDownloadDisplayBase = 36, // 36..38
-        kMenuRemoveDownloadsBase = 31000,
+        kMenuDownloadsSettings = 35,
         kMenuAddRunningBase = 1000,
         kMenuCollectionRemoveEntryBase = 20000,
         kMenuCollectionItemBase = 30000,
@@ -267,6 +265,7 @@ private:
     /// How the dock behaves: panel mode, icon size, spacing, magnification,
     /// plus the global plate defaults (shape only, never colours).
     void ShowSearchSettings();
+    void ShowDownloadsSettings();
     bool ShowSettings(int initialPage = 0);
 
     /// File picker with a custom filter and title.

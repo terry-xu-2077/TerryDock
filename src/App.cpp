@@ -9585,21 +9585,8 @@ void App::ShowContextMenu(int index, float x, float y)
         else if (item.IsDownloads())
         {
             menu.push_back(MenuItem::Command(kMenuOpen, UiText(L"最近下载")));
-            std::vector<MenuItem> modes;
-            for (const auto* label : {L"系统图标", L"最新文件", L"文件堆栈"})
-            {
-                const int mode = static_cast<int>(modes.size());
-                modes.push_back(MenuItem::Command(kMenuDownloadDisplayBase + mode,
-                    UiText(label), true, config_.settings.downloadDisplay == mode));
-            }
-            menu.push_back(MenuItem::Submenu(UiText(L"下载图标"), std::move(modes)));
-            menu.push_back(MenuItem::Command(kMenuAddDownloads, UiText(L"添加下载文件夹…")));
-            const auto& folders = config_.settings.downloadFolders;
-            std::vector<MenuItem> remove;
-            for (size_t i = 0; i < folders.size(); ++i)
-                remove.push_back(MenuItem::Command(kMenuRemoveDownloadsBase + static_cast<UINT>(i),
-                                                   folders[i], folders.size() > 1));
-            menu.push_back(MenuItem::Submenu(UiText(L"移除下载来源"), std::move(remove)));
+            menu.push_back(MenuItem::Separator());
+            menu.push_back(MenuItem::Command(kMenuDownloadsSettings, UiText(L"下载图标设置…")));
             menu.push_back(MenuItem::Separator());
             menu.push_back(MenuItem::Command(kMenuRemove, UiText(L"从 Dock 移除")));
         }
@@ -9822,19 +9809,6 @@ void App::HandleMenuCommand(UINT id)
         return;
     }
 
-    if (id >= kMenuRemoveDownloadsBase && id < kMenuMonitorBase)
-    {
-        auto& folders = config_.settings.downloadFolders;
-        const size_t index = id - kMenuRemoveDownloadsBase;
-        if (folders.size() > 1 && index < folders.size())
-        {
-            folders.erase(folders.begin() + index);
-            SaveConfiguration();
-        }
-        menuIndex_ = -1;
-        return;
-    }
-
     switch (id)
     {
     case kMenuOpen:
@@ -9953,33 +9927,14 @@ void App::HandleMenuCommand(UINT id)
         ToggleBuiltInDockApp(DockItemKind::ClockWidget);
         break;
 
-    case kMenuDownloadDisplayBase:
-    case kMenuDownloadDisplayBase + 1:
-    case kMenuDownloadDisplayBase + 2:
-        config_.settings.downloadDisplay = id - kMenuDownloadDisplayBase;
-        RefreshDownloadStack();
-        SaveConfiguration();
-        Render();
-        break;
     case kMenuToggleDownloads:
         ToggleBuiltInDockApp(DockItemKind::DownloadsWidget);
         previewFolders_.clear();
         RefreshDownloadStack();
         break;
-    case kMenuAddDownloads:
-    {
-        const auto path = NormalizeFolderPath(PickFolder(UiText(L"选择文件夹")));
-        auto& folders = config_.settings.downloadFolders;
-        if (!path.empty() && IsDirectoryPath(path) &&
-            std::none_of(folders.begin(), folders.end(), [&](const auto& existing) {
-                return EqualsIgnoreCase(existing, path);
-            }))
-        {
-            folders.push_back(path);
-            SaveConfiguration();
-        }
+    case kMenuDownloadsSettings:
+        ShowDownloadsSettings();
         break;
-    }
 
     case kMenuToggleDockTrash:
         ToggleBuiltInDockApp(DockItemKind::TrashWidget);
@@ -11323,6 +11278,131 @@ void App::ShowSearchSettings()
         config_.search = std::move(draft);
         SaveConfiguration();
         launcher_.ConfigureSearch(config_.search);
+    }
+}
+
+void App::ShowDownloadsSettings()
+{
+    int draftDisplay = config_.settings.downloadDisplay;
+    std::vector<std::wstring> draftFolders = config_.settings.downloadFolders;
+    if (draftFolders.empty() && !DownloadsPath().empty())
+    {
+        draftFolders.push_back(DownloadsPath());
+    }
+
+    bool saved = false;
+    bool closed = false;
+    ui::Form form;
+    form.AddPage(UiText(L"下载图标"));
+    form.AddSection(UiText(L"图标样式"));
+    form.AddChoice(UiText(L"显示方式"), &draftDisplay,
+                   {UiText(L"系统图标"), UiText(L"最新文件"), UiText(L"文件堆栈")});
+
+    const auto addFolder = [&](const std::wstring& rawPath)
+    {
+        const std::wstring path = NormalizeFolderPath(rawPath);
+        if (path.empty() || !IsDirectoryPath(path))
+        {
+            return;
+        }
+        if (std::none_of(draftFolders.begin(), draftFolders.end(),
+                         [&](const std::wstring& existing)
+                         {
+                             return EqualsIgnoreCase(existing, path);
+                         }))
+        {
+            draftFolders.push_back(path);
+        }
+    };
+
+    form.AddSection(UiText(L"监控文件夹"),
+                    UiText(L"拖入文件夹或点击“添加…”即可加入下载来源；至少保留一个文件夹。"));
+    form.AddAction(UiText(L"下载文件夹"), UiText(L"添加…"), [&]()
+    {
+        const std::wstring picked = PickFolder(UiText(L"选择文件夹"));
+        if (!picked.empty())
+        {
+            addFolder(picked);
+            form.Refresh();
+        }
+    });
+    form.canDropFiles = []() { return true; };
+    form.onDropFiles = [&](const std::vector<std::wstring>& paths)
+    {
+        for (const std::wstring& path : paths)
+        {
+            addFolder(path);
+        }
+        form.Refresh();
+    };
+    form.AddItemList(UiText(L"拖入文件夹或点击“添加…”"), [&]()
+    {
+        std::vector<ui::Form::ListItem> rows;
+        for (const std::wstring& path : draftFolders)
+        {
+            ui::Form::ListItem row;
+            const std::wstring name = GetFileName(path);
+            row.title = name.empty() ? path : name;
+            row.subtitle = path;
+            rows.push_back(std::move(row));
+        }
+        return rows;
+    }, [&](size_t i)
+    {
+        if (draftFolders.size() > 1 && i < draftFolders.size())
+        {
+            draftFolders.erase(draftFolders.begin() + i);
+            form.Refresh();
+        }
+    });
+
+    form.AddButton(kButtonRestore, UiText(L"恢复默认值"), ui::ButtonRole::Normal, true);
+    form.AddButton(kButtonCancel, UiText(L"取消"));
+    form.AddButton(kButtonSave, UiText(L"保存"), ui::ButtonRole::Primary);
+    form.onClose = [&]() { closed = true; };
+    form.onButton = [&](int id)
+    {
+        if (id == kButtonRestore)
+        {
+            draftDisplay = 2;
+            draftFolders.clear();
+            if (!DownloadsPath().empty())
+            {
+                draftFolders.push_back(DownloadsPath());
+            }
+            form.Refresh();
+            return;
+        }
+        saved = id == kButtonSave;
+        closed = true;
+    };
+
+    ui::Form::Options options;
+    options.owner = window_.Handle();
+    options.instance = instance_;
+    options.title = UiText(L"下载图标设置");
+    options.width = 520.0f;
+    options.height = 520.0f;
+    options.navigation = ui::Navigation::None;
+    options.icon = AppIconHandle();
+    options.center = CurrentWorkArea();
+    if (!form.Create(options))
+    {
+        return;
+    }
+    RunModal(form.Handle(), closed);
+    form.Destroy();
+    if (saved)
+    {
+        config_.settings.downloadDisplay = draftDisplay;
+        if (!draftFolders.empty())
+        {
+            config_.settings.downloadFolders = std::move(draftFolders);
+        }
+        previewFolders_.clear();
+        RefreshDownloadStack();
+        SaveConfiguration();
+        Render();
     }
 }
 
