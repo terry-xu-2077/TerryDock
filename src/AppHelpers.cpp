@@ -1692,15 +1692,27 @@ ClockTimeTheme EvaluateClockTheme(const std::array<ClockTimeTheme, 6>& themes,
                                   int hour, int minute)
 {
     struct Anchor { int minuteOfDay; size_t index; };
-    constexpr Anchor kAnchors[] = {
-        {0, 5},      // 00:00 午夜
-        {390, 0},    // 06:30 早晨
-        {570, 1},    // 09:30 上午
-        {720, 2},    // 12:00 中午
-        {930, 3},    // 15:30 下午
-        {1110, 4},   // 18:30 傍晚
-        {1440, 5},   // 24:00 午夜
-    };
+    std::array<Anchor, 6> sorted{};
+    for (size_t i = 0; i < 6; ++i)
+    {
+        sorted[i] = {std::clamp(themes[i].startMinute, 0, 1439), i};
+    }
+    std::stable_sort(sorted.begin(), sorted.end(),
+                     [](const Anchor& a, const Anchor& b)
+                     {
+                         return a.minuteOfDay < b.minuteOfDay;
+                     });
+
+    // Build cyclic 24-hour anchor list by wrapping last before midnight and
+    // first after midnight so any user-customized times interpolate smoothly.
+    std::vector<Anchor> anchors;
+    anchors.reserve(8);
+    anchors.push_back({sorted.back().minuteOfDay - 1440, sorted.back().index});
+    for (const Anchor& a : sorted)
+    {
+        anchors.push_back(a);
+    }
+    anchors.push_back({sorted.front().minuteOfDay + 1440, sorted.front().index});
 
     const int clampedHour = std::clamp(hour, 0, 23);
     const int clampedMin = std::clamp(minute, 0, 59);
@@ -1722,18 +1734,19 @@ ClockTimeTheme EvaluateClockTheme(const std::array<ClockTimeTheme, 6>& themes,
         return th.useMiddle ? th.middle : lerpColor(th.top, th.bottom, 0.5f);
     };
 
-    for (size_t i = 0; i + 1 < std::size(kAnchors); ++i)
+    for (size_t i = 0; i + 1 < anchors.size(); ++i)
     {
-        if (now >= kAnchors[i].minuteOfDay && now <= kAnchors[i + 1].minuteOfDay)
+        if (now >= anchors[i].minuteOfDay && now <= anchors[i + 1].minuteOfDay)
         {
             const float span = static_cast<float>(
-                kAnchors[i + 1].minuteOfDay - kAnchors[i].minuteOfDay);
+                anchors[i + 1].minuteOfDay - anchors[i].minuteOfDay);
             const float t = span > 0.0f
-                ? ClampF(static_cast<float>(now - kAnchors[i].minuteOfDay) / span, 0.0f, 1.0f)
+                ? ClampF(static_cast<float>(now - anchors[i].minuteOfDay) / span, 0.0f, 1.0f)
                 : 0.0f;
-            const ClockTimeTheme& a = themes[kAnchors[i].index];
-            const ClockTimeTheme& b = themes[kAnchors[i + 1].index];
+            const ClockTimeTheme& a = themes[anchors[i].index];
+            const ClockTimeTheme& b = themes[anchors[i + 1].index];
             ClockTimeTheme out;
+            out.startMinute = now;
             out.top = lerpColor(a.top, b.top, t);
             out.useMiddle = a.useMiddle || b.useMiddle;
             out.middle = lerpColor(effectiveMiddle(a), effectiveMiddle(b), t);
@@ -1743,7 +1756,7 @@ ClockTimeTheme EvaluateClockTheme(const std::array<ClockTimeTheme, 6>& themes,
             return out;
         }
     }
-    return themes[5];
+    return themes[sorted.back().index];
 }
 
 } // namespace ld

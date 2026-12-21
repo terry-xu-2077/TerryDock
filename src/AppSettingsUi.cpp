@@ -1284,8 +1284,13 @@ void App::PreviewPlate()
             UpdateSurfaceAndGeometry();
         }
         config_.settings.clockAutoColor = (m.clockColorMode == 0);
+        for (size_t s = 0; s < 6; ++s)
+        {
+            m.clockThemes[s].startMinute = std::clamp(m.clockThemeQuarterHours[s], 0, 95) * 15;
+        }
         config_.settings.clockThemes = m.clockThemes;
         config_.settings.digitalClockColors = m.digitalClockColors;
+        config_.settings.analogClockColors = m.analogClockColors;
     }
 
     PlateStyle& plate = m.item->plate;
@@ -1342,6 +1347,7 @@ bool App::EditItem(size_t index, int initialPage)
     m.originalClockAutoColor = config_.settings.clockAutoColor;
     m.originalClockThemes = config_.settings.clockThemes;
     m.originalDigitalClockColors = config_.settings.digitalClockColors;
+    m.originalAnalogClockColors = config_.settings.analogClockColors;
 
     m.name = item.name;
     m.path = item.targetPath;
@@ -1353,8 +1359,14 @@ bool App::EditItem(size_t index, int initialPage)
     m.clockStyle = m.originalClockAnalog ? 1 : (m.originalClockWide ? 2 : 0);
     m.clockColorMode = m.originalClockAutoColor ? 0 : 1;
     m.clockThemes = m.originalClockThemes;
+    for (size_t s = 0; s < 6; ++s)
+    {
+        m.clockThemeQuarterHours[s] = std::clamp(
+            (m.clockThemes[s].startMinute + 7) / 15, 0, 95);
+    }
     m.clockThemeExpanded = {};
     m.digitalClockColors = m.originalDigitalClockColors;
+    m.analogClockColors = m.originalAnalogClockColors;
 
     const PlateStyle& own = item.plate;
     const IconBackdrop& global = config_.settings.backdrop;
@@ -1831,30 +1843,31 @@ bool App::EditItem(size_t index, int initialPage)
 
     // --- Appearance page -----------------------------------------------------
     auto analogStyle = [this]() { return editor_.clockStyle == 1; };
-    auto autoClockColor = [this]() { return editor_.clockColorMode == 0; };
-    auto fixedClockColor = [this]() { return editor_.clockColorMode == 1; };
+    auto digitalStyle = [this]() { return editor_.clockStyle != 1; };
+    auto autoClockColor = [this]() { return editor_.clockStyle != 1 && editor_.clockColorMode == 0; };
+    auto fixedClockColor = [this]() { return editor_.clockStyle != 1 && editor_.clockColorMode == 1; };
     auto plateOn = [this]()
     {
         return editor_.plateEnabled;
     };
+    ui::Form::Control* clockStyleChoice = nullptr;
     ui::Form::Control* clockColorModeChoice = nullptr;
 
     form.AddPage(UiText(L"图标外观"));
     if (isClock)
     {
         form.AddSection(UiText(L"时钟显示"));
-        form.AddChoice(UiText(L"显示样式"), &m.clockStyle,
-                       {UiText(L"数字显示"), UiText(L"表盘显示"), UiText(L"双格数字")});
+        clockStyleChoice = &form.AddChoice(
+            UiText(L"显示样式"), &m.clockStyle,
+            {UiText(L"数字显示"), UiText(L"表盘显示"), UiText(L"双格数字")});
         form.AddSlider(UiText(L"图标比例"), &m.iconScale, 50, 150, FormatPercent);
 
         form.AddSection(UiText(L"数字时钟配色"));
         auto addClockColor = [&](const wchar_t* label, COLORREF& color)
         {
-            form.AddColor(UiText(label), &color, [&color]() { return HexOf(color); })
-                .enabled = [analogStyle, fixedClockColor]()
-                {
-                    return !analogStyle() && fixedClockColor();
-                };
+            auto& ctrl = form.AddColor(UiText(label), &color, [&color]() { return HexOf(color); });
+            ctrl.visible = digitalStyle;
+            ctrl.enabled = fixedClockColor;
         };
         addClockColor(L"分隔线", m.digitalClockColors.divider);
         addClockColor(L"小时数字", m.digitalClockColors.hours);
@@ -1903,29 +1916,85 @@ bool App::EditItem(size_t index, int initialPage)
     }
     else if (isClock)
     {
-        form.AddSection(UiText(L"配色模式"));
-        clockColorModeChoice = &form.AddChoice(
-            UiText(L"配色模式"), &m.clockColorMode,
-            {UiText(L"自动变色"), UiText(L"固定配色")});
-
         form.AddSection(UiText(L"透明度"));
         form.AddSlider(UiText(L"底板透明度"), &m.opacity, 0, 100, FormatPercent);
         form.AddSlider(UiText(L"边框透明度"), &m.strokeOpacity, 0, 100, FormatPercent);
 
+        // Dedicated analog clock palette (independent from auto-color).
+        form.AddSection(UiText(L"表盘配色"));
+        auto& acGrad = form.AddChoice(
+            UiText(L"渐变样式"), &m.analogClockColors.gradientStyle,
+            {UiText(L"垂直渐变"), UiText(L"水平渐变"), UiText(L"对角渐变"),
+             UiText(L"底部光晕"), UiText(L"中心光晕"), UiText(L"纯色")});
+        acGrad.visible = analogStyle;
+
+        auto& acTop = form.AddColor(
+            UiText(L"顶部颜色"), &m.analogClockColors.top,
+            [this]() { return HexOf(editor_.analogClockColors.top); });
+        acTop.visible = analogStyle;
+
+        auto& acCustomBot = form.AddSwitch(
+            UiText(L"自定义第二颜色（渐变）"), &m.analogClockColors.customBottom);
+        acCustomBot.visible = analogStyle;
+        acCustomBot.enabled = [this]() { return editor_.analogClockColors.gradientStyle != 5; };
+
+        auto& acBot = form.AddColor(
+            UiText(L"底部颜色"), &m.analogClockColors.bottom, [this]()
+            {
+                return editor_.analogClockColors.customBottom
+                    ? HexOf(editor_.analogClockColors.bottom)
+                    : HexOf(DerivedColor(editor_.analogClockColors.top)) + UiText(L"（自动）");
+            });
+        acBot.visible = analogStyle;
+        acBot.enabled = [this]()
+        {
+            return editor_.analogClockColors.gradientStyle != 5
+                && editor_.analogClockColors.customBottom;
+        };
+
+        auto& acInk = form.AddColor(
+            UiText(L"刻度与指针颜色"), &m.analogClockColors.ink,
+            [this]() { return HexOf(editor_.analogClockColors.ink); });
+        acInk.visible = analogStyle;
+
+        auto& acSec = form.AddColor(
+            UiText(L"秒针颜色"), &m.analogClockColors.secondHand,
+            [this]() { return HexOf(editor_.analogClockColors.secondHand); });
+        acSec.visible = analogStyle;
+
+        auto& acBorder = form.AddColor(
+            UiText(L"边框颜色"), &m.analogClockColors.border,
+            [this]() { return HexOf(editor_.analogClockColors.border); });
+        acBorder.visible = analogStyle;
+
+        // Digital / wide-digital color mode (auto vs fixed).
+        form.AddSection(UiText(L"配色模式"));
+        clockColorModeChoice = &form.AddChoice(
+            UiText(L"配色模式"), &m.clockColorMode,
+            {UiText(L"自动变色"), UiText(L"固定配色")});
+        clockColorModeChoice->visible = digitalStyle;
+
         // Single macOS grouped card with disclosure chevron rows (all collapsed by default).
         form.AddSection(UiText(L"时段配色"));
-        static constexpr const wchar_t* kSlotLabels[6] = {
-            L"早晨 (06:30)",
-            L"上午 (09:30)",
-            L"中午 (12:00)",
-            L"下午 (15:30)",
-            L"傍晚 (18:30)",
-            L"午夜 (00:00)",
+        static constexpr const wchar_t* kSlotNames[6] = {
+            L"早晨",
+            L"上午",
+            L"中午",
+            L"下午",
+            L"傍晚",
+            L"午夜",
+        };
+        auto formatQuarterTime = [](int q) -> std::wstring
+        {
+            const int mins = std::clamp(q, 0, 95) * 15;
+            wchar_t buf[16]{};
+            std::swprintf(buf, ARRAYSIZE(buf), L"%02d:%02d", mins / 60, mins % 60);
+            return buf;
         };
         for (size_t s = 0; s < 6; ++s)
         {
             auto& discCtrl = form.AddDisclosure(
-                UiText(kSlotLabels[s]), &m.clockThemeExpanded[s],
+                UiText(kSlotNames[s]), &m.clockThemeExpanded[s],
                 [this, s](D2D1_COLOR_F& top, bool& useMid,
                           D2D1_COLOR_F& mid, D2D1_COLOR_F& bot)
                 {
@@ -1935,12 +2004,24 @@ bool App::EditItem(size_t index, int initialPage)
                     mid = ColorFOf(th.middle);
                     bot = ColorFOf(th.bottom);
                 });
+            discCtrl.dynamicLabel = [this, s, formatQuarterTime]() -> std::wstring
+            {
+                return std::wstring(UiText(kSlotNames[s])) + L" ("
+                    + formatQuarterTime(editor_.clockThemeQuarterHours[s]) + L")";
+            };
             discCtrl.visible = autoClockColor;
 
             auto slotOpen = [this, s]()
             {
-                return editor_.clockColorMode == 0 && editor_.clockThemeExpanded[s];
+                return editor_.clockStyle != 1 && editor_.clockColorMode == 0
+                    && editor_.clockThemeExpanded[s];
             };
+
+            auto& timeCtrl = form.AddSlider(
+                UiText(L"时间节点"), &m.clockThemeQuarterHours[s], 0, 95,
+                formatQuarterTime);
+            timeCtrl.visible = slotOpen;
+            timeCtrl.indent = 1;
 
             auto& topCtrl = form.AddColor(
                 UiText(L"顶部颜色 (0%)"), &m.clockThemes[s].top,
@@ -2103,6 +2184,7 @@ bool App::EditItem(size_t index, int initialPage)
                 config_.settings.clockAutoColor = editor_.originalClockAutoColor;
                 config_.settings.clockThemes = editor_.originalClockThemes;
                 config_.settings.digitalClockColors = editor_.originalDigitalClockColors;
+                config_.settings.analogClockColors = editor_.originalAnalogClockColors;
             }
             editor_.item->plate = editor_.originalPlate;
             if (editor_.item->kind == DockItemKind::Collection)
@@ -2114,10 +2196,10 @@ bool App::EditItem(size_t index, int initialPage)
     };
 
     form.onChange = [this, isCollection, isClock, colTypeChoice,
-                     clockColorModeChoice, pathControl, &colMode,
-                     &loadColFolderPreview](ui::Form::Control& control)
+                     clockStyleChoice, clockColorModeChoice, pathControl,
+                     &colMode, &loadColFolderPreview](ui::Form::Control& control)
     {
-        if (isClock && &control == clockColorModeChoice)
+        if (isClock && (&control == clockColorModeChoice || &control == clockStyleChoice))
         {
             PreviewPlate();
             editor_.form->Refresh();
@@ -2176,8 +2258,14 @@ bool App::EditItem(size_t index, int initialPage)
                 editor_.clockStyle = 0;
                 editor_.clockColorMode = 0;
                 editor_.clockThemes = DefaultClockThemes();
+                for (size_t s = 0; s < 6; ++s)
+                {
+                    editor_.clockThemeQuarterHours[s] = std::clamp(
+                        (editor_.clockThemes[s].startMinute + 7) / 15, 0, 95);
+                }
                 editor_.clockThemeExpanded = {};
                 editor_.digitalClockColors = DigitalClockColors{};
+                editor_.analogClockColors = AnalogClockColors{};
                 editor_.plateEnabled = true;
                 editor_.iconScale = 100;
                 editor_.customOpacity = true;
@@ -2214,13 +2302,13 @@ bool App::EditItem(size_t index, int initialPage)
                 editor_.iconScale = Percent(backdrop.iconScale);
                 editor_.customOpacity = false;
                 editor_.opacity = Percent(backdrop.opacity);
-                editor_.customBottom = false;
+                editor_.customBottom = true;
                 editor_.gradientStyle = 0;
                 editor_.customStroke = false;
                 editor_.customStrokeOpacity = false;
                 editor_.strokeOpacity = Percent(backdrop.strokeOpacity);
-                editor_.topColor = RGB(255, 255, 255);
-                editor_.bottomColor = RGB(235, 235, 235);
+                editor_.topColor = RGB(0xBA, 0xBA, 0xBA);
+                editor_.bottomColor = RGB(0x67, 0x6E, 0x76);
                 editor_.strokeColor = RGB(255, 255, 255);
 
                 if (allowCustomIconFile && editor_.item)
@@ -2251,13 +2339,13 @@ bool App::EditItem(size_t index, int initialPage)
                 editor_.iconScale = Percent(backdrop.iconScale);
                 editor_.customOpacity = false;
                 editor_.opacity = Percent(backdrop.opacity);
-                editor_.customBottom = false;
+                editor_.customBottom = true;
                 editor_.gradientStyle = 0;
                 editor_.customStroke = false;
                 editor_.customStrokeOpacity = false;
                 editor_.strokeOpacity = Percent(backdrop.strokeOpacity);
-                editor_.topColor = RGB(255, 255, 255);
-                editor_.bottomColor = RGB(235, 235, 235);
+                editor_.topColor = RGB(0xBA, 0xBA, 0xBA);
+                editor_.bottomColor = RGB(0x67, 0x6E, 0x76);
                 editor_.strokeColor = RGB(255, 255, 255);
             }
             editor_.form->Refresh();

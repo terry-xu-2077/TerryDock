@@ -29,13 +29,13 @@ struct PlateStyle
 
     /// When false the gradient's second colour is derived from `top`
     /// automatically (a slightly darker offset). When true `bottom` is used.
-    bool customBottom = false;
+    bool customBottom = true;
 
     /// "#RGB", "#RRGGBB" or "#RRGGBBAA".
-    std::wstring top = L"#FFFFFF";
+    std::wstring top = L"#BABABA";
 
     /// Only used while `customBottom` is true.
-    std::wstring bottom = L"#EBEBEB";
+    std::wstring bottom = L"#676E76";
 
     /// 0 = vertical, 1 = horizontal, 2 = diagonal, 3 = radial bottom glow,
     /// 4 = radial center glow, 5 = solid.
@@ -148,8 +148,20 @@ struct DigitalClockColors
     COLORREF minutes = RGB(255, 255, 255);
 };
 
+struct AnalogClockColors
+{
+    COLORREF top = RGB(0xFA, 0xFB, 0xFD);
+    bool customBottom = true;
+    int gradientStyle = 0;
+    COLORREF bottom = RGB(0xE8, 0xEC, 0xF2);
+    COLORREF ink = RGB(0x22, 0x26, 0x2E);
+    COLORREF secondHand = RGB(0xF2, 0x87, 0x29);
+    COLORREF border = RGB(0xFF, 0xFF, 0xFF);
+};
+
 struct ClockTimeTheme
 {
+    int startMinute = 9 * 60; // Minute of day (0..1439)
     COLORREF top = RGB(0x3E, 0x57, 0xA6);
     bool useMiddle = true;
     COLORREF middle = RGB(0x60, 0x92, 0xE1);
@@ -161,23 +173,23 @@ struct ClockTimeTheme
 inline std::array<ClockTimeTheme, 6> DefaultClockThemes()
 {
     return {{
-        // 0: 早晨 (06:30)
-        {RGB(0x3E, 0x57, 0xA6), true, RGB(0x60, 0x92, 0xE1), RGB(0xBE, 0xF1, 0xF9),
+        // 0: 早晨 (09:00)
+        {9 * 60, RGB(0x3E, 0x57, 0xA6), true, RGB(0x60, 0x92, 0xE1), RGB(0xBE, 0xF1, 0xF9),
          RGB(0xFF, 0xFF, 0xFF), RGB(0xFF, 0xFF, 0xFF)},
-        // 1: 上午 (09:30)
-        {RGB(0x1E, 0x6F, 0xD9), true, RGB(0x42, 0xB0, 0xFF), RGB(0xEC, 0xFD, 0xFE),
+        // 1: 上午 (10:00)
+        {10 * 60, RGB(0x1E, 0x6F, 0xD9), true, RGB(0x42, 0xB0, 0xFF), RGB(0xEC, 0xFD, 0xFE),
          RGB(0xFF, 0xFF, 0xFF), RGB(0xFF, 0xFF, 0xFF)},
         // 2: 中午 (12:00)
-        {RGB(0xF9, 0xE1, 0xAE), true, RGB(0xFF, 0xF4, 0xD6), RGB(0xFE, 0xFB, 0xF6),
+        {12 * 60, RGB(0xF9, 0xE1, 0xAE), true, RGB(0xFF, 0xF4, 0xD6), RGB(0xFE, 0xFB, 0xF6),
          RGB(0x32, 0x42, 0x86), RGB(0xFF, 0xFF, 0xFF)},
-        // 3: 下午 (15:30)
-        {RGB(0xFF, 0xB7, 0x52), true, RGB(0xFE, 0xBC, 0x86), RGB(0xFF, 0xD4, 0xC2),
+        // 3: 下午 (14:00)
+        {14 * 60, RGB(0xFF, 0xB7, 0x52), true, RGB(0xFE, 0xBC, 0x86), RGB(0xFF, 0xD4, 0xC2),
          RGB(0x5A, 0x31, 0x1C), RGB(0xFF, 0xFF, 0xFF)},
-        // 4: 傍晚 (18:30)
-        {RGB(0x39, 0x2B, 0x7D), true, RGB(0xAD, 0x58, 0x88), RGB(0xFF, 0xB9, 0x94),
+        // 4: 傍晚 (17:00)
+        {17 * 60, RGB(0x39, 0x2B, 0x7D), true, RGB(0xAD, 0x58, 0x88), RGB(0xFF, 0xB9, 0x94),
          RGB(0xFF, 0xFF, 0xFF), RGB(0xFF, 0xFF, 0xFF)},
-        // 5: 午夜 (00:00)
-        {RGB(0x08, 0x0C, 0x2B), true, RGB(0x1B, 0x24, 0x64), RGB(0x40, 0x44, 0x8C),
+        // 5: 午夜 (22:00)
+        {22 * 60, RGB(0x08, 0x0C, 0x2B), true, RGB(0x1B, 0x24, 0x64), RGB(0x40, 0x44, 0x8C),
          RGB(0xFF, 0xFF, 0xFF), RGB(0xFF, 0xFF, 0xFF)},
     }};
 }
@@ -207,6 +219,7 @@ struct DockSettings
     bool clockAutoColor = true;
     std::array<ClockTimeTheme, 6> clockThemes = DefaultClockThemes();
     DigitalClockColors digitalClockColors;
+    AnalogClockColors analogClockColors;
     float magnification = 1.6f;
     float tooltipOpacity = 0.95f;
     float tooltipFadeSeconds = 0.05f;

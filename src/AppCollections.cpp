@@ -1025,32 +1025,38 @@ void App::LaunchCollectionEntry(const CollectionEntry& entry)
         return;
     }
 
-    if (IsDirectoryPath(entry.path))
-    {
-        AppLauncher::Open(entry.path);
-        return;
-    }
-
-    const std::wstring& resolved = entry.resolvedPath.empty()
+    const std::wstring path = entry.path;
+    const std::wstring resolved = entry.resolvedPath.empty()
         ? entry.path : entry.resolvedPath;
-    if (AppLauncher::IsPackagedApplicationPath(resolved))
+    const std::wstring args = entry.arguments;
+    QueueShellQuery<int>([path, resolved, args]()
     {
-        const std::wstring appId = AppLauncher::ResolvePackagedAppId(resolved);
-        if (!appId.empty()
-            && AppLauncher::LaunchPackagedApp(appId, entry.arguments))
+        if (IsDirectoryPath(path))
         {
-            return;
+            AppLauncher::Open(path);
+            return 0;
         }
-    }
 
-    if (!entry.arguments.empty())
-    {
-        AppLauncher::Launch(entry.path, entry.arguments);
-    }
-    else
-    {
-        AppLauncher::Open(entry.path);
-    }
+        if (AppLauncher::IsPackagedApplicationPath(resolved))
+        {
+            const std::wstring appId = AppLauncher::ResolvePackagedAppId(resolved);
+            if (!appId.empty()
+                && AppLauncher::LaunchPackagedApp(appId, args))
+            {
+                return 0;
+            }
+        }
+
+        if (!args.empty())
+        {
+            AppLauncher::Launch(path, args);
+        }
+        else
+        {
+            AppLauncher::Open(path);
+        }
+        return 0;
+    });
 }
 
 void App::AddMenuColorControls(ui::Form& form, bool& custom, COLORREF& color)

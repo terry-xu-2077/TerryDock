@@ -3516,10 +3516,11 @@ void Form::DrawControl(Control& c)
         const float labelRight = c.kind == Kind::Info
             ? c.row.right - kRowPadX
             : std::max(labelLeft + 40.0f, c.box.left - 12.0f);
+        const std::wstring labelText = c.dynamicLabel ? c.dynamicLabel() : c.label;
         const D2D1_COLOR_F labelColor = Fade(p.text, c.indent > 0 ? a * 0.88f : a);
         if (c.sublabel.empty())
         {
-            Text(c.label, body_.Get(),
+            Text(labelText, body_.Get(),
                  D2D1::RectF(labelLeft, c.row.top,
                              c.kind == Kind::Edit ? c.box.left - 8.0f : labelRight,
                              c.row.bottom),
@@ -3527,7 +3528,7 @@ void Form::DrawControl(Control& c)
         }
         else
         {
-            Text(c.label, body_.Get(),
+            Text(labelText, body_.Get(),
                  D2D1::RectF(labelLeft, cy - 18.0f, labelRight,
                              cy + 1.0f),
                  labelColor);

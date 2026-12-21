@@ -1391,20 +1391,28 @@ void App::LaunchApplication(size_t index, bool forceNewInstance)
 
     if (item.kind == DockItemKind::ClockWidget)
     {
-        HINSTANCE res = ShellExecuteW(
-            nullptr, L"open", L"ms-clock:", nullptr, nullptr, SW_SHOWNORMAL);
-        if (reinterpret_cast<intptr_t>(res) <= 32)
+        QueueShellQuery<int>([]()
         {
-            ShellExecuteW(nullptr, L"open", L"ms-settings:dateandtime",
-                          nullptr, nullptr, SW_SHOWNORMAL);
-        }
+            HINSTANCE res = ShellExecuteW(
+                nullptr, L"open", L"ms-clock:", nullptr, nullptr, SW_SHOWNORMAL);
+            if (reinterpret_cast<intptr_t>(res) <= 32)
+            {
+                ShellExecuteW(nullptr, L"open", L"ms-settings:dateandtime",
+                              nullptr, nullptr, SW_SHOWNORMAL);
+            }
+            return 0;
+        });
         return;
     }
 
     if (item.kind == DockItemKind::TrashWidget)
     {
-        ShellExecuteW(nullptr, L"open", L"explorer.exe",
-                      L"shell:RecycleBinFolder", nullptr, SW_SHOWNORMAL);
+        QueueShellQuery<int>([]()
+        {
+            ShellExecuteW(nullptr, L"open", L"explorer.exe",
+                          L"shell:RecycleBinFolder", nullptr, SW_SHOWNORMAL);
+            return 0;
+        });
         return;
     }
 
@@ -1421,8 +1429,12 @@ void App::LaunchApplication(size_t index, bool forceNewInstance)
         {
             return;
         }
-        ShellExecuteW(nullptr, L"open", L"ms-settings:",
-                      nullptr, nullptr, SW_SHOWNORMAL);
+        QueueShellQuery<int>([]()
+        {
+            ShellExecuteW(nullptr, L"open", L"ms-settings:",
+                          nullptr, nullptr, SW_SHOWNORMAL);
+            return 0;
+        });
         return;
     }
 
@@ -1454,27 +1466,32 @@ void App::LaunchApplication(size_t index, bool forceNewInstance)
             return;
         }
 
-        const std::wstring& path = item.resolvedPath.empty()
+        const std::wstring path = item.resolvedPath.empty()
             ? item.targetPath : item.resolvedPath;
-        if (AppLauncher::IsPackagedApplicationPath(path))
+        const std::wstring runtimeAumid = item.runtimeAppUserModelId;
+        QueueShellQuery<int>([path, runtimeAumid, forceNewInstance]()
         {
-            const std::wstring appId = AppLauncher::MatchesPackagedAppId(
-                path, item.runtimeAppUserModelId)
-                ? item.runtimeAppUserModelId
-                : AppLauncher::ResolvePackagedAppId(path);
-            if (!appId.empty())
+            if (AppLauncher::IsPackagedApplicationPath(path))
             {
-                AppLauncher::LaunchPackagedApp(appId, {});
+                const std::wstring appId = AppLauncher::MatchesPackagedAppId(
+                    path, runtimeAumid)
+                    ? runtimeAumid
+                    : AppLauncher::ResolvePackagedAppId(path);
+                if (!appId.empty())
+                {
+                    AppLauncher::LaunchPackagedApp(appId, {});
+                }
             }
-        }
-        else
-        {
-            const std::wstring args =
-                (forceNewInstance
-                 && EqualsIgnoreCase(GetFileName(path), L"Code.exe"))
-                ? L"--new-window" : L"";
-            AppLauncher::Launch(path, args);
-        }
+            else
+            {
+                const std::wstring args =
+                    (forceNewInstance
+                     && EqualsIgnoreCase(GetFileName(path), L"Code.exe"))
+                    ? L"--new-window" : L"";
+                AppLauncher::Launch(path, args);
+            }
+            return 0;
+        });
         return;
     }
 
@@ -1516,8 +1533,13 @@ void App::LaunchApplication(size_t index, bool forceNewInstance)
 
         if (!item.appUserModelId.empty())
         {
-            launched = AppLauncher::LaunchPackagedApp(
-                item.appUserModelId, effectiveArgs);
+            const std::wstring appId = item.appUserModelId;
+            QueueShellQuery<int>([appId, effectiveArgs]()
+            {
+                AppLauncher::LaunchPackagedApp(appId, effectiveArgs);
+                return 0;
+            });
+            launched = true;
         }
 
         if (!launched)
@@ -1532,7 +1554,13 @@ void App::LaunchApplication(size_t index, bool forceNewInstance)
     }
     else
     {
-        launched = AppLauncher::Launch(item.targetPath, effectiveArgs);
+        const std::wstring targetPath = item.targetPath;
+        QueueShellQuery<int>([targetPath, effectiveArgs]()
+        {
+            AppLauncher::Launch(targetPath, effectiveArgs);
+            return 0;
+        });
+        launched = true;
     }
 
     if (!launched)
@@ -3663,8 +3691,22 @@ void App::Render()
             D2D1_COLOR_F rimColor = PlateColor(own.strokeColor, D2D1::ColorF(1, 1, 1, 1));
             DigitalClockColors effectiveDigital = config_.settings.digitalClockColors;
             D2D1_COLOR_F analogInk{};
+            D2D1_COLOR_F analogSecondHand = D2D1::ColorF(0.95f, 0.53f, 0.16f, 1.0f);
 
-            if (config_.settings.clockAutoColor)
+            if (config_.settings.clockAnalog)
+            {
+                // Analog clock always uses its own dedicated palette; auto-color
+                // does not apply to it.
+                const AnalogClockColors& ac = config_.settings.analogClockColors;
+                top = ColorFOf(ac.top);
+                bottomColor = ac.customBottom
+                    ? ColorFOf(ac.bottom) : DerivedPlateBottom(top);
+                gradStyle = ac.gradientStyle;
+                rimColor = ColorFOf(ac.border);
+                analogInk = ColorFOf(ac.ink);
+                analogSecondHand = ColorFOf(ac.secondHand);
+            }
+            else if (config_.settings.clockAutoColor)
             {
                 const ClockTimeTheme theme = EvaluateClockTheme(
                     config_.settings.clockThemes, clockHour_, clockMinute_);
@@ -3677,7 +3719,6 @@ void App::Render()
                 effectiveDigital.hours = theme.text;
                 effectiveDigital.minutes = theme.text;
                 effectiveDigital.divider = theme.text;
-                analogInk = ColorFOf(theme.text);
             }
             else
             {
@@ -3685,16 +3726,6 @@ void App::Render()
                 bottomColor = own.customBottom
                     ? PlateColor(own.bottom, DerivedPlateBottom(top))
                     : DerivedPlateBottom(top);
-                const float topLuma =
-                    0.2126f * top.r + 0.7152f * top.g + 0.0722f * top.b;
-                const float botLuma =
-                    0.2126f * bottomColor.r + 0.7152f * bottomColor.g
-                    + 0.0722f * bottomColor.b;
-                const bool lightPlate =
-                    (0.5f * (topLuma + botLuma) > 0.58f) && (plateOpacity >= 0.35f);
-                analogInk = lightPlate
-                    ? D2D1::ColorF(0.11f, 0.14f, 0.18f, 1.0f)
-                    : D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f);
             }
 
             renderer_.DrawIconBackdrop(
@@ -3723,7 +3754,8 @@ void App::Render()
                     clockHour_,
                     clockMinute_,
                     clockSecond_,
-                    analogInk);
+                    analogInk,
+                    analogSecondHand);
             }
             if (clipped)
             {
@@ -4787,6 +4819,54 @@ void App::OnPreviewWindowActivated(int row)
     WakeAnimation();
 
     AppLauncher::ActivateWindow(target);
+}
+
+void App::OnPreviewWindowClosed(int row)
+{
+    if (row < 0 || windowMenuItemId_.empty())
+    {
+        return;
+    }
+
+    const auto item = std::find_if(
+        items_.begin(), items_.end(), [this](const auto& candidate)
+        {
+            return candidate->id == windowMenuItemId_;
+        });
+
+    if (item == items_.end()
+        || row >= static_cast<int>((*item)->windows.size()))
+    {
+        return;
+    }
+
+    const HWND target =
+        (*item)->windows[static_cast<size_t>(row)].hwnd;
+    if (target && IsWindow(target))
+    {
+        PostMessageW(target, WM_CLOSE, 0, 0);
+    }
+
+    (*item)->windows.erase(
+        (*item)->windows.begin() + static_cast<ptrdiff_t>(row));
+    if ((*item)->windows.empty())
+    {
+        windowMenuVisible_ = false;
+        windowMenuHoveredRow_ = -1;
+        windowMenuPressedRow_ = -1;
+        windowMenuLeaveElapsed_ = 0.0f;
+        windowMenuBounds_ = D2D1::RectF(0, 0, 0, 0);
+        windowPreview_.Hide();
+    }
+    else
+    {
+        windowMenuHoveredRow_ = (std::min)(
+            windowMenuHoveredRow_,
+            static_cast<int>((*item)->windows.size()) - 1);
+    }
+
+    needsRender_ = true;
+    WakeAnimation();
 }
 
 void App::OnMouseButton(int button, bool down, float x, float y)

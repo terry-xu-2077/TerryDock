@@ -133,7 +133,8 @@ public:
                           bool hasPlate = false);
     void DrawAnalogClock(const D2D1_RECT_F& iconLogicalRect,
                          int hour, int minute, int second,
-                         const D2D1_COLOR_F& inkColor);
+                         const D2D1_COLOR_F& inkColor,
+                         const D2D1_COLOR_F& secondHandColor);
 
     /// Draws a 2x2 four-tile collection grid (rounded mini-icons + subtle
     /// placeholders for empty slots) in upright physical screen coordinates.

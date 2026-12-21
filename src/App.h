@@ -58,6 +58,7 @@ public:
 
     // --- WindowPreview::Host -----------------------------------------------
     void OnPreviewWindowActivated(int row) override;
+    void OnPreviewWindowClosed(int row) override;
 
     // --- Launcher::Host ------------------------------------------------------
     const wchar_t* LauncherText(const wchar_t* chinese) const override;
@@ -303,6 +304,7 @@ private:
         bool originalClockAnalog = false;
         bool originalClockWide = false;
         DigitalClockColors originalDigitalClockColors;
+        AnalogClockColors originalAnalogClockColors;
         bool originalClockAutoColor = true;
         std::array<ClockTimeTheme, 6> originalClockThemes = DefaultClockThemes();
 
@@ -318,8 +320,10 @@ private:
         int clockStyle = 0;
         int clockColorMode = 0; // 0 = auto, 1 = fixed
         std::array<ClockTimeTheme, 6> clockThemes = DefaultClockThemes();
+        std::array<int, 6> clockThemeQuarterHours{};
         std::array<bool, 6> clockThemeExpanded{};
         DigitalClockColors digitalClockColors;
+        AnalogClockColors analogClockColors;
         bool plateEnabled = true;
         int iconScale = 80;
         bool customOpacity = false;

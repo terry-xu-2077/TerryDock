@@ -200,6 +200,8 @@ void WindowPreview::Shutdown()
     visible_ = false;
     hoveredRow_ = -1;
     pressedRow_ = -1;
+    pressedCloseRow_ = -1;
+    closeHovered_ = false;
     entries_.clear();
 }
 
@@ -518,6 +520,8 @@ void WindowPreview::Hide()
     visible_ = false;
     hoveredRow_ = -1;
     pressedRow_ = -1;
+    pressedCloseRow_ = -1;
+    closeHovered_ = false;
 
     if (GetCapture() == hwnd_)
     {
@@ -609,6 +613,14 @@ void WindowPreview::InvalidateHoverTransition(int oldRow, int newRow)
         InvalidateRect(hwnd_, &bottom, FALSE);
         InvalidateRect(hwnd_, &left, FALSE);
         InvalidateRect(hwnd_, &right, FALSE);
+
+        // Only invalidate the close button area so the title text stays
+        // completely untouched and never flickers on hover.
+        const RECT closeRc = CloseButtonRect(row);
+        if (closeRc.right > closeRc.left)
+        {
+            InvalidateRect(hwnd_, &closeRc, FALSE);
+        }
     };
 
     invalidateRow(oldRow);
@@ -627,6 +639,7 @@ void WindowPreview::SetHoveredRow(int hoveredRow)
 
     const int oldRow = hoveredRow_;
     hoveredRow_ = hoveredRow;
+    closeHovered_ = false;
 
     if (hwnd_ && visible_)
     {
@@ -681,6 +694,48 @@ int WindowPreview::EntryAtPoint(int x, int y) const
     const int row = x / itemWidth;
     return row >= 0 && row < static_cast<int>(entries_.size())
         ? row : -1;
+}
+
+RECT WindowPreview::CloseButtonRect(int row) const
+{
+    RECT empty{};
+    if (!hwnd_ || entries_.empty() || row < 0
+        || row >= static_cast<int>(entries_.size()))
+    {
+        return empty;
+    }
+
+    RECT client{};
+    GetClientRect(hwnd_, &client);
+    const int width = client.right - client.left;
+    if (width <= 0)
+    {
+        return empty;
+    }
+
+    const float uiScale = dpiScale_ * menuScale_;
+    const int itemWidth = width / static_cast<int>(entries_.size());
+    const int right = (row + 1 == static_cast<int>(entries_.size()))
+        ? width : (row + 1) * itemWidth;
+    const int topPad = ScalePx(7.0f, uiScale);
+    const int frameInset = ScalePx(5.0f, uiScale);
+    const int titleHeight = ScalePx(20.0f, uiScale);
+    const int btnSize = ScalePx(16.0f, uiScale);
+    const int btnRight = right - frameInset - ScalePx(4.0f, uiScale);
+    const int btnLeft = btnRight - btnSize;
+    const int btnTop = topPad + (titleHeight - btnSize) / 2;
+    return RECT{btnLeft, btnTop, btnRight, btnTop + btnSize};
+}
+
+bool WindowPreview::PointInCloseButton(int row, int x, int y) const
+{
+    if (row < 0)
+    {
+        return false;
+    }
+    const RECT rc = CloseButtonRect(row);
+    return rc.right > rc.left && x >= rc.left && x <= rc.right
+        && y >= rc.top && y <= rc.bottom;
 }
 
 void WindowPreview::Paint()
@@ -816,6 +871,48 @@ void WindowPreview::Paint()
                                 frame, frameRadius, frameRadius),
                             hoverBorderBrush.Get(),
                             hoverStroke);
+
+                        // Top-right close (X) button shown only while hovering this card.
+                        const RECT closeRc = CloseButtonRect(static_cast<int>(i));
+                        if (closeRc.right > closeRc.left)
+                        {
+                            const D2D1_RECT_F closeF = D2D1::RectF(
+                                static_cast<float>(closeRc.left),
+                                static_cast<float>(closeRc.top),
+                                static_cast<float>(closeRc.right),
+                                static_cast<float>(closeRc.bottom));
+                            const float closeR = 4.0f * uiScale;
+                            ComPtr<ID2D1SolidColorBrush> closeBg;
+                            ComPtr<ID2D1SolidColorBrush> closeFg;
+                            const bool hot = closeHovered_
+                                || pressedCloseRow_ == static_cast<int>(i);
+                            d2dTarget_->CreateSolidColorBrush(
+                                hot ? D2D1::ColorF(0.91f, 0.28f, 0.24f, 0.96f)
+                                    : D2D1::ColorF(0.15f, 0.17f, 0.21f, 0.10f),
+                                closeBg.AddressOf());
+                            d2dTarget_->CreateSolidColorBrush(
+                                hot ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.98f)
+                                    : D2D1::ColorF(0.32f, 0.35f, 0.40f, 0.92f),
+                                closeFg.AddressOf());
+                            if (closeBg && closeFg)
+                            {
+                                d2dTarget_->FillRoundedRectangle(
+                                    D2D1::RoundedRect(closeF, closeR, closeR),
+                                    closeBg.Get());
+                                const float cx = (closeF.left + closeF.right) * 0.5f;
+                                const float cy = (closeF.top + closeF.bottom) * 0.5f;
+                                const float arm = (closeF.right - closeF.left) * 0.24f;
+                                const float sw = (std::max)(1.3f, 1.5f * uiScale);
+                                d2dTarget_->DrawLine(
+                                    D2D1::Point2F(cx - arm, cy - arm),
+                                    D2D1::Point2F(cx + arm, cy + arm),
+                                    closeFg.Get(), sw);
+                                d2dTarget_->DrawLine(
+                                    D2D1::Point2F(cx + arm, cy - arm),
+                                    D2D1::Point2F(cx - arm, cy + arm),
+                                    closeFg.Get(), sw);
+                            }
+                        }
                     }
 
                     if (entries_[i].active)
@@ -905,18 +1002,12 @@ void WindowPreview::Paint()
                 entries_[i].minimized
                     ? mutedTextColor : textColor);
 
-            int textLeft = left + frameInset + ScalePx(4.0f, uiScale);
-            int textRight = right - frameInset - ScalePx(4.0f, uiScale);
-
-            if (i < thumbnailRects_.size())
-            {
-                const RECT& thumbnail = thumbnailRects_[i];
-                if (thumbnail.right > thumbnail.left)
-                {
-                    textLeft = thumbnail.left;
-                    textRight = thumbnail.right;
-                }
-            }
+            // Reserve symmetric horizontal inset for the active indicator (left)
+            // and hover close button (right) on all cards so centered titles
+            // never shift or overlap when hovering.
+            const int titleSideInset = ScalePx(22.0f, uiScale);
+            int textLeft = left + frameInset + titleSideInset;
+            int textRight = right - frameInset - titleSideInset;
 
             RECT titleRect{
                 textLeft,
@@ -1020,10 +1111,42 @@ LRESULT WindowPreview::HandleMessage(UINT message,
     case WM_MOUSEACTIVATE:
         return MA_NOACTIVATE;
 
+    case WM_MOUSEMOVE:
+    {
+        const int x = GET_X_LPARAM(lParam);
+        const int y = GET_Y_LPARAM(lParam);
+        const bool nextHot = PointInCloseButton(hoveredRow_, x, y);
+        if (nextHot != closeHovered_)
+        {
+            closeHovered_ = nextHot;
+            const RECT closeRc = CloseButtonRect(hoveredRow_);
+            if (closeRc.right > closeRc.left)
+            {
+                InvalidateRect(hwnd_, &closeRc, FALSE);
+            }
+        }
+        return 0;
+    }
+
     case WM_LBUTTONDOWN:
     {
-        pressedRow_ = EntryAtPoint(
-            GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+        const int x = GET_X_LPARAM(lParam);
+        const int y = GET_Y_LPARAM(lParam);
+        const int row = EntryAtPoint(x, y);
+        if (row >= 0 && row == hoveredRow_ && PointInCloseButton(row, x, y))
+        {
+            pressedCloseRow_ = row;
+            pressedRow_ = -1;
+            SetCapture(hwnd_);
+            const RECT closeRc = CloseButtonRect(row);
+            if (closeRc.right > closeRc.left)
+            {
+                InvalidateRect(hwnd_, &closeRc, FALSE);
+            }
+            return 0;
+        }
+        pressedCloseRow_ = -1;
+        pressedRow_ = row;
         if (pressedRow_ >= 0)
         {
             SetCapture(hwnd_);
@@ -1033,9 +1156,11 @@ LRESULT WindowPreview::HandleMessage(UINT message,
 
     case WM_LBUTTONUP:
     {
-        const int releasedRow = EntryAtPoint(
-            GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+        const int x = GET_X_LPARAM(lParam);
+        const int y = GET_Y_LPARAM(lParam);
+        const int pressedClose = pressedCloseRow_;
         const int pressedRow = pressedRow_;
+        pressedCloseRow_ = -1;
         pressedRow_ = -1;
 
         if (GetCapture() == hwnd_)
@@ -1043,6 +1168,24 @@ LRESULT WindowPreview::HandleMessage(UINT message,
             ReleaseCapture();
         }
 
+        if (pressedClose >= 0)
+        {
+            if (PointInCloseButton(pressedClose, x, y) && host_)
+            {
+                host_->OnPreviewWindowClosed(pressedClose);
+            }
+            else
+            {
+                const RECT closeRc = CloseButtonRect(pressedClose);
+                if (closeRc.right > closeRc.left)
+                {
+                    InvalidateRect(hwnd_, &closeRc, FALSE);
+                }
+            }
+            return 0;
+        }
+
+        const int releasedRow = EntryAtPoint(x, y);
         if (pressedRow >= 0
             && releasedRow == pressedRow
             && host_)

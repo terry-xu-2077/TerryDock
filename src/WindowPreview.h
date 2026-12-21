@@ -27,6 +27,9 @@ public:
         /// User clicked one of the preview cards. Row is the current entry
         /// index shown by the preview popup.
         virtual void OnPreviewWindowActivated(int row) = 0;
+
+        /// User clicked the close (X) button on one of the preview cards.
+        virtual void OnPreviewWindowClosed(int row) = 0;
     };
 
     struct Entry
@@ -69,6 +72,8 @@ private:
     void UpdateThumbnailRects();
     void InvalidateHoverTransition(int oldRow, int newRow);
     int EntryAtPoint(int x, int y) const;
+    RECT CloseButtonRect(int row) const;
+    bool PointInCloseButton(int row, int x, int y) const;
     void Paint();
 
     HINSTANCE instance_ = nullptr;
@@ -87,6 +92,8 @@ private:
     std::vector<RECT> thumbnailRects_;
     int hoveredRow_ = -1;
     int pressedRow_ = -1;
+    int pressedCloseRow_ = -1;
+    bool closeHovered_ = false;
     float dpiScale_ = 1.0f;
     float menuScale_ = 1.0f;
     float cornerRadius_ = 10.0f;

@@ -184,6 +184,8 @@ DockConfig Config::Load()
         {
             const json::Value& t = items[i];
             auto& dst = config.settings.clockThemes[i];
+            if (const json::Value* v = t.Find("startMinute"))
+                dst.startMinute = std::clamp(static_cast<int>(v->AsInt(dst.startMinute)), 0, 1439);
             if (const json::Value* v = t.Find("top"))
                 dst.top = ColorRefOf(Utf8ToWide(v->AsString()), dst.top);
             if (const json::Value* v = t.Find("useMiddle"))
@@ -208,6 +210,24 @@ DockConfig Config::Load()
                 color = ColorRefOf(Utf8ToWide(value->AsString()), color);
             }
         }
+    }
+    if (const json::Value* ac = root.Find("analogClockColors"))
+    {
+        auto& dst = config.settings.analogClockColors;
+        if (const json::Value* v = ac->Find("top"))
+            dst.top = ColorRefOf(Utf8ToWide(v->AsString()), dst.top);
+        if (const json::Value* v = ac->Find("customBottom"))
+            dst.customBottom = v->AsBool(dst.customBottom);
+        if (const json::Value* v = ac->Find("gradientStyle"))
+            dst.gradientStyle = std::clamp(static_cast<int>(v->AsInt(dst.gradientStyle)), 0, 5);
+        if (const json::Value* v = ac->Find("bottom"))
+            dst.bottom = ColorRefOf(Utf8ToWide(v->AsString()), dst.bottom);
+        if (const json::Value* v = ac->Find("ink"))
+            dst.ink = ColorRefOf(Utf8ToWide(v->AsString()), dst.ink);
+        if (const json::Value* v = ac->Find("secondHand"))
+            dst.secondHand = ColorRefOf(Utf8ToWide(v->AsString()), dst.secondHand);
+        if (const json::Value* v = ac->Find("border"))
+            dst.border = ColorRefOf(Utf8ToWide(v->AsString()), dst.border);
     }
 
     if (const json::Value* v = root.Find("magnification"))
@@ -685,6 +705,7 @@ bool Config::Save(const DockConfig& config)
     for (const auto& t : config.settings.clockThemes)
     {
         json::Value obj(json::Value::Type::Object);
+        obj.Set("startMinute", json::Value(t.startMinute));
         obj.Set("top", json::Value(WideToUtf8(HexOf(t.top))));
         obj.Set("useMiddle", json::Value(t.useMiddle));
         obj.Set("middle", json::Value(WideToUtf8(HexOf(t.middle))));
@@ -701,6 +722,18 @@ bool Config::Save(const DockConfig& config)
         clockColors.Set(key, json::Value(WideToUtf8(HexOf(color))));
     }
     root.Set("digitalClockColors", std::move(clockColors));
+    {
+        const auto& ac = config.settings.analogClockColors;
+        json::Value obj(json::Value::Type::Object);
+        obj.Set("top", json::Value(WideToUtf8(HexOf(ac.top))));
+        obj.Set("customBottom", json::Value(ac.customBottom));
+        obj.Set("gradientStyle", json::Value(ac.gradientStyle));
+        obj.Set("bottom", json::Value(WideToUtf8(HexOf(ac.bottom))));
+        obj.Set("ink", json::Value(WideToUtf8(HexOf(ac.ink))));
+        obj.Set("secondHand", json::Value(WideToUtf8(HexOf(ac.secondHand))));
+        obj.Set("border", json::Value(WideToUtf8(HexOf(ac.border))));
+        root.Set("analogClockColors", std::move(obj));
+    }
     root.Set("magnification",
              json::Value(static_cast<double>(config.settings.magnification)));
     root.Set("tooltipOpacity",

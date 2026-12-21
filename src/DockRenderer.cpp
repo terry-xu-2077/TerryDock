@@ -1162,7 +1162,8 @@ void DockRenderer::DrawDigitalClock(const D2D1_RECT_F& iconLogicalRect,
 
 void DockRenderer::DrawAnalogClock(const D2D1_RECT_F& iconLogicalRect,
                                    int hour, int minute, int second,
-                                   const D2D1_COLOR_F& inkColor)
+                                   const D2D1_COLOR_F& inkColor,
+                                   const D2D1_COLOR_F& secondHandColor)
 {
     if (!rt_ || !badgeBrush_)
     {
@@ -1190,7 +1191,7 @@ void DockRenderer::DrawAnalogClock(const D2D1_RECT_F& iconLogicalRect,
 
     // Rounded-square perimeter (no inner circle disc): compute exact ray
     // distance from center to the inset rounded-square boundary.
-    const float half = size * 0.44f;
+    const float half = size * 0.445f;
     const float cornerR = size * 0.19f;
     const float innerCorner = half - cornerR;
 
@@ -1213,10 +1214,16 @@ void DockRenderer::DrawAnalogClock(const D2D1_RECT_F& iconLogicalRect,
         return b + std::sqrt(disc);
     };
 
-    // 60 perimeter tick marks (12 bold hour ticks + 48 subtle minute ticks).
+    // Perimeter tick marks: skip 12 / 3 / 6 / 9 positions (and 59/1 flanking 12)
+    // so the larger cardinal numerals sit right in the tick ring without
+    // colliding with the ticks or the hands.
     ID2D1StrokeStyle* handStyle = clockRoundStrokeStyle_.Get();
     for (int i = 0; i < 60; ++i)
     {
+        if (i == 0 || i == 1 || i == 59 || i == 15 || i == 30 || i == 45)
+        {
+            continue;
+        }
         const bool isHour = (i % 5) == 0;
         const float angle = (static_cast<float>(i) / 60.0f) * 2.0f * kPi - kPi * 0.5f;
         const float cosA = std::cos(angle);
@@ -1226,7 +1233,7 @@ void DockRenderer::DrawAnalogClock(const D2D1_RECT_F& iconLogicalRect,
         const float innerR = (std::max)(0.0f, outerR - tickLen);
 
         D2D1_COLOR_F tickColor = inkColor;
-        tickColor.a = isHour ? 0.86f : 0.32f;
+        tickColor.a = isHour ? 0.86f : 0.34f;
         badgeBrush_->SetColor(tickColor);
 
         const float tickW = isHour
@@ -1238,12 +1245,12 @@ void DockRenderer::DrawAnalogClock(const D2D1_RECT_F& iconLogicalRect,
             badgeBrush_.Get(), tickW, handStyle);
     }
 
-    // 4 cardinal numerals (12, 3, 6, 9) using crisp vector digit outlines.
+    // 4 cardinal numerals (12, 3, 6, 9) replacing their corresponding ticks.
     {
         D2D1_COLOR_F numColor = inkColor;
-        numColor.a = 0.88f;
+        numColor.a = 0.92f;
         badgeBrush_->SetColor(numColor);
-        const float digitH = size * 0.135f;
+        const float digitH = size * 0.175f;
 
         auto drawDigitAt = [&](int digitIndex, float x, float y)
         {
@@ -1257,9 +1264,12 @@ void DockRenderer::DrawAnalogClock(const D2D1_RECT_F& iconLogicalRect,
                 x - scale * (b.left + b.right) * 0.5f,
                 y - scale * (b.top + b.bottom) * 0.5f));
             rt_->FillGeometry(d.outline.Get(), badgeBrush_.Get());
+            const float boldStroke = (size * 0.007f) / (std::max)(0.01f, scale);
+            rt_->DrawGeometry(d.outline.Get(), badgeBrush_.Get(),
+                              boldStroke, handStyle);
         };
 
-        const float numOffset = size * 0.255f;
+        const float numOffset = size * 0.355f;
         const float pairSpacing = digitH * 0.34f;
         drawDigitAt(1, cx - pairSpacing, cy - numOffset);
         drawDigitAt(2, cx + pairSpacing, cy - numOffset);
@@ -1280,7 +1290,7 @@ void DockRenderer::DrawAnalogClock(const D2D1_RECT_F& iconLogicalRect,
     badgeBrush_->SetColor(hourInk);
     rt_->DrawLine(
         D2D1::Point2F(cx - hourCos * (size * 0.035f), cy - hourSin * (size * 0.035f)),
-        D2D1::Point2F(cx + hourCos * (size * 0.235f), cy + hourSin * (size * 0.235f)),
+        D2D1::Point2F(cx + hourCos * (size * 0.225f), cy + hourSin * (size * 0.225f)),
         badgeBrush_.Get(), (std::max)(2.5f, size * 0.056f), handStyle);
 
     // Minute hand: distinctly longer and slimmer than the hour hand.
@@ -1294,25 +1304,26 @@ void DockRenderer::DrawAnalogClock(const D2D1_RECT_F& iconLogicalRect,
     badgeBrush_->SetColor(minInk);
     rt_->DrawLine(
         D2D1::Point2F(cx - minCos * (size * 0.045f), cy - minSin * (size * 0.045f)),
-        D2D1::Point2F(cx + minCos * (size * 0.365f), cy + minSin * (size * 0.365f)),
+        D2D1::Point2F(cx + minCos * (size * 0.34f), cy + minSin * (size * 0.34f)),
         badgeBrush_.Get(), (std::max)(1.6f, size * 0.031f), handStyle);
 
-    // Second hand: crisp thin orange needle with counterweight tail.
+    // Second hand: crisp thin needle with counterweight tail.
     const float secAngle = (static_cast<float>(safeSecond) / 60.0f) * 2.0f * kPi - kPi * 0.5f;
     const float secCos = std::cos(secAngle);
     const float secSin = std::sin(secAngle);
-    const D2D1_COLOR_F secondColor = D2D1::ColorF(0.95f, 0.53f, 0.16f, 0.98f);
-    badgeBrush_->SetColor(secondColor);
+    D2D1_COLOR_F secCol = secondHandColor;
+    secCol.a = 0.98f;
+    badgeBrush_->SetColor(secCol);
     rt_->DrawLine(
         D2D1::Point2F(cx - secCos * (size * 0.08f), cy - secSin * (size * 0.08f)),
-        D2D1::Point2F(cx + secCos * (size * 0.39f), cy + secSin * (size * 0.39f)),
+        D2D1::Point2F(cx + secCos * (size * 0.38f), cy + secSin * (size * 0.38f)),
         badgeBrush_.Get(), (std::max)(1.0f, size * 0.015f), handStyle);
 
-    // Center hub + orange ring + pin dot.
+    // Center hub + second-hand ring + pin dot.
     badgeBrush_->SetColor(hourInk);
     const float hubR = (std::max)(2.2f, size * 0.034f);
     rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), hubR, hubR), badgeBrush_.Get());
-    badgeBrush_->SetColor(secondColor);
+    badgeBrush_->SetColor(secCol);
     const float innerHubR = hubR * 0.62f;
     rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), innerHubR, innerHubR), badgeBrush_.Get());
     badgeBrush_->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.95f));
