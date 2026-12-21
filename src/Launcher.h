@@ -53,7 +53,7 @@ public:
         bool lightGlyph = false;    // mostly white artwork: use a dark plate
         bool coloredPlate = false;  // logo on its own solid tile colour
         D2D1_COLOR_F plateColor{};
-        WICRect crop{};             // square around the visible artwork
+        WICRect crop{};             // bounds of the visible artwork
     };
 
     /// Re-enumerates when stale (or always when `force`). Keeps already

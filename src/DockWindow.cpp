@@ -52,29 +52,33 @@ bool SystemAllowsGlass()
 
 bool EnableGlass(HWND hwnd)
 {
-    // Desktop Acrylic on Windows 11 22H2+. Use numeric constants so older
-    // Windows 10 SDKs can still compile the compatibility path.
-    constexpr DWORD systemBackdropType = 38;
-    const int transientWindow = 3;
-    if (SUCCEEDED(DwmSetWindowAttribute(hwnd, systemBackdropType,
-                                        &transientWindow, sizeof(transientWindow))))
-    {
-        return true;
-    }
-
-    // Windows 10 has no public backdrop material. Resolve the optional
-    // WCA_ACCENT_POLICY / ACCENT_ENABLE_BLURBEHIND ABI only at runtime.
+    // DWMWA_SYSTEMBACKDROP_TYPE on Windows 11 ignores SetWindowRgn and renders
+    // square/system-radius corners behind custom rounded panels. Use
+    // WCA_ACCENT_POLICY with respectWindowRegion (0x10) so the frosted glass
+    // clips to the window's rounded HRGN on both Windows 10 and Windows 11.
     struct AccentPolicy { int state; DWORD flags, color, animation; };
     struct AttributeData { int attribute; void* data; SIZE_T size; };
     using SetAttribute = BOOL(WINAPI*)(HWND, const AttributeData*);
     auto setAttribute = reinterpret_cast<SetAttribute>(GetProcAddress(
         GetModuleHandleW(L"user32.dll"), "SetWindowCompositionAttribute"));
-    // Without this flag Windows 10 blurs the entire bounding box even
-    // when the input region has correctly rounded corners.
+    if (!setAttribute)
+    {
+        return false;
+    }
+
     constexpr DWORD respectWindowRegion = 0x10;
-    AccentPolicy policy{3, respectWindowRegion, 0, 0};
-    AttributeData data{19, &policy, sizeof(policy)};
-    return setAttribute && setAttribute(hwnd, &data);
+    // ACCENT_ENABLE_ACRYLICBLURBEHIND (4) requires a non-zero alpha byte.
+    AccentPolicy acrylic{4, respectWindowRegion, 0x01000000, 0};
+    AttributeData acrylicData{19, &acrylic, sizeof(acrylic)};
+    if (setAttribute(hwnd, &acrylicData))
+    {
+        return true;
+    }
+
+    // Fallback for older Windows 10 builds without acrylic blur.
+    AccentPolicy blur{3, respectWindowRegion, 0, 0};
+    AttributeData blurData{19, &blur, sizeof(blur)};
+    return setAttribute(hwnd, &blurData);
 }
 
 using FnSetProcessDpiAwarenessContext = BOOL(WINAPI*)(HANDLE);

@@ -1303,6 +1303,50 @@ void SendWinKeyCombo(WORD vk)
     SendInput(4, inputs, sizeof(INPUT));
 }
 
+std::wstring SystemToolPath(const wchar_t* name)
+{
+    wchar_t directory[MAX_PATH]{};
+    const UINT length = GetSystemDirectoryW(directory, ARRAYSIZE(directory));
+    if (length == 0 || length >= ARRAYSIZE(directory))
+    {
+        return {};
+    }
+    return std::wstring(directory, length) + L"\\" + name;
+}
+
+void OpenSystemTerminal(HWND owner, bool elevated)
+{
+    wchar_t localAppData[MAX_PATH]{};
+    std::wstring terminal;
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr,
+                                   SHGFP_TYPE_CURRENT, localAppData)))
+    {
+        terminal = std::wstring(localAppData) + L"\\Microsoft\\WindowsApps\\wt.exe";
+    }
+
+    SHELLEXECUTEINFOW info{};
+    info.cbSize = sizeof(info);
+    info.hwnd = owner;
+    info.lpVerb = elevated ? L"runas" : L"open";
+    info.nShow = SW_SHOWNORMAL;
+    if (FileExists(terminal))
+    {
+        info.lpFile = terminal.c_str();
+        info.lpParameters = L"-w new";
+        ShellExecuteExW(&info);
+        return;
+    }
+
+    // Older Windows installations may not have the Terminal app alias.
+    const std::wstring powershell = SystemToolPath(
+        L"WindowsPowerShell\\v1.0\\powershell.exe");
+    if (!powershell.empty())
+    {
+        info.lpFile = powershell.c_str();
+        ShellExecuteExW(&info);
+    }
+}
+
 bool IsWindowCloakedSimple(HWND hwnd)
 {
     if (!hwnd)
@@ -9189,6 +9233,12 @@ const wchar_t* App::UiText(const wchar_t* chinese) const
         {L"添加正在运行的应用", L"Add running applications"},
         {L"添加Dock应用", L"Add Dock apps"},
         {L"开始（Win 图标）", L"Start (Win icon)"},
+        {L"计算机管理", L"Computer Management"},
+        {L"终端", L"Terminal"},
+        {L"终端（管理员）", L"Terminal (Admin)"},
+        {L"任务管理器", L"Task Manager"},
+        {L"运行", L"Run"},
+        {L"桌面", L"Desktop"},
         {L"数字时钟", L"Digital clock"},
         {L"回收站", L"Recycle Bin"},
         {L"打开回收站", L"Open Recycle Bin"},
@@ -9636,6 +9686,19 @@ void App::ShowContextMenu(int index, float x, float y)
         }
         else
         {
+            if (item.kind == DockItemKind::StartButton)
+            {
+                menu.push_back(MenuItem::Command(
+                    kMenuComputerManagement, UiText(L"计算机管理")));
+                menu.push_back(MenuItem::Command(kMenuTerminal, UiText(L"终端")));
+                menu.push_back(MenuItem::Command(
+                    kMenuTerminalAdmin, UiText(L"终端（管理员）")));
+                menu.push_back(MenuItem::Command(
+                    kMenuTaskManager, UiText(L"任务管理器")));
+                menu.push_back(MenuItem::Command(kMenuRun, UiText(L"运行")));
+                menu.push_back(MenuItem::Command(kMenuDesktop, UiText(L"桌面")));
+                menu.push_back(MenuItem::Separator());
+            }
             menu.push_back(MenuItem::Command(kMenuOpen, UiText(L"打开")));
             if (item.kind == DockItemKind::SearchButton)
             {
@@ -9924,6 +9987,27 @@ void App::HandleMenuCommand(UINT id)
 
     case kMenuToggleDockStart:
         ToggleBuiltInDockApp(DockItemKind::StartButton);
+        break;
+
+    case kMenuComputerManagement:
+        AppLauncher::Open(SystemToolPath(L"compmgmt.msc"));
+        break;
+
+    case kMenuTerminal:
+    case kMenuTerminalAdmin:
+        OpenSystemTerminal(window_.Handle(), id == kMenuTerminalAdmin);
+        break;
+
+    case kMenuTaskManager:
+        AppLauncher::Open(SystemToolPath(L"Taskmgr.exe"));
+        break;
+
+    case kMenuRun:
+        SendWinKeyCombo('R');
+        break;
+
+    case kMenuDesktop:
+        SendWinKeyCombo('D');
         break;
 
     case kMenuToggleDockSearch:
@@ -11800,7 +11884,7 @@ bool App::EditItem(size_t index, int initialPage)
 
     const PlateStyle& own = item.plate;
     const IconBackdrop& global = config_.settings.backdrop;
-    m.plateEnabled = own.enabled;
+    m.plateEnabled = isClock ? true : own.enabled;
     m.iconScale = Percent(own.iconScale > 0.0f
         ? own.iconScale
         : ((isClock || isCollection) ? 1.0f : global.iconScale));
@@ -12333,9 +12417,9 @@ bool App::EditItem(size_t index, int initialPage)
     else
     {
         form.AddSection(UiText(L"底板"));
-        form.AddSwitch(UiText(L"启用圆角底板"), &m.plateEnabled);
         if (!isClock)
         {
+            form.AddSwitch(UiText(L"启用圆角底板"), &m.plateEnabled);
             form.AddSlider(UiText(L"图标比例"), &m.iconScale, 50, 150, FormatPercent)
                 .enabled = plateOn;
         }

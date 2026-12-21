@@ -662,20 +662,19 @@ IWICBitmapSource* AppCatalog::DecodeIcon(App& app, HBITMAP bitmap)
                 app.lightGlyph = !app.tile && counted > 0
                     && luminance / counted > 0.82;
 
-                // Square crop centred on the artwork, kept inside the image.
-                const int side = (std::max)(boxW, boxH);
-                int cropX = left + boxW / 2 - side / 2;
-                int cropY = top + boxH / 2 - side / 2;
-                cropX = std::clamp(cropX, 0, static_cast<int>(width) - side);
-                cropY = std::clamp(cropY, 0, static_cast<int>(height) - side);
-                app.crop = WICRect{cropX, cropY, side, side};
+                app.crop = WICRect{left, top, boxW, boxH};
 
                 // Store apps (ChatGPT, Claude, ...) come as a small logo on a
                 // solid tile colour. Clipping that tile leaves the logo tiny:
                 // instead keep the tile colour as the plate and zoom in on
                 // the logo itself.
-                if (app.tile)
+                const bool packaged =
+                    AppLauncher::IsPackagedApplicationPath(app.targetPath)
+                    || (app.targetPath.empty()
+                        && app.parsingName.find(L'!') != std::wstring::npos);
+                if (packaged && app.tile && boxW >= 7 && boxH >= 7)
                 {
+                    const int side = (std::min)(boxW, boxH);
                     auto at = [&](int x, int y)
                     {
                         return &pixels[(static_cast<size_t>(y) * width + x) * 4];
@@ -2410,23 +2409,26 @@ ID2D1Bitmap* Launcher::ScaledIcon(AppCatalog::App& app, int pixels)
     {
         input = clipper.Get();
     }
-    if (wic
-        && SUCCEEDED(wic->CreateBitmapScaler(&scaler))
-        && SUCCEEDED(scaler->Initialize(input, static_cast<UINT>(pixels),
-                                        static_cast<UINT>(pixels),
-                                        WICBitmapInterpolationModeFant))
-        && SUCCEEDED(wic->CreateFormatConverter(&converter))
-        && SUCCEEDED(converter->Initialize(
-            scaler.Get(), GUID_WICPixelFormat32bppPBGRA,
-            WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom)))
+    UINT width = 0, height = 0;
+    if (wic && SUCCEEDED(input->GetSize(&width, &height)) && width > 0 && height > 0)
     {
-        // DPI = device DPI, so the bitmap's DIP size equals the target rect.
-        const D2D1_BITMAP_PROPERTIES properties = D2D1::BitmapProperties(
-            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
-                              D2D1_ALPHA_MODE_PREMULTIPLIED),
-            96.0f * scale_, 96.0f * scale_);
-        target_->CreateBitmapFromWicBitmap(converter.Get(), &properties,
-                                           &bitmap);
+        const double scale = static_cast<double>(pixels) / (std::max)(width, height);
+        const UINT scaledWidth = static_cast<UINT>((std::max)(1l, std::lround(width * scale)));
+        const UINT scaledHeight = static_cast<UINT>((std::max)(1l, std::lround(height * scale)));
+        if (SUCCEEDED(wic->CreateBitmapScaler(&scaler))
+            && SUCCEEDED(scaler->Initialize(input, scaledWidth, scaledHeight,
+                                            WICBitmapInterpolationModeFant))
+            && SUCCEEDED(wic->CreateFormatConverter(&converter))
+            && SUCCEEDED(converter->Initialize(
+                scaler.Get(), GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom)))
+        {
+            const D2D1_BITMAP_PROPERTIES properties = D2D1::BitmapProperties(
+                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
+                                  D2D1_ALPHA_MODE_PREMULTIPLIED),
+                96.0f * scale_, 96.0f * scale_);
+            target_->CreateBitmapFromWicBitmap(converter.Get(), &properties, &bitmap);
+        }
     }
 
     ScaledBitmap entry;
@@ -2466,54 +2468,38 @@ void Launcher::DrawIcon(AppCatalog::App& app, const D2D1_RECT_F& requested)
                           radius, radius),
         brush_.Get());
 
-    if (app.icon && app.tile)
-    {
-        // Full-bleed artwork: clip it to the same rounded square.
-        const int pixels = static_cast<int>(std::lround(size * scale_));
-        if (ID2D1Bitmap* bitmap = ScaledIcon(app, pixels))
-        {
-            ComPtr<ID2D1BitmapBrush> fill;
-            if (SUCCEEDED(target_->CreateBitmapBrush(bitmap, &fill)))
-            {
-                fill->SetTransform(
-                    D2D1::Matrix3x2F::Translation(rect.left, rect.top));
-                target_->FillRoundedRectangle(shape, fill.Get());
-                brush_->SetColor(D2D1::ColorF(0, 0, 0, 0.10f));
-                target_->DrawRoundedRectangle(shape, brush_.Get(), hairline);
-                return;
-            }
-        }
-    }
-
-    // Everything else sits on a plate: the app's own tile colour for store
-    // logos, otherwise white, or dark when the artwork is mostly white.
+    const int pixels = static_cast<int>(std::lround(size * scale_));
+    ID2D1Bitmap* bitmap = ScaledIcon(app, pixels);
     const bool colored = app.icon && app.coloredPlate;
     const bool darkPlate = app.icon && !colored && app.lightGlyph;
-    brush_->SetColor(colored ? app.plateColor
-                     : darkPlate ? D2D1::ColorF(0.17f, 0.17f, 0.19f)
-                                 : D2D1::ColorF(0.985f, 0.985f, 0.99f));
-    target_->FillRoundedRectangle(shape, brush_.Get());
+    if (!bitmap || !app.tile)
+    {
+        brush_->SetColor(colored ? app.plateColor
+                         : darkPlate ? D2D1::ColorF(0.17f, 0.17f, 0.19f)
+                                     : D2D1::ColorF(0.985f, 0.985f, 0.99f));
+        target_->FillRoundedRectangle(shape, brush_.Get());
+    }
+
+    ComPtr<ID2D1RoundedRectangleGeometry> clip;
+    if (bitmap && SUCCEEDED(ui::Direct2D()->CreateRoundedRectangleGeometry(
+            shape, &clip)))
+    {
+        const D2D1_SIZE_U artwork = bitmap->GetPixelSize();
+        const int offsetX = (pixels - static_cast<int>(artwork.width)) / 2;
+        const int offsetY = (pixels - static_cast<int>(artwork.height)) / 2;
+        const float x = rect.left + offsetX * hairline;
+        const float y = rect.top + offsetY * hairline;
+        const D2D1_RECT_F artworkRect = D2D1::RectF(
+            x, y, x + artwork.width * hairline, y + artwork.height * hairline);
+        target_->PushLayer(D2D1::LayerParameters(rect, clip.Get()), nullptr);
+        target_->DrawBitmap(bitmap, artworkRect, 1.0f,
+                            D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+        target_->PopLayer();
+    }
+
     brush_->SetColor(darkPlate || colored ? D2D1::ColorF(1, 1, 1, 0.10f)
                                           : D2D1::ColorF(0, 0, 0, 0.10f));
     target_->DrawRoundedRectangle(shape, brush_.Get(), hairline);
-
-    if (!app.icon)
-    {
-        return;
-    }
-    // Store logos are glyphs: macOS-like glyph size on their coloured tile.
-    const float fill = colored ? 0.62f : 0.74f;
-    const float inner = std::round(size * fill * scale_) / scale_;
-    const float offset = std::round((size - inner) * 0.5f * scale_) / scale_;
-    const int pixels = static_cast<int>(std::lround(inner * scale_));
-    if (ID2D1Bitmap* bitmap = ScaledIcon(app, pixels))
-    {
-        target_->DrawBitmap(bitmap,
-                            D2D1::RectF(rect.left + offset, rect.top + offset,
-                                        rect.left + offset + inner,
-                                        rect.top + offset + inner),
-                            1.0f, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
-    }
 }
 
 void Launcher::DrawGrid()
@@ -3935,6 +3921,7 @@ LRESULT Launcher::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
         {
             const float scroll = scroll_;
             catalog_.Refresh(true);
+            bitmaps_.clear();
             UpdateResults();
             scroll_ = scroll;
             Scroll(0.0f);
