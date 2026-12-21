@@ -203,6 +203,7 @@ public:
         Color,
         Edit,
         Action,
+        Disclosure,
         ItemList,
         IconGrid,
         Info,
@@ -244,9 +245,13 @@ public:
 
         /// Colour well caption / info value / header subtitle.
         std::function<std::wstring()> caption;
+        std::function<void(D2D1_COLOR_F& top, bool& useMid,
+                           D2D1_COLOR_F& mid, D2D1_COLOR_F& bottom)> gradientPreview;
 
         /// Returns false to grey the row out.
         std::function<bool()> enabled;
+        std::function<bool()> visible;
+        int indent = 0;
 
         /// Optional trailing button next to a text field.
         std::wstring buttonText;
@@ -343,6 +348,10 @@ public:
     Control& AddAction(std::wstring label, std::wstring buttonText,
                        std::function<void()> onButton,
                        std::wstring sublabel = {});
+    Control& AddDisclosure(
+        std::wstring label, bool* expanded,
+        std::function<void(D2D1_COLOR_F& top, bool& useMid,
+                           D2D1_COLOR_F& mid, D2D1_COLOR_F& bottom)> preview = {});
     Control& AddItemList(std::wstring emptyText,
                          std::function<std::vector<ListItem>()> provider,
                          std::function<void(size_t)> onRemove = {});
@@ -497,6 +506,7 @@ private:
                         float width);
 
     bool IsEnabled(const Control& control) const;
+    bool IsVisible(const Control& control) const;
     D2D1_RECT_F Viewport() const;
     float PageOffset(const Page& page) const;
     D2D1_RECT_F ToClient(const Page& page, const D2D1_RECT_F& rect) const;

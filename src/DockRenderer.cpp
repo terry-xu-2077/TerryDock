@@ -720,7 +720,9 @@ void DockRenderer::DrawBackground(float panelX,
 void DockRenderer::EnsurePlateBrush(bool gradient,
                                     const D2D1_COLOR_F& top,
                                     const D2D1_COLOR_F& bottom,
-                                    int gradientStyle)
+                                    int gradientStyle,
+                                    bool useMiddle,
+                                    const D2D1_COLOR_F& middle)
 {
     if (!rt_)
     {
@@ -735,7 +737,10 @@ void DockRenderer::EnsurePlateBrush(bool gradient,
     if (plateReady_
         && useGradient == plateGradientActive_
         && normalizedStyle == plateGradientStyle_
+        && useMiddle == plateUseMiddle_
         && top.r == plateTop_.r && top.g == plateTop_.g && top.b == plateTop_.b
+        && (!useMiddle || (middle.r == plateMiddle_.r && middle.g == plateMiddle_.g
+                           && middle.b == plateMiddle_.b))
         && bottom.r == plateBottom_.r && bottom.g == plateBottom_.g
         && bottom.b == plateBottom_.b)
     {
@@ -750,16 +755,26 @@ void DockRenderer::EnsurePlateBrush(bool gradient,
     if (useGradient)
     {
         const bool isRadial = (normalizedStyle == 3 || normalizedStyle == 4);
-        const D2D1_GRADIENT_STOP plateStops[] =
+        D2D1_GRADIENT_STOP plateStops[3]{};
+        UINT32 stopCount = 2;
+        if (useMiddle && !isRadial)
         {
-            {0.0f, isRadial ? bottom : top},
-            {1.0f, isRadial ? top : bottom},
-        };
+            plateStops[0] = {0.0f, top};
+            plateStops[1] = {0.5f, middle};
+            plateStops[2] = {1.0f, bottom};
+            stopCount = 3;
+        }
+        else
+        {
+            plateStops[0] = {0.0f, isRadial ? bottom : top};
+            plateStops[1] = {1.0f, isRadial ? top : bottom};
+            stopCount = 2;
+        }
 
         ComPtr<ID2D1GradientStopCollection> collection;
         if (SUCCEEDED(rt_->CreateGradientStopCollection(
                 plateStops,
-                static_cast<UINT32>(ARRAYSIZE(plateStops)),
+                stopCount,
                 D2D1_GAMMA_2_2,
                 D2D1_EXTEND_MODE_CLAMP,
                 collection.AddressOf())))
@@ -792,7 +807,9 @@ void DockRenderer::EnsurePlateBrush(bool gradient,
     }
 
     plateTop_ = top;
+    plateMiddle_ = middle;
     plateBottom_ = bottom;
+    plateUseMiddle_ = useMiddle;
     plateGradientActive_ = useGradient;
     plateGradientStyle_ = normalizedStyle;
     plateReady_ = true;
@@ -804,14 +821,16 @@ void DockRenderer::DrawIconBackdrop(const D2D1_RECT_F& rect,
                                     bool gradient,
                                     const D2D1_COLOR_F& top,
                                     const D2D1_COLOR_F& bottom,
-                                    int gradientStyle)
+                                    int gradientStyle,
+                                    bool useMiddle,
+                                    const D2D1_COLOR_F& middle)
 {
     if (!rt_)
     {
         return;
     }
 
-    EnsurePlateBrush(gradient, top, bottom, gradientStyle);
+    EnsurePlateBrush(gradient, top, bottom, gradientStyle, useMiddle, middle);
 
     const D2D1_ROUNDED_RECT plate = D2D1::RoundedRect(rect, radius, radius);
     const float clampedOpacity = ClampF(opacity, 0.0f, 1.0f);
@@ -1128,6 +1147,10 @@ void DockRenderer::DrawDigitalClock(const D2D1_RECT_F& iconLogicalRect,
                 centerX - scaleX * (bounds.left + bounds.right) * 0.5f,
                 centerY - scaleY * (bounds.top + bounds.bottom) * 0.5f));
             rt_->FillGeometry(digit.outline.Get(), badgeBrush_.Get());
+            const float avgScale = (std::max)(0.01f, (scaleX + scaleY) * 0.5f);
+            const float boldStroke = (size * (wide ? 0.011f : 0.009f)) / avgScale;
+            rt_->DrawGeometry(digit.outline.Get(), badgeBrush_.Get(),
+                              boldStroke, clockRoundStrokeStyle_.Get());
         }
     };
     const float dx = wide ? (face.right - face.left) * 0.25f : 0.0f;
@@ -1138,7 +1161,8 @@ void DockRenderer::DrawDigitalClock(const D2D1_RECT_F& iconLogicalRect,
 }
 
 void DockRenderer::DrawAnalogClock(const D2D1_RECT_F& iconLogicalRect,
-                                   int hour, int minute, bool hasPlate, bool lightPlate)
+                                   int hour, int minute, int second,
+                                   const D2D1_COLOR_F& inkColor)
 {
     if (!rt_ || !badgeBrush_)
     {
@@ -1149,115 +1173,151 @@ void DockRenderer::DrawAnalogClock(const D2D1_RECT_F& iconLogicalRect,
     const D2D1_RECT_F physical = transform.ToPhysical(iconLogicalRect);
     const float w = physical.right - physical.left;
     const float h = physical.bottom - physical.top;
-    if (w <= 6.0f || h <= 6.0f)
+    const float size = (std::min)(w, h);
+    if (size <= 6.0f)
     {
         return;
     }
     rt_->SetTransform(D2D1::Matrix3x2F::Identity());
 
-    const bool lightBackground = hasPlate
-        ? lightPlate
-        : (panelLuminance_ > 0.6f && lastBackgroundOpacity_ >= 0.45f);
-
-    const D2D1_COLOR_F primaryInk = lightBackground
-        ? D2D1::ColorF(0.11f, 0.14f, 0.18f, 0.96f)
-        : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.98f);
-    const D2D1_COLOR_F secondaryInk = lightBackground
-        ? D2D1::ColorF(0.18f, 0.22f, 0.28f, 0.90f)
-        : D2D1::ColorF(0.95f, 0.98f, 1.0f, 0.94f);
-    const D2D1_COLOR_F accentInk = lightBackground
-        ? D2D1::ColorF(0.0f, 0.47f, 0.83f, 0.95f)
-        : D2D1::ColorF(0.22f, 0.72f, 1.0f, 0.95f);
-
     const int safeHour = std::clamp(hour, 0, 23);
     const int safeMinute = std::clamp(minute, 0, 59);
+    const int safeSecond = std::clamp(second, 0, 59);
 
     constexpr float kPi = 3.14159265358979323846f;
     const float cx = (physical.left + physical.right) * 0.5f;
     const float cy = (physical.top + physical.bottom) * 0.5f;
-    const float r = (std::min)(w, h) * (hasPlate ? 0.41f : 0.45f);
-    const D2D1_ELLIPSE dialEllipse = D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r);
 
-    if (hasPlate)
+    // Rounded-square perimeter (no inner circle disc): compute exact ray
+    // distance from center to the inset rounded-square boundary.
+    const float half = size * 0.44f;
+    const float cornerR = size * 0.19f;
+    const float innerCorner = half - cornerR;
+
+    auto rayToRoundedSquare = [&](float cosA, float sinA) -> float
     {
-        badgeBrush_->SetColor(lightBackground
-            ? D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.045f)
-            : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.08f));
-        rt_->FillEllipse(dialEllipse, badgeBrush_.Get());
+        const float ac = std::fabs(cosA);
+        const float as = std::fabs(sinA);
+        const float tx = ac > 1e-5f ? (half / ac) : 1e9f;
+        const float ty = as > 1e-5f ? (half / as) : 1e9f;
+        const float tBox = (std::min)(tx, ty);
+        const float px = ac * tBox;
+        const float py = as * tBox;
+        if (px <= innerCorner || py <= innerCorner)
+        {
+            return tBox;
+        }
+        const float b = ac * innerCorner + as * innerCorner;
+        const float c = 2.0f * innerCorner * innerCorner - cornerR * cornerR;
+        const float disc = (std::max)(0.0f, b * b - c);
+        return b + std::sqrt(disc);
+    };
 
-        badgeBrush_->SetColor(lightBackground
-            ? D2D1::ColorF(0.10f, 0.14f, 0.20f, 0.20f)
-            : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.24f));
-        rt_->DrawEllipse(dialEllipse, badgeBrush_.Get(), (std::max)(1.0f, r * 0.055f));
-    }
-    else
-    {
-        D2D1_COLOR_F ringColor = primaryInk;
-        ringColor.a = 0.88f;
-        badgeBrush_->SetColor(ringColor);
-        rt_->DrawEllipse(dialEllipse, badgeBrush_.Get(), (std::max)(1.6f, r * 0.10f));
-    }
-
-    // 12 hour tick marks.
+    // 60 perimeter tick marks (12 bold hour ticks + 48 subtle minute ticks).
     ID2D1StrokeStyle* handStyle = clockRoundStrokeStyle_.Get();
-    for (int i = 0; i < 12; ++i)
+    for (int i = 0; i < 60; ++i)
     {
-        const bool cardinal = (i % 3) == 0;
-        const float angle = (static_cast<float>(i) / 12.0f) * 2.0f * kPi - kPi * 0.5f;
+        const bool isHour = (i % 5) == 0;
+        const float angle = (static_cast<float>(i) / 60.0f) * 2.0f * kPi - kPi * 0.5f;
         const float cosA = std::cos(angle);
         const float sinA = std::sin(angle);
-        const float innerR = r * (cardinal ? 0.69f : 0.78f);
-        const float outerR = r * 0.87f;
+        const float outerR = rayToRoundedSquare(cosA, sinA);
+        const float tickLen = size * (isHour ? 0.105f : 0.056f);
+        const float innerR = (std::max)(0.0f, outerR - tickLen);
 
-        D2D1_COLOR_F tickColor = primaryInk;
-        tickColor.a = cardinal ? 0.92f : 0.48f;
+        D2D1_COLOR_F tickColor = inkColor;
+        tickColor.a = isHour ? 0.86f : 0.32f;
         badgeBrush_->SetColor(tickColor);
 
-        const float tickW = cardinal
-            ? (std::max)(1.5f, r * 0.095f)
-            : (std::max)(1.0f, r * 0.055f);
+        const float tickW = isHour
+            ? (std::max)(1.4f, size * 0.023f)
+            : (std::max)(0.9f, size * 0.013f);
         rt_->DrawLine(
             D2D1::Point2F(cx + cosA * innerR, cy + sinA * innerR),
             D2D1::Point2F(cx + cosA * outerR, cy + sinA * outerR),
             badgeBrush_.Get(), tickW, handStyle);
     }
 
-    // Hour hand.
+    // 4 cardinal numerals (12, 3, 6, 9) using crisp vector digit outlines.
+    {
+        D2D1_COLOR_F numColor = inkColor;
+        numColor.a = 0.88f;
+        badgeBrush_->SetColor(numColor);
+        const float digitH = size * 0.135f;
+
+        auto drawDigitAt = [&](int digitIndex, float x, float y)
+        {
+            const ClockDigit& d = clockDigits_[digitIndex];
+            if (!d.outline) return;
+            const auto& b = d.bounds;
+            const float bh = (std::max)(1.0f, b.bottom - b.top);
+            const float scale = digitH / bh;
+            rt_->SetTransform(D2D1::Matrix3x2F(
+                scale, 0.0f, 0.0f, scale,
+                x - scale * (b.left + b.right) * 0.5f,
+                y - scale * (b.top + b.bottom) * 0.5f));
+            rt_->FillGeometry(d.outline.Get(), badgeBrush_.Get());
+        };
+
+        const float numOffset = size * 0.255f;
+        const float pairSpacing = digitH * 0.34f;
+        drawDigitAt(1, cx - pairSpacing, cy - numOffset);
+        drawDigitAt(2, cx + pairSpacing, cy - numOffset);
+        drawDigitAt(3, cx + numOffset, cy);
+        drawDigitAt(6, cx, cy + numOffset);
+        drawDigitAt(9, cx - numOffset, cy);
+        rt_->SetTransform(D2D1::Matrix3x2F::Identity());
+    }
+
+    // Hour hand: distinctly shorter and thicker than the minute hand.
     const float hourValue = static_cast<float>(safeHour % 12)
         + static_cast<float>(safeMinute) / 60.0f;
     const float hourAngle = (hourValue / 12.0f) * 2.0f * kPi - kPi * 0.5f;
     const float hourCos = std::cos(hourAngle);
     const float hourSin = std::sin(hourAngle);
-    badgeBrush_->SetColor(primaryInk);
+    D2D1_COLOR_F hourInk = inkColor;
+    hourInk.a = 0.98f;
+    badgeBrush_->SetColor(hourInk);
     rt_->DrawLine(
-        D2D1::Point2F(cx - hourCos * (r * 0.08f), cy - hourSin * (r * 0.08f)),
-        D2D1::Point2F(cx + hourCos * (r * 0.46f), cy + hourSin * (r * 0.46f)),
-        badgeBrush_.Get(), (std::max)(2.0f, r * 0.125f), handStyle);
+        D2D1::Point2F(cx - hourCos * (size * 0.035f), cy - hourSin * (size * 0.035f)),
+        D2D1::Point2F(cx + hourCos * (size * 0.235f), cy + hourSin * (size * 0.235f)),
+        badgeBrush_.Get(), (std::max)(2.5f, size * 0.056f), handStyle);
 
-    // Minute hand.
-    const float minAngle = (static_cast<float>(safeMinute) / 60.0f) * 2.0f * kPi - kPi * 0.5f;
+    // Minute hand: distinctly longer and slimmer than the hour hand.
+    const float minValue = static_cast<float>(safeMinute)
+        + static_cast<float>(safeSecond) / 60.0f;
+    const float minAngle = (minValue / 60.0f) * 2.0f * kPi - kPi * 0.5f;
     const float minCos = std::cos(minAngle);
     const float minSin = std::sin(minAngle);
-    badgeBrush_->SetColor(secondaryInk);
+    D2D1_COLOR_F minInk = inkColor;
+    minInk.a = 0.94f;
+    badgeBrush_->SetColor(minInk);
     rt_->DrawLine(
-        D2D1::Point2F(cx - minCos * (r * 0.10f), cy - minSin * (r * 0.10f)),
-        D2D1::Point2F(cx + minCos * (r * 0.67f), cy + minSin * (r * 0.67f)),
-        badgeBrush_.Get(), (std::max)(1.5f, r * 0.088f), handStyle);
+        D2D1::Point2F(cx - minCos * (size * 0.045f), cy - minSin * (size * 0.045f)),
+        D2D1::Point2F(cx + minCos * (size * 0.365f), cy + minSin * (size * 0.365f)),
+        badgeBrush_.Get(), (std::max)(1.6f, size * 0.031f), handStyle);
 
-    // Center pivot pin.
-    badgeBrush_->SetColor(accentInk);
-    rt_->FillEllipse(
-        D2D1::Ellipse(D2D1::Point2F(cx, cy), (std::max)(2.0f, r * 0.105f),
-                      (std::max)(2.0f, r * 0.105f)),
-        badgeBrush_.Get());
+    // Second hand: crisp thin orange needle with counterweight tail.
+    const float secAngle = (static_cast<float>(safeSecond) / 60.0f) * 2.0f * kPi - kPi * 0.5f;
+    const float secCos = std::cos(secAngle);
+    const float secSin = std::sin(secAngle);
+    const D2D1_COLOR_F secondColor = D2D1::ColorF(0.95f, 0.53f, 0.16f, 0.98f);
+    badgeBrush_->SetColor(secondColor);
+    rt_->DrawLine(
+        D2D1::Point2F(cx - secCos * (size * 0.08f), cy - secSin * (size * 0.08f)),
+        D2D1::Point2F(cx + secCos * (size * 0.39f), cy + secSin * (size * 0.39f)),
+        badgeBrush_.Get(), (std::max)(1.0f, size * 0.015f), handStyle);
 
-    badgeBrush_->SetColor(lightBackground
-        ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.95f)
-        : D2D1::ColorF(0.10f, 0.14f, 0.20f, 0.95f));
-    rt_->FillEllipse(
-        D2D1::Ellipse(D2D1::Point2F(cx, cy), (std::max)(0.8f, r * 0.042f),
-                      (std::max)(0.8f, r * 0.042f)),
-        badgeBrush_.Get());
+    // Center hub + orange ring + pin dot.
+    badgeBrush_->SetColor(hourInk);
+    const float hubR = (std::max)(2.2f, size * 0.034f);
+    rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), hubR, hubR), badgeBrush_.Get());
+    badgeBrush_->SetColor(secondColor);
+    const float innerHubR = hubR * 0.62f;
+    rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), innerHubR, innerHubR), badgeBrush_.Get());
+    badgeBrush_->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.95f));
+    const float pinR = hubR * 0.28f;
+    rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), pinR, pinR), badgeBrush_.Get());
 
     rt_->SetTransform(transform.Matrix());
 }

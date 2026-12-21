@@ -59,7 +59,9 @@ public:
                           bool gradient,
                           const D2D1_COLOR_F& top,
                           const D2D1_COLOR_F& bottom,
-                          int gradientStyle = 0);
+                          int gradientStyle = 0,
+                          bool useMiddle = false,
+                          const D2D1_COLOR_F& middle = {});
 
     void DrawShadow(float panelX, float panelY, float panelWidth);
     void DrawBackground(float panelX,
@@ -129,8 +131,9 @@ public:
     void DrawDigitalClock(const D2D1_RECT_F& iconLogicalRect, int hour, int minute,
                           const DigitalClockColors& colors,
                           bool hasPlate = false);
-    void DrawAnalogClock(const D2D1_RECT_F& iconLogicalRect, int hour, int minute,
-                         bool hasPlate, bool lightPlate);
+    void DrawAnalogClock(const D2D1_RECT_F& iconLogicalRect,
+                         int hour, int minute, int second,
+                         const D2D1_COLOR_F& inkColor);
 
     /// Draws a 2x2 four-tile collection grid (rounded mini-icons + subtle
     /// placeholders for empty slots) in upright physical screen coordinates.
@@ -171,7 +174,9 @@ private:
     void EnsurePlateBrush(bool gradient,
                           const D2D1_COLOR_F& top,
                           const D2D1_COLOR_F& bottom,
-                          int gradientStyle);
+                          int gradientStyle,
+                          bool useMiddle = false,
+                          const D2D1_COLOR_F& middle = {});
     void BuildShadow();
 
     ComPtr<ID2D1Factory> d2d_;
@@ -214,7 +219,9 @@ private:
     ComPtr<ID2D1LinearGradientBrush> plateGradient_;
     ComPtr<ID2D1RadialGradientBrush> plateRadialGradient_;
     D2D1_COLOR_F plateTop_{};
+    D2D1_COLOR_F plateMiddle_{};
     D2D1_COLOR_F plateBottom_{};
+    bool plateUseMiddle_ = false;
     bool plateGradientActive_ = true;
     int plateGradientStyle_ = 0;
     bool plateReady_ = false;

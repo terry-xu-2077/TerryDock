@@ -303,6 +303,8 @@ private:
         bool originalClockAnalog = false;
         bool originalClockWide = false;
         DigitalClockColors originalDigitalClockColors;
+        bool originalClockAutoColor = true;
+        std::array<ClockTimeTheme, 6> originalClockThemes = DefaultClockThemes();
 
         std::wstring pendingIconPath;
         ComPtr<IWICBitmap> pendingIcon;
@@ -314,6 +316,9 @@ private:
         std::wstring iconLabel;
 
         int clockStyle = 0;
+        int clockColorMode = 0; // 0 = auto, 1 = fixed
+        std::array<ClockTimeTheme, 6> clockThemes = DefaultClockThemes();
+        std::array<bool, 6> clockThemeExpanded{};
         DigitalClockColors digitalClockColors;
         bool plateEnabled = true;
         int iconScale = 80;
@@ -572,6 +577,7 @@ private:
     std::chrono::steady_clock::time_point lastFullscreenCheck_;
     int clockHour_ = -1;
     int clockMinute_ = -1;
+    int clockSecond_ = -1;
     int clockMonth_ = 1;
     int clockDayOfMonth_ = 1;
     int clockDay_ = -1;

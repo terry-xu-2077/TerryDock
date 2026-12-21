@@ -45,6 +45,11 @@ configure_file(
 set(LIGHTDOCK_SOURCES
     src/main.cpp
     src/App.cpp
+    src/AppHelpers.cpp
+    src/AppCollections.cpp
+    src/AppRunningApps.cpp
+    src/AppMenus.cpp
+    src/AppSettingsUi.cpp
     src/DockWindow.cpp
     src/WindowPreview.cpp
     src/DockRenderer.cpp
@@ -58,6 +63,7 @@ set(LIGHTDOCK_SOURCES
     src/Json.cpp
     src/Utils.cpp
     src/MacUi.cpp
+    src/ColorPicker.cpp
     src/Launcher.cpp
     src/FileSearch.cpp
     src/SearchOptions.cpp
@@ -68,6 +74,7 @@ set(LIGHTDOCK_SOURCES
 set(LIGHTDOCK_HEADERS
     src/Common.h
     src/App.h
+    src/AppInternal.h
     src/DockWindow.h
     src/GlassLayer.h
     src/WindowPreview.h
@@ -84,6 +91,7 @@ set(LIGHTDOCK_HEADERS
     src/Json.h
     src/Utils.h
     src/MacUi.h
+    src/ColorPicker.h
     src/Launcher.h
     src/FileSearch.h
 )

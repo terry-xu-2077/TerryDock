@@ -1,0 +1,1749 @@
+#include "AppInternal.h"
+
+namespace ld
+{
+
+int FindItemIndex(const std::vector<std::unique_ptr<DockItem>>& items,
+                  const wchar_t* id)
+{
+    for (size_t i = 0; i < items.size(); ++i)
+    {
+        if (items[i]->id == id)
+        {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
+bool GetVisibleWindowBounds(HWND hwnd, RECT& bounds)
+{
+    if (!hwnd)
+    {
+        return false;
+    }
+
+    RECT visible{};
+    if (SUCCEEDED(DwmGetWindowAttribute(
+            hwnd, DWMWA_EXTENDED_FRAME_BOUNDS,
+            &visible, sizeof(visible))))
+    {
+        bounds = visible;
+        return true;
+    }
+
+    return GetWindowRect(hwnd, &bounds) != FALSE;
+}
+
+bool RectCovers(const RECT& outer, const RECT& inner, LONG tolerance)
+{
+    return outer.left <= inner.left + tolerance
+        && outer.top <= inner.top + tolerance
+        && outer.right >= inner.right - tolerance
+        && outer.bottom >= inner.bottom - tolerance;
+}
+
+bool IsOrdinaryMaximizedWindow(HWND hwnd)
+{
+    WINDOWPLACEMENT placement{};
+    placement.length = sizeof(placement);
+    const bool maximized =
+        IsZoomed(hwnd) != FALSE
+        || (GetWindowPlacement(hwnd, &placement)
+            && placement.showCmd == SW_SHOWMAXIMIZED);
+
+    if (!maximized)
+    {
+        return false;
+    }
+
+    const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+
+    // Ordinary maximized desktop windows keep their normal resize/caption
+    // frame. Borderless fullscreen windows typically drop one or both.
+    return (style & WS_THICKFRAME) != 0
+        && (style & WS_CAPTION) != 0;
+}
+
+std::wstring WindowProcessPath(HWND hwnd)
+{
+    DWORD processId = 0;
+    GetWindowThreadProcessId(hwnd, &processId);
+    if (processId == 0)
+    {
+        return {};
+    }
+
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,
+                                 FALSE, processId);
+    if (!process)
+    {
+        return {};
+    }
+
+    wchar_t path[32768]{};
+    DWORD pathLength = ARRAYSIZE(path);
+    const BOOL gotPath = QueryFullProcessImageNameW(
+        process, 0, path, &pathLength);
+    CloseHandle(process);
+
+    return gotPath && pathLength > 0
+        ? std::wstring(path, pathLength)
+        : std::wstring();
+}
+
+std::wstring WindowProcessName(HWND hwnd)
+{
+    const std::wstring path = WindowProcessPath(hwnd);
+    return path.empty() ? std::wstring() : GetFileName(path);
+}
+
+bool StartsWithIgnoreCase(std::wstring_view text, std::wstring_view prefix)
+{
+    return text.size() >= prefix.size()
+        && _wcsnicmp(text.data(), prefix.data(), prefix.size()) == 0;
+}
+
+bool IsSpecificAppFolder(const std::wstring& folderWithTrailingSlash)
+{
+    if (folderWithTrailingSlash.empty())
+    {
+        return false;
+    }
+
+    std::wstring trimmed = folderWithTrailingSlash;
+    while (!trimmed.empty() && (trimmed.back() == L'\\' || trimmed.back() == L'/'))
+    {
+        trimmed.pop_back();
+    }
+
+    // Reject drive roots (e.g. "C:") and shared system/program root folders.
+    if (trimmed.size() <= 2 || trimmed.back() == L':')
+    {
+        return false;
+    }
+
+    const std::wstring leaf = GetFileName(trimmed);
+    return !EqualsIgnoreCase(leaf, L"Windows")
+        && !EqualsIgnoreCase(leaf, L"System32")
+        && !EqualsIgnoreCase(leaf, L"SysWOW64")
+        && !EqualsIgnoreCase(leaf, L"Program Files")
+        && !EqualsIgnoreCase(leaf, L"Program Files (x86)");
+}
+
+bool IsBottomTaskbarWindow(HWND hwnd, HMONITOR targetMonitor)
+{
+    if (!hwnd || !IsWindow(hwnd) || !targetMonitor)
+    {
+        return false;
+    }
+
+    if (MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) != targetMonitor)
+    {
+        return false;
+    }
+
+    wchar_t className[128]{};
+    if (GetClassNameW(hwnd, className, ARRAYSIZE(className)) == 0)
+    {
+        return false;
+    }
+
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(targetMonitor, &mi))
+    {
+        return false;
+    }
+    const LONG midY = (mi.rcMonitor.top + mi.rcMonitor.bottom) / 2;
+
+    if (wcscmp(className, L"Shell_TrayWnd") == 0)
+    {
+        APPBARDATA abd{};
+        abd.cbSize = sizeof(abd);
+        abd.hWnd = hwnd;
+        if (SHAppBarMessage(ABM_GETTASKBARPOS, &abd))
+        {
+            return abd.uEdge == ABE_BOTTOM;
+        }
+        RECT rc{};
+        return GetWindowRect(hwnd, &rc) && rc.top >= midY;
+    }
+
+    if (wcscmp(className, L"Shell_SecondaryTrayWnd") == 0)
+    {
+        RECT rc{};
+        return GetWindowRect(hwnd, &rc)
+            && rc.right > rc.left
+            && rc.bottom > rc.top
+            && rc.top >= midY;
+    }
+
+    return false;
+}
+
+struct BottomTaskbarSearch
+{
+    HMONITOR monitor = nullptr;
+    std::vector<HWND> windows;
+};
+
+BOOL CALLBACK CollectBottomTaskbar(HWND hwnd, LPARAM parameter)
+{
+    auto* search = reinterpret_cast<BottomTaskbarSearch*>(parameter);
+    if (search && IsBottomTaskbarWindow(hwnd, search->monitor))
+    {
+        if (std::find(search->windows.begin(), search->windows.end(), hwnd)
+            == search->windows.end())
+        {
+            search->windows.push_back(hwnd);
+        }
+    }
+    return TRUE;
+}
+
+std::vector<HWND> FindBottomTaskbarsOnMonitor(HMONITOR targetMonitor)
+{
+    BottomTaskbarSearch search;
+    search.monitor = targetMonitor;
+    if (targetMonitor)
+    {
+        EnumWindows(CollectBottomTaskbar, reinterpret_cast<LPARAM>(&search));
+    }
+    return search.windows;
+}
+
+
+std::wstring PropertyStoreString(
+    IPropertyStore* store,
+    const PROPERTYKEY& key)
+{
+    if (!store)
+    {
+        return {};
+    }
+
+    PROPVARIANT value{};
+    PropVariantInit(&value);
+
+    std::wstring result;
+    if (SUCCEEDED(store->GetValue(key, &value)))
+    {
+        if (value.vt == VT_LPWSTR && value.pwszVal)
+        {
+            result = value.pwszVal;
+        }
+        else if (value.vt == VT_BSTR && value.bstrVal)
+        {
+            result.assign(value.bstrVal, SysStringLen(value.bstrVal));
+        }
+    }
+
+    PropVariantClear(&value);
+    return result;
+}
+
+const PROPERTYKEY& RelaunchDisplayNameKey()
+{
+    static const PROPERTYKEY key =
+    {
+        {0x9F4C2855, 0x9F79, 0x4B39,
+         {0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3}},
+        4
+    };
+    return key;
+}
+
+const PROPERTYKEY& AppUserModelIdKey()
+{
+    static const PROPERTYKEY key =
+    {
+        {0x9F4C2855, 0x9F79, 0x4B39,
+         {0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3}},
+        5
+    };
+    return key;
+}
+
+ComPtr<IPropertyStore> WindowPropertyStore(HWND hwnd)
+{
+    if (!hwnd || !IsWindow(hwnd))
+    {
+        return {};
+    }
+
+    using GetStoreFn = HRESULT (WINAPI*)(HWND, REFIID, void**);
+    static GetStoreFn getStore = []() -> GetStoreFn
+    {
+        HMODULE shell = GetModuleHandleW(L"shell32.dll");
+        if (!shell)
+        {
+            shell = LoadLibraryW(L"shell32.dll");
+        }
+
+        return shell
+            ? reinterpret_cast<GetStoreFn>(
+                GetProcAddress(shell, "SHGetPropertyStoreForWindow"))
+            : nullptr;
+    }();
+
+    if (!getStore)
+    {
+        return {};
+    }
+
+    ComPtr<IPropertyStore> store;
+    if (FAILED(getStore(
+            hwnd, IID_IPropertyStore,
+            reinterpret_cast<void**>(store.AddressOf()))))
+    {
+        return {};
+    }
+
+    return store;
+}
+
+std::wstring ResolveIndirectShellString(const std::wstring& value)
+{
+    if (value.empty())
+    {
+        return {};
+    }
+
+    wchar_t resolved[1024]{};
+    if (SUCCEEDED(SHLoadIndirectString(
+            value.c_str(), resolved, ARRAYSIZE(resolved), nullptr))
+        && resolved[0] != L'\0')
+    {
+        return resolved;
+    }
+
+    // Some Win32 property stores return a direct display name instead of an
+    // indirect @... resource reference.
+    return value.front() == L'@' ? std::wstring() : value;
+}
+
+std::wstring ApplicationUserModelIdForProcess(DWORD processId)
+{
+    if (processId == 0)
+    {
+        return {};
+    }
+
+    using GetApplicationUserModelIdFn =
+        LONG (WINAPI*)(HANDLE, UINT32*, PWSTR);
+
+    static GetApplicationUserModelIdFn getApplicationUserModelId = []()
+        -> GetApplicationUserModelIdFn
+    {
+        HMODULE kernel = GetModuleHandleW(L"kernel32.dll");
+        return kernel
+            ? reinterpret_cast<GetApplicationUserModelIdFn>(
+                GetProcAddress(kernel, "GetApplicationUserModelId"))
+            : nullptr;
+    }();
+
+    if (!getApplicationUserModelId)
+    {
+        return {};
+    }
+
+    HANDLE process = OpenProcess(
+        PROCESS_QUERY_LIMITED_INFORMATION, FALSE, processId);
+    if (!process)
+    {
+        return {};
+    }
+
+    UINT32 length = 0;
+    const LONG first =
+        getApplicationUserModelId(process, &length, nullptr);
+    if (first != ERROR_INSUFFICIENT_BUFFER || length <= 1)
+    {
+        CloseHandle(process);
+        return {};
+    }
+
+    std::wstring id(length, L'\0');
+    const LONG second =
+        getApplicationUserModelId(process, &length, id.data());
+    CloseHandle(process);
+
+    if (second != ERROR_SUCCESS || length <= 1)
+    {
+        return {};
+    }
+
+    if (!id.empty() && id.back() == L'\0')
+    {
+        id.pop_back();
+    }
+    return id;
+}
+
+std::wstring DirectWindowAppUserModelId(HWND hwnd)
+{
+    if (!hwnd || !IsWindow(hwnd))
+    {
+        return {};
+    }
+
+    if (ComPtr<IPropertyStore> store = WindowPropertyStore(hwnd))
+    {
+        const std::wstring id =
+            PropertyStoreString(store.Get(), AppUserModelIdKey());
+        if (!id.empty())
+        {
+            return id;
+        }
+    }
+
+    // Do not accept the host process identity for a UWP frame. Its child
+    // window belongs to the real packaged application and carries the AUMID
+    // that Windows uses for the taskbar label/icon.
+    if (EqualsIgnoreCase(
+            WindowProcessName(hwnd), L"ApplicationFrameHost.exe"))
+    {
+        return {};
+    }
+
+    DWORD processId = 0;
+    GetWindowThreadProcessId(hwnd, &processId);
+    return ApplicationUserModelIdForProcess(processId);
+}
+
+struct ChildApplicationIdentitySearch
+{
+    DWORD hostProcessId = 0;
+    std::wstring appUserModelId;
+};
+
+BOOL CALLBACK FindChildApplicationIdentity(HWND hwnd, LPARAM parameter)
+{
+    auto* search =
+        reinterpret_cast<ChildApplicationIdentitySearch*>(parameter);
+    if (!search || !search->appUserModelId.empty())
+    {
+        return FALSE;
+    }
+
+    DWORD processId = 0;
+    GetWindowThreadProcessId(hwnd, &processId);
+
+    // ApplicationFrameHost owns the outer frame; the real packaged app
+    // normally owns a descendant CoreWindow/XAML window with a different PID.
+    if (processId != 0 && processId != search->hostProcessId)
+    {
+        search->appUserModelId = DirectWindowAppUserModelId(hwnd);
+    }
+
+    return search->appUserModelId.empty() ? TRUE : FALSE;
+}
+
+std::wstring ApplicationUserModelIdFromWindow(HWND hwnd)
+{
+    if (!hwnd || !IsWindow(hwnd))
+    {
+        return {};
+    }
+
+    if (const std::wstring direct = DirectWindowAppUserModelId(hwnd);
+        !direct.empty())
+    {
+        return direct;
+    }
+
+    ChildApplicationIdentitySearch search;
+    GetWindowThreadProcessId(hwnd, &search.hostProcessId);
+    EnumChildWindows(
+        hwnd, FindChildApplicationIdentity,
+        reinterpret_cast<LPARAM>(&search));
+
+    return search.appUserModelId;
+}
+
+std::wstring LocalizedApplicationNameFromAumid(
+    const std::wstring& appUserModelId)
+{
+    if (appUserModelId.empty())
+    {
+        return {};
+    }
+
+    const std::wstring parsingName =
+        L"shell:AppsFolder\\" + appUserModelId;
+
+    ComPtr<IShellItem> shellItem;
+    if (FAILED(SHCreateItemFromParsingName(
+            parsingName.c_str(), nullptr,
+            IID_PPV_ARGS(shellItem.AddressOf())))
+        || !shellItem)
+    {
+        return {};
+    }
+
+    wchar_t* name = nullptr;
+    if (FAILED(shellItem->GetDisplayName(SIGDN_NORMALDISPLAY, &name))
+        || !name)
+    {
+        return {};
+    }
+
+    std::wstring localized(name);
+    CoTaskMemFree(name);
+    return localized;
+}
+
+std::wstring LocalizedApplicationNameFromWindow(HWND hwnd, bool lookupIdentity)
+{
+    if (!hwnd || !IsWindow(hwnd))
+    {
+        return {};
+    }
+
+    // Win32 apps that explicitly set a taskbar display resource can be
+    // resolved without an AUMID.
+    if (ComPtr<IPropertyStore> store = WindowPropertyStore(hwnd))
+    {
+        const std::wstring displayResource =
+            PropertyStoreString(store.Get(), RelaunchDisplayNameKey());
+        if (const std::wstring localized =
+                ResolveIndirectShellString(displayResource);
+            !localized.empty())
+        {
+            return localized;
+        }
+    }
+
+    // Hosted/packaged apps need their real application identity, not the
+    // ApplicationFrameHost.exe file description.
+    return lookupIdentity ? LocalizedApplicationNameFromAumid(
+        ApplicationUserModelIdFromWindow(hwnd)) : std::wstring{};
+}
+
+bool IsWindowsShellUiWindow(HWND hwnd)
+{
+    const std::wstring name = WindowProcessName(hwnd);
+    return EqualsIgnoreCase(name, L"StartMenuExperienceHost.exe")
+        || EqualsIgnoreCase(name, L"SearchHost.exe")
+        || EqualsIgnoreCase(name, L"SearchApp.exe")
+        || EqualsIgnoreCase(name, L"SearchUI.exe")
+        || EqualsIgnoreCase(name, L"ShellExperienceHost.exe")
+        || EqualsIgnoreCase(name, L"TextInputHost.exe")
+        || EqualsIgnoreCase(name, L"LockApp.exe");
+}
+
+bool IsWindows11OrLater()
+{
+    using RtlGetVersionFn = LONG(WINAPI*)(OSVERSIONINFOW*);
+
+    static const bool windows11 = []()
+    {
+        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        if (!ntdll)
+        {
+            return false;
+        }
+
+        auto rtlGetVersion = reinterpret_cast<RtlGetVersionFn>(
+            GetProcAddress(ntdll, "RtlGetVersion"));
+        if (!rtlGetVersion)
+        {
+            return false;
+        }
+
+        OSVERSIONINFOW version{};
+        version.dwOSVersionInfoSize = sizeof(version);
+        if (rtlGetVersion(&version) != 0)
+        {
+            return false;
+        }
+
+        return version.dwMajorVersion > 10
+            || (version.dwMajorVersion == 10
+                && version.dwBuildNumber >= 22000);
+    }();
+
+    return windows11;
+}
+
+std::wstring WindowTitleWithoutApplicationName(
+    const std::wstring& title,
+    const std::wstring& applicationName,
+    const std::wstring& processName)
+{
+    if (title.empty())
+    {
+        return title;
+    }
+
+    std::vector<std::wstring> candidates;
+    if (!applicationName.empty())
+    {
+        candidates.push_back(applicationName);
+    }
+
+    // Explorer's executable metadata and its localized window-title suffix
+    // are not always the same string. Cover the common shell labels so
+    // "TerryDock - 文件资源管理器" becomes simply "TerryDock".
+    if (EqualsIgnoreCase(processName, L"explorer.exe"))
+    {
+        candidates.emplace_back(L"文件资源管理器");
+        candidates.emplace_back(L"资源管理器");
+        candidates.emplace_back(L"File Explorer");
+        candidates.emplace_back(L"Windows Explorer");
+    }
+    else if (EqualsIgnoreCase(processName, L"chrome.exe"))
+    {
+        candidates.emplace_back(L"Google Chrome");
+    }
+    else if (EqualsIgnoreCase(processName, L"msedge.exe"))
+    {
+        candidates.emplace_back(L"Microsoft Edge");
+    }
+    else if (EqualsIgnoreCase(processName, L"firefox.exe"))
+    {
+        candidates.emplace_back(L"Mozilla Firefox");
+        candidates.emplace_back(L"Firefox");
+    }
+    else if (EqualsIgnoreCase(processName, L"Code.exe"))
+    {
+        candidates.emplace_back(L"Visual Studio Code");
+    }
+
+    static constexpr const wchar_t* separators[] =
+    {
+        L" - ", L" – ", L" — ", L" | "
+    };
+
+    for (const std::wstring& candidate : candidates)
+    {
+        if (candidate.empty() || EqualsIgnoreCase(title, candidate))
+        {
+            continue;
+        }
+
+        for (const wchar_t* separator : separators)
+        {
+            const std::wstring suffix =
+                std::wstring(separator) + candidate;
+            if (title.size() > suffix.size()
+                && _wcsicmp(title.c_str() + title.size() - suffix.size(),
+                            suffix.c_str()) == 0)
+            {
+                return title.substr(0, title.size() - suffix.size());
+            }
+
+            const std::wstring prefix =
+                candidate + separator;
+            if (title.size() > prefix.size()
+                && _wcsnicmp(title.c_str(), prefix.c_str(), prefix.size()) == 0)
+            {
+                return title.substr(prefix.size());
+            }
+        }
+    }
+
+    return title;
+}
+
+struct VisibleTaskbarContext
+{
+    RECT monitor{};
+    DockEdge edge = DockEdge::Bottom;
+    int inset = 0;
+};
+
+BOOL CALLBACK FindVisibleTaskbarInset(HWND hwnd, LPARAM parameter)
+{
+    auto* context = reinterpret_cast<VisibleTaskbarContext*>(parameter);
+    if (!context || !IsWindowVisible(hwnd))
+    {
+        return TRUE;
+    }
+
+    wchar_t className[128]{};
+    GetClassNameW(hwnd, className, ARRAYSIZE(className));
+    if (wcscmp(className, L"Shell_TrayWnd") != 0
+        && wcscmp(className, L"Shell_SecondaryTrayWnd") != 0)
+    {
+        return TRUE;
+    }
+
+    RECT rect{};
+    if (!GetWindowRect(hwnd, &rect))
+    {
+        return TRUE;
+    }
+
+    const RECT& monitor = context->monitor;
+    const LONG overlapLeft = (std::max)(rect.left, monitor.left);
+    const LONG overlapTop = (std::max)(rect.top, monitor.top);
+    const LONG overlapRight = (std::min)(rect.right, monitor.right);
+    const LONG overlapBottom = (std::min)(rect.bottom, monitor.bottom);
+
+    if (overlapRight <= overlapLeft || overlapBottom <= overlapTop)
+    {
+        return TRUE;
+    }
+
+    int inset = 0;
+    switch (context->edge)
+    {
+    case DockEdge::Top:
+        if (rect.top <= monitor.top + 2
+            && rect.bottom > monitor.top)
+        {
+            inset = static_cast<int>(
+                overlapBottom - monitor.top);
+        }
+        break;
+
+    case DockEdge::Left:
+        if (rect.left <= monitor.left + 2
+            && rect.right > monitor.left)
+        {
+            inset = static_cast<int>(
+                overlapRight - monitor.left);
+        }
+        break;
+
+    case DockEdge::Right:
+        if (rect.right >= monitor.right - 2
+            && rect.left < monitor.right)
+        {
+            inset = static_cast<int>(
+                monitor.right - overlapLeft);
+        }
+        break;
+
+    case DockEdge::Bottom:
+    default:
+        if (rect.bottom >= monitor.bottom - 2
+            && rect.top < monitor.bottom)
+        {
+            inset = static_cast<int>(
+                monitor.bottom - overlapTop);
+        }
+        break;
+    }
+
+    // Auto-hidden taskbars leave only a one- or two-pixel activation strip.
+    // Ignore that strip; only react when Explorer has actually revealed the
+    // taskbar (for example because Start/Search was opened).
+    if (inset >= 6)
+    {
+        context->inset = (std::max)(context->inset, inset);
+    }
+
+    return TRUE;
+}
+
+int VisibleTaskbarInset(const RECT& monitor, DockEdge edge)
+{
+    VisibleTaskbarContext context;
+    context.monitor = monitor;
+    context.edge = edge;
+    EnumWindows(FindVisibleTaskbarInset,
+                reinterpret_cast<LPARAM>(&context));
+    return context.inset;
+}
+
+void WaitForInputOrFrame(HANDLE timer, std::chrono::steady_clock::time_point deadline)
+{
+    using namespace std::chrono;
+    const auto remaining = deadline - steady_clock::now();
+    if (remaining <= steady_clock::duration::zero())
+    {
+        return;
+    }
+    LARGE_INTEGER due{};
+    due.QuadPart = -(std::max)(1LL, duration_cast<nanoseconds>(remaining).count() / 100);
+    if (timer && SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE))
+    {
+        MsgWaitForMultipleObjectsEx(1, &timer, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+    }
+    else
+    {
+        MsgWaitForMultipleObjectsEx(0, nullptr, static_cast<DWORD>(ceil<milliseconds>(remaining).count()),
+                                    QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+    }
+}
+
+std::wstring FormatByteSize(int64_t bytes)
+{
+    if (bytes <= 0)
+    {
+        return L"0 B";
+    }
+
+    static constexpr const wchar_t* kUnits[] =
+    {
+        L"B", L"KB", L"MB", L"GB", L"TB"
+    };
+    double value = static_cast<double>(bytes);
+    size_t unit = 0;
+    while (value >= 1024.0 && unit + 1 < ARRAYSIZE(kUnits))
+    {
+        value /= 1024.0;
+        ++unit;
+    }
+
+    wchar_t buffer[32]{};
+    if (unit == 0)
+    {
+        swprintf(buffer, ARRAYSIZE(buffer), L"%lld B",
+                 static_cast<long long>(bytes));
+    }
+    else if (value >= 100.0)
+    {
+        swprintf(buffer, ARRAYSIZE(buffer), L"%.0f %ls", value, kUnits[unit]);
+    }
+    else
+    {
+        swprintf(buffer, ARRAYSIZE(buffer), L"%.1f %ls", value, kUnits[unit]);
+    }
+    return buffer;
+}
+DWORD WINAPI EmptyTrashWorker(LPVOID)
+{
+    SHEmptyRecycleBinW(nullptr, nullptr, 0);
+    return 0;
+}
+
+// --- dialog appearance helpers --------------------------------------------
+
+D2D1_COLOR_F PlateColor(const std::wstring& text, const D2D1_COLOR_F& fallback)
+{
+    float r = fallback.r, g = fallback.g, b = fallback.b, a = 1.0f;
+
+    if (ParseHexColor(text, r, g, b, a))
+    {
+        return D2D1::ColorF(r, g, b, 1.0f);
+    }
+
+    return fallback;
+}
+
+/// The automatically derived gradient partner stays close to the selected
+/// colour; white therefore fades to #EBEBEB instead of a dark gray.
+D2D1_COLOR_F DerivedPlateBottom(const D2D1_COLOR_F& top)
+{
+    return D2D1::ColorF(
+        top.r * 0.92f, top.g * 0.92f, top.b * 0.92f, 1.0f);
+}
+
+ComPtr<IWICBitmap> CreateSystemDockGlyph(IWICImagingFactory* wic,
+                                         SystemDockGlyph glyph)
+{
+    if (!wic)
+    {
+        return {};
+    }
+
+    constexpr UINT kSize = 256;
+    ComPtr<IWICBitmap> bitmap;
+    if (FAILED(wic->CreateBitmap(
+            kSize, kSize, GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapCacheOnLoad, bitmap.AddressOf())))
+    {
+        return {};
+    }
+
+    WICRect area{0, 0, static_cast<INT>(kSize), static_cast<INT>(kSize)};
+    ComPtr<IWICBitmapLock> lock;
+    if (FAILED(bitmap->Lock(&area, WICBitmapLockWrite, lock.AddressOf())))
+    {
+        return {};
+    }
+
+    UINT stride = 0;
+    UINT byteCount = 0;
+    BYTE* pixels = nullptr;
+    if (FAILED(lock->GetStride(&stride))
+        || FAILED(lock->GetDataPointer(&byteCount, &pixels))
+        || !pixels)
+    {
+        return {};
+    }
+
+    std::memset(pixels, 0, byteCount);
+
+    auto writePixel = [&](int x, int y, BYTE r, BYTE g, BYTE b, float coverage)
+    {
+        if (x < 0 || x >= static_cast<int>(kSize)
+            || y < 0 || y >= static_cast<int>(kSize))
+        {
+            return;
+        }
+
+        coverage = ClampF(coverage, 0.0f, 1.0f);
+        BYTE* pixel = pixels + static_cast<size_t>(y) * stride
+            + static_cast<size_t>(x) * 4;
+        const BYTE alpha = static_cast<BYTE>(
+            std::lround(coverage * 255.0f));
+
+        if (alpha <= pixel[3])
+        {
+            return;
+        }
+
+        pixel[3] = alpha;
+        pixel[2] = static_cast<BYTE>(
+            (static_cast<unsigned int>(r) * alpha + 127) / 255);
+        pixel[1] = static_cast<BYTE>(
+            (static_cast<unsigned int>(g) * alpha + 127) / 255);
+        pixel[0] = static_cast<BYTE>(
+            (static_cast<unsigned int>(b) * alpha + 127) / 255);
+    };
+
+    if (glyph == SystemDockGlyph::Start)
+    {
+        // Windows 11 Fluent 4-pane Start glyph: smooth diagonal cyan-to-azure
+        // gradient with crisp anti-aliased rounded panes.
+        constexpr float pane = 84.0f;
+        constexpr float gap = 10.0f;
+        constexpr float total = pane * 2.0f + gap;
+        constexpr float left0 = (256.0f - total) * 0.5f;
+        constexpr float top0 = (256.0f - total) * 0.5f;
+        constexpr float cornerR = 6.5f;
+
+        for (int py = 0; py < 2; ++py)
+        {
+            for (int px = 0; px < 2; ++px)
+            {
+                const float x0 = left0 + px * (pane + gap);
+                const float y0 = top0 + py * (pane + gap);
+                const float pcx = x0 + pane * 0.5f;
+                const float pcy = y0 + pane * 0.5f;
+                const float half = pane * 0.5f;
+
+                const int minY = (std::max)(0, static_cast<int>(std::floor(y0 - 2.0f)));
+                const int maxY = (std::min)(static_cast<int>(kSize) - 1, static_cast<int>(std::ceil(y0 + pane + 2.0f)));
+                const int minX = (std::max)(0, static_cast<int>(std::floor(x0 - 2.0f)));
+                const int maxX = (std::min)(static_cast<int>(kSize) - 1, static_cast<int>(std::ceil(x0 + pane + 2.0f)));
+
+                for (int y = minY; y <= maxY; ++y)
+                {
+                    const float fy = static_cast<float>(y) + 0.5f;
+                    for (int x = minX; x <= maxX; ++x)
+                    {
+                        const float fx = static_cast<float>(x) + 0.5f;
+                        const float ax = std::fabs(fx - pcx) - (half - cornerR);
+                        const float ay = std::fabs(fy - pcy) - (half - cornerR);
+                        const float ox = (std::max)(ax, 0.0f);
+                        const float oy = (std::max)(ay, 0.0f);
+                        const float sdf = std::sqrt(ox * ox + oy * oy)
+                            + (std::min)((std::max)(ax, ay), 0.0f) - cornerR;
+                        const float cov = ClampF(0.5f - sdf, 0.0f, 1.0f);
+                        if (cov <= 0.0f)
+                        {
+                            continue;
+                        }
+
+                        // Diagonal luminous-cyan (top-left) to Windows azure (bottom-right).
+                        const float t = ClampF(
+                            ((fx - left0) + (fy - top0)) / (total * 2.0f),
+                            0.0f, 1.0f);
+                        const BYTE r = static_cast<BYTE>(std::lround(118.0f - 110.0f * t));
+                        const BYTE g = static_cast<BYTE>(std::lround(236.0f - 98.0f * t));
+                        const BYTE b = static_cast<BYTE>(std::lround(255.0f - 13.0f * t));
+                        writePixel(x, y, r, g, b, cov);
+                    }
+                }
+            }
+        }
+    }
+    else if (glyph == SystemDockGlyph::Clock)
+    {
+        // Clean anti-aliased clock face with hour/minute hands for menus.
+        constexpr BYTE r = 235;
+        constexpr BYTE g = 238;
+        constexpr BYTE b = 245;
+        constexpr float cx = 128.0f;
+        constexpr float cy = 128.0f;
+        constexpr float radius = 84.0f;
+        constexpr float ringThickness = 15.0f;
+
+        auto drawSeg = [&](float x0, float y0, float x1, float y1,
+                           float halfW, BYTE sr, BYTE sg, BYTE sb)
+        {
+            const float vx = x1 - x0;
+            const float vy = y1 - y0;
+            const float vv = vx * vx + vy * vy;
+            if (vv <= 0.001f)
+            {
+                return;
+            }
+            for (int y = 24; y < 232; ++y)
+            {
+                for (int x = 24; x < 232; ++x)
+                {
+                    const float fx = static_cast<float>(x) + 0.5f;
+                    const float fy = static_cast<float>(y) + 0.5f;
+                    const float t = ClampF(
+                        ((fx - x0) * vx + (fy - y0) * vy) / vv, 0.0f, 1.0f);
+                    const float dx = fx - (x0 + vx * t);
+                    const float dy = fy - (y0 + vy * t);
+                    const float dist = std::sqrt(dx * dx + dy * dy) - halfW;
+                    const float cov = ClampF(1.0f - dist, 0.0f, 1.0f);
+                    if (cov > 0.0f)
+                    {
+                        writePixel(x, y, sr, sg, sb, cov);
+                    }
+                }
+            }
+        };
+
+        for (int y = 24; y < 232; ++y)
+        {
+            for (int x = 24; x < 232; ++x)
+            {
+                const float fx = static_cast<float>(x) + 0.5f;
+                const float fy = static_cast<float>(y) + 0.5f;
+                const float dx = fx - cx;
+                const float dy = fy - cy;
+                const float radial = std::sqrt(dx * dx + dy * dy);
+                const float ringDist =
+                    std::fabs(radial - radius) - ringThickness * 0.5f;
+                const float cov = ClampF(1.0f - ringDist, 0.0f, 1.0f);
+                if (cov > 0.0f)
+                {
+                    writePixel(x, y, r, g, b, cov);
+                }
+            }
+        }
+
+        // 10:10-style clean hands (minute white, hour amber accent).
+        drawSeg(cx, cy, cx, cy - 48.0f, 7.5f, r, g, b);
+        drawSeg(cx, cy, cx + 36.0f, cy + 20.0f, 7.5f, 255, 159, 10);
+    }
+
+    else if (glyph == SystemDockGlyph::Collection)
+    {
+        // Four clean rounded tiles forming a 2x2 stack grid.
+        struct TileTint { BYTE r, g, b; };
+        constexpr TileTint tints[4] =
+        {
+            {118, 178, 255},
+            {255, 159, 89},
+            {115, 224, 168},
+            {226, 232, 242},
+        };
+        const float left = 44.0f;
+        const float top = 44.0f;
+        const float cell = 76.0f;
+        const float gap = 16.0f;
+        const float cr = 18.0f;
+        for (int row = 0; row < 2; ++row)
+        {
+            for (int col = 0; col < 2; ++col)
+            {
+                const int idx = row * 2 + col;
+                const float x0 = left + static_cast<float>(col) * (cell + gap);
+                const float y0 = top + static_cast<float>(row) * (cell + gap);
+                const float cxTile = x0 + cell * 0.5f;
+                const float cyTile = y0 + cell * 0.5f;
+                const float half = cell * 0.5f - cr;
+                for (int y = static_cast<int>(y0) - 2; y <= static_cast<int>(y0 + cell) + 2; ++y)
+                {
+                    for (int x = static_cast<int>(x0) - 2; x <= static_cast<int>(x0 + cell) + 2; ++x)
+                    {
+                        const float dx = std::fabs((x + 0.5f) - cxTile) - half;
+                        const float dy = std::fabs((y + 0.5f) - cyTile) - half;
+                        const float ox = (std::max)(dx, 0.0f);
+                        const float oy = (std::max)(dy, 0.0f);
+                        const float dist = std::sqrt(ox * ox + oy * oy)
+                            + (std::min)((std::max)(dx, dy), 0.0f) - cr;
+                        const float cov = ClampF(0.5f - dist, 0.0f, 1.0f);
+                        if (cov > 0.0f)
+                        {
+                            writePixel(x, y, tints[idx].r, tints[idx].g, tints[idx].b, cov);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    else if (glyph == SystemDockGlyph::Search)
+    {
+        // Windows 11 Fluent magnifier: bold silver-white ring and rounded
+        // diagonal handle with a subtle tinted glass lens interior.
+        constexpr float cx = 112.0f;
+        constexpr float cy = 110.0f;
+        constexpr float outerR = 74.0f;
+        constexpr float innerR = 50.0f;
+        constexpr float hx0 = 158.0f;
+        constexpr float hy0 = 156.0f;
+        constexpr float hx1 = 212.0f;
+        constexpr float hy1 = 210.0f;
+        constexpr float handleR = 12.0f;
+
+        const float vx = hx1 - hx0;
+        const float vy = hy1 - hy0;
+        const float vv = vx * vx + vy * vy;
+
+        auto blendOver = [&](float& dr, float& dg, float& db, float& da,
+                             float sr, float sg, float sb, float sa)
+        {
+            const float outA = sa + da * (1.0f - sa);
+            if (outA <= 0.0f)
+            {
+                return;
+            }
+            dr = (sr * sa + dr * da * (1.0f - sa)) / outA;
+            dg = (sg * sa + dg * da * (1.0f - sa)) / outA;
+            db = (sb * sa + db * da * (1.0f - sa)) / outA;
+            da = outA;
+        };
+
+        for (int y = 20; y < 236; ++y)
+        {
+            const float fy = static_cast<float>(y) + 0.5f;
+            const float ty = ClampF((fy - 36.0f) / 184.0f, 0.0f, 1.0f);
+            for (int x = 20; x < 236; ++x)
+            {
+                const float fx = static_cast<float>(x) + 0.5f;
+                const float dx = fx - cx;
+                const float dy = fy - cy;
+                const float radial = std::sqrt(dx * dx + dy * dy);
+
+                float pr = 0.0f, pg = 0.0f, pb = 0.0f, pa = 0.0f;
+
+                // Subtle dark translucent lens inside the ring.
+                const float lensCov = ClampF(0.5f - (radial - (innerR + 1.5f)), 0.0f, 1.0f);
+                if (lensCov > 0.0f)
+                {
+                    blendOver(pr, pg, pb, pa, 62.0f, 66.0f, 74.0f, lensCov * 0.65f);
+                }
+
+                // Bold ring + rounded handle union.
+                const float ringSdf = (std::max)(radial - outerR, innerR - radial);
+                const float wx = fx - hx0;
+                const float wy = fy - hy0;
+                const float t = ClampF((wx * vx + wy * vy) / vv, 0.0f, 1.0f);
+                const float qx = hx0 + vx * t;
+                const float qy = hy0 + vy * t;
+                const float handleSdf = std::sqrt(
+                    (fx - qx) * (fx - qx) + (fy - qy) * (fy - qy)) - handleR;
+                const float bodySdf = (std::min)(ringSdf, handleSdf);
+                const float bodyCov = ClampF(0.5f - bodySdf, 0.0f, 1.0f);
+                if (bodyCov > 0.0f)
+                {
+                    const float br = 248.0f - 30.0f * ty;
+                    const float bg = 250.0f - 28.0f * ty;
+                    const float bb = 252.0f - 24.0f * ty;
+                    blendOver(pr, pg, pb, pa, br, bg, bb, bodyCov);
+                }
+
+                if (pa <= 0.0f)
+                {
+                    continue;
+                }
+
+                BYTE* pixel = pixels + static_cast<size_t>(y) * stride
+                    + static_cast<size_t>(x) * 4;
+                const BYTE alpha = static_cast<BYTE>(std::lround(ClampF(pa, 0.0f, 1.0f) * 255.0f));
+                pixel[3] = alpha;
+                pixel[2] = static_cast<BYTE>(
+                    (static_cast<unsigned int>(std::lround(ClampF(pr, 0.0f, 255.0f))) * alpha + 127) / 255);
+                pixel[1] = static_cast<BYTE>(
+                    (static_cast<unsigned int>(std::lround(ClampF(pg, 0.0f, 255.0f))) * alpha + 127) / 255);
+                pixel[0] = static_cast<BYTE>(
+                    (static_cast<unsigned int>(std::lround(ClampF(pb, 0.0f, 255.0f))) * alpha + 127) / 255);
+            }
+        }
+    }
+    else if (glyph == SystemDockGlyph::SystemTray)
+    {
+        // Minimal white rounded square frame with a centered white upward chevron.
+        constexpr BYTE r = 240;
+        constexpr BYTE g = 242;
+        constexpr BYTE b = 246;
+
+        constexpr float cx = 128.0f;
+        constexpr float cy = 128.0f;
+        constexpr float halfSize = 78.0f;
+        constexpr float cornerR = 34.0f;
+        constexpr float strokeHalf = 7.5f;
+
+        for (int y = 36; y <= 220; ++y)
+        {
+            for (int x = 36; x <= 220; ++x)
+            {
+                const float fx = static_cast<float>(x) + 0.5f;
+                const float fy = static_cast<float>(y) + 0.5f;
+                const float ax = std::fabs(fx - cx) - (halfSize - cornerR);
+                const float ay = std::fabs(fy - cy) - (halfSize - cornerR);
+                const float ox = (std::max)(ax, 0.0f);
+                const float oy = (std::max)(ay, 0.0f);
+                const float sdf = std::sqrt(ox * ox + oy * oy)
+                    + (std::min)((std::max)(ax, ay), 0.0f) - cornerR;
+                const float strokeDist = std::fabs(sdf) - strokeHalf;
+                if (strokeDist < 1.0f)
+                {
+                    writePixel(x, y, r, g, b,
+                               ClampF(1.0f - strokeDist, 0.0f, 1.0f));
+                }
+            }
+        }
+
+        auto drawSegment = [&](float x0, float y0, float x1, float y1,
+                               float radius)
+        {
+            const float vx = x1 - x0;
+            const float vy = y1 - y0;
+            const float vv = (std::max)(1.0f, vx * vx + vy * vy);
+            const int minX = (std::max)(0, static_cast<int>(std::floor((std::min)(x0, x1) - radius - 2.0f)));
+            const int maxX = (std::min)(static_cast<int>(kSize) - 1, static_cast<int>(std::ceil((std::max)(x0, x1) + radius + 2.0f)));
+            const int minY = (std::max)(0, static_cast<int>(std::floor((std::min)(y0, y1) - radius - 2.0f)));
+            const int maxY = (std::min)(static_cast<int>(kSize) - 1, static_cast<int>(std::ceil((std::max)(y0, y1) + radius + 2.0f)));
+            for (int y = minY; y <= maxY; ++y)
+            {
+                for (int x = minX; x <= maxX; ++x)
+                {
+                    const float fx = static_cast<float>(x) + 0.5f;
+                    const float fy = static_cast<float>(y) + 0.5f;
+                    const float t = ClampF(((fx - x0) * vx + (fy - y0) * vy) / vv, 0.0f, 1.0f);
+                    const float dx = fx - (x0 + vx * t);
+                    const float dy = fy - (y0 + vy * t);
+                    const float dist = std::sqrt(dx * dx + dy * dy) - radius;
+                    if (dist < 1.0f)
+                    {
+                        writePixel(x, y, r, g, b, ClampF(1.0f - dist, 0.0f, 1.0f));
+                    }
+                }
+            }
+        };
+
+        // Optically centered upward chevron (^).
+        drawSegment(88.0f, 146.0f, 128.0f, 104.0f, 8.5f);
+        drawSegment(128.0f, 104.0f, 168.0f, 146.0f, 8.5f);
+    }
+    else if (glyph == SystemDockGlyph::Settings)
+    {
+        // Transparent-background 6-tooth slate gear with white inner ring
+        // and deep blue center disc, so the Dock's own customizable plate
+        // (or floating mode, like the Start icon) frames it at full size.
+        constexpr float cx = 128.0f;
+        constexpr float cy = 128.0f;
+        constexpr float kPi = 3.14159265358979323846f;
+        constexpr float gearRadius = 110.0f;
+
+        auto blendOver = [&](float& dr, float& dg, float& db, float& da,
+                             float sr, float sg, float sb, float sa)
+        {
+            const float outA = sa + da * (1.0f - sa);
+            if (outA <= 0.0f)
+            {
+                return;
+            }
+            dr = (sr * sa + dr * da * (1.0f - sa)) / outA;
+            dg = (sg * sa + dg * da * (1.0f - sa)) / outA;
+            db = (sb * sa + db * da * (1.0f - sa)) / outA;
+            da = outA;
+        };
+
+        for (int y = 12; y <= 244; ++y)
+        {
+            const float fy = static_cast<float>(y) + 0.5f;
+            const float ty = ClampF((fy - (cy - gearRadius)) / (gearRadius * 2.0f),
+                                    0.0f, 1.0f);
+            for (int x = 12; x <= 244; ++x)
+            {
+                const float fx = static_cast<float>(x) + 0.5f;
+                const float dx = fx - cx;
+                const float dy = fy - cy;
+                const float dist = std::sqrt(dx * dx + dy * dy);
+
+                // 6-tooth sculpted gear silhouette (no baked-in plate).
+                float gearSdf = dist - gearRadius;
+                for (int k = 0; k < 6; ++k)
+                {
+                    const float angle = (30.0f + 60.0f * static_cast<float>(k))
+                        * (kPi / 180.0f);
+                    const float vx = cx + std::cos(angle) * 122.0f;
+                    const float vy = cy + std::sin(angle) * 122.0f;
+                    const float vDist = std::sqrt(
+                        (fx - vx) * (fx - vx) + (fy - vy) * (fy - vy));
+                    gearSdf = (std::max)(gearSdf, 40.0f - vDist);
+                }
+                const float gearCov = ClampF(0.5f - gearSdf, 0.0f, 1.0f);
+                if (gearCov <= 0.0f)
+                {
+                    continue;
+                }
+
+                float pr = 136.0f - 26.0f * ty;
+                float pg = 144.0f - 26.0f * ty;
+                float pb = 152.0f - 26.0f * ty;
+                float pa = gearCov;
+
+                // Crisp white inner ring around the center disc.
+                const float ringCov = ClampF(0.5f - (dist - 56.0f), 0.0f, 1.0f);
+                if (ringCov > 0.0f)
+                {
+                    const float wr = 248.0f - 16.0f * ty;
+                    const float wg = 250.0f - 14.0f * ty;
+                    const float wb = 252.0f - 10.0f * ty;
+                    blendOver(pr, pg, pb, pa, wr, wg, wb, ringCov);
+                }
+
+                // Deep Windows-blue center circle.
+                const float centerCov = ClampF(0.5f - (dist - 37.0f), 0.0f, 1.0f);
+                if (centerCov > 0.0f)
+                {
+                    const float ct = ClampF((fy - (cy - 37.0f)) / 74.0f, 0.0f, 1.0f);
+                    const float cr = 18.0f - 12.0f * ct;
+                    const float cg = 116.0f - 36.0f * ct;
+                    const float cb = 200.0f - 44.0f * ct;
+                    blendOver(pr, pg, pb, pa, cr, cg, cb, centerCov);
+                }
+
+                BYTE* pixel = pixels + static_cast<size_t>(y) * stride
+                    + static_cast<size_t>(x) * 4;
+                const BYTE alpha = static_cast<BYTE>(std::lround(ClampF(pa, 0.0f, 1.0f) * 255.0f));
+                pixel[3] = alpha;
+                pixel[2] = static_cast<BYTE>(
+                    (static_cast<unsigned int>(std::lround(ClampF(pr, 0.0f, 255.0f))) * alpha + 127) / 255);
+                pixel[1] = static_cast<BYTE>(
+                    (static_cast<unsigned int>(std::lround(ClampF(pg, 0.0f, 255.0f))) * alpha + 127) / 255);
+                pixel[0] = static_cast<BYTE>(
+                    (static_cast<unsigned int>(std::lround(ClampF(pb, 0.0f, 255.0f))) * alpha + 127) / 255);
+            }
+        }
+    }
+
+    return bitmap;
+}
+
+void SendWinKeyCombo(WORD vk)
+{
+    INPUT inputs[4]{};
+    inputs[0].type = INPUT_KEYBOARD;
+    inputs[0].ki.wVk = VK_LWIN;
+    inputs[1].type = INPUT_KEYBOARD;
+    inputs[1].ki.wVk = vk;
+    inputs[2].type = INPUT_KEYBOARD;
+    inputs[2].ki.wVk = vk;
+    inputs[2].ki.dwFlags = KEYEVENTF_KEYUP;
+    inputs[3].type = INPUT_KEYBOARD;
+    inputs[3].ki.wVk = VK_LWIN;
+    inputs[3].ki.dwFlags = KEYEVENTF_KEYUP;
+    SendInput(4, inputs, sizeof(INPUT));
+}
+
+std::wstring SystemToolPath(const wchar_t* name)
+{
+    wchar_t directory[MAX_PATH]{};
+    const UINT length = GetSystemDirectoryW(directory, ARRAYSIZE(directory));
+    if (length == 0 || length >= ARRAYSIZE(directory))
+    {
+        return {};
+    }
+    return std::wstring(directory, length) + L"\\" + name;
+}
+
+void OpenSystemTerminal(HWND owner, bool elevated)
+{
+    wchar_t localAppData[MAX_PATH]{};
+    std::wstring terminal;
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr,
+                                   SHGFP_TYPE_CURRENT, localAppData)))
+    {
+        terminal = std::wstring(localAppData) + L"\\Microsoft\\WindowsApps\\wt.exe";
+    }
+
+    SHELLEXECUTEINFOW info{};
+    info.cbSize = sizeof(info);
+    info.hwnd = owner;
+    info.lpVerb = elevated ? L"runas" : L"open";
+    info.nShow = SW_SHOWNORMAL;
+    if (FileExists(terminal))
+    {
+        info.lpFile = terminal.c_str();
+        info.lpParameters = L"-w new";
+        ShellExecuteExW(&info);
+        return;
+    }
+
+    // Older Windows installations may not have the Terminal app alias.
+    const std::wstring powershell = SystemToolPath(
+        L"WindowsPowerShell\\v1.0\\powershell.exe");
+    if (!powershell.empty())
+    {
+        info.lpFile = powershell.c_str();
+        ShellExecuteExW(&info);
+    }
+}
+
+bool IsWindowCloakedSimple(HWND hwnd)
+{
+    if (!hwnd)
+    {
+        return false;
+    }
+    BOOL cloaked = FALSE;
+    return SUCCEEDED(DwmGetWindowAttribute(
+        hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != FALSE;
+}
+
+bool IsTrayShellWindowClass(HWND hwnd)
+{
+    if (!hwnd || !IsWindow(hwnd))
+    {
+        return false;
+    }
+    wchar_t cls[128]{};
+    if (GetClassNameW(hwnd, cls, ARRAYSIZE(cls)) == 0)
+    {
+        return false;
+    }
+    return wcscmp(cls, L"Shell_TrayWnd") == 0
+        || wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0
+        || wcscmp(cls, L"TopLevelWindowForOverflowXamlIsland") == 0
+        || wcscmp(cls, L"NotifyIconOverflowWindow") == 0
+        || wcscmp(cls, L"Windows.UI.Core.CoreWindow") == 0
+        || wcscmp(cls, L"XamlExplorerHostIslandWindow") == 0
+        || wcscmp(cls, L"ControlCenterWindow") == 0;
+}
+
+bool IsSystemTrayPopupOpen()
+{
+    static constexpr const wchar_t* kClasses[] =
+    {
+        L"#32768",
+        L"TopLevelWindowForOverflowXamlIsland",
+        L"NotifyIconOverflowWindow",
+        L"ControlCenterWindow",
+    };
+    for (const wchar_t* cls : kClasses)
+    {
+        HWND hwnd = FindWindowW(cls, nullptr);
+        while (hwnd)
+        {
+            if (IsWindowVisible(hwnd) && !IsWindowCloakedSimple(hwnd))
+            {
+                RECT rc{};
+                if (GetWindowRect(hwnd, &rc)
+                    && rc.right > rc.left && rc.bottom > rc.top)
+                {
+                    return true;
+                }
+            }
+            hwnd = FindWindowExW(nullptr, hwnd, cls, nullptr);
+        }
+    }
+    return false;
+}
+
+bool IsDirectoryPath(const std::wstring& path)
+{
+    if (path.empty())
+    {
+        return false;
+    }
+    const DWORD attrs = GetFileAttributesW(path.c_str());
+    return attrs != INVALID_FILE_ATTRIBUTES
+        && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+
+std::wstring NormalizeFolderPath(std::wstring path)
+{
+    while (path.size() > 3 && (path.back() == L'\\' || path.back() == L'/'))
+    {
+        path.pop_back();
+    }
+    if (path.size() == 2 && path[1] == L':')
+    {
+        path.push_back(L'\\');
+    }
+    return path;
+}
+
+const std::wstring& DownloadsPath()
+{
+    static const std::wstring path = [] {
+        PWSTR raw = nullptr;
+        SHGetKnownFolderPath(FOLDERID_Downloads, KF_FLAG_DEFAULT, nullptr, &raw);
+        std::wstring result = raw ? NormalizeFolderPath(raw) : std::wstring{};
+        CoTaskMemFree(raw);
+        return result;
+    }();
+    return path;
+}
+
+bool IsDownloadsPath(const std::wstring& path)
+{
+    return !DownloadsPath().empty() && EqualsIgnoreCase(NormalizeFolderPath(path), DownloadsPath());
+}
+
+ULONGLONG FolderWriteStamp(const std::wstring& folderPath)
+{
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    if (folderPath.empty()
+        || !GetFileAttributesExW(folderPath.c_str(), GetFileExInfoStandard, &data))
+    {
+        return 0;
+    }
+    ULARGE_INTEGER uli{};
+    uli.LowPart = data.ftLastWriteTime.dwLowDateTime;
+    uli.HighPart = data.ftLastWriteTime.dwHighDateTime;
+    return uli.QuadPart;
+}
+
+std::wstring FriendlyCollectionItemName(const std::wstring& fileName,
+                                        bool isDir)
+{
+    if (isDir)
+    {
+        return fileName;
+    }
+    const std::wstring ext = GetFileExtension(fileName);
+    if (EqualsIgnoreCase(ext, L".lnk") || EqualsIgnoreCase(ext, L".url"))
+    {
+        const std::wstring stem = GetFileStem(fileName);
+        if (!stem.empty())
+        {
+            return stem;
+        }
+    }
+    return fileName;
+}
+
+std::vector<CollectionEntry> EnumerateFolderCollectionEntries(
+    const std::wstring& folderPath, bool downloads, size_t limit)
+{
+    std::vector<CollectionEntry> result;
+    if (!IsDirectoryPath(folderPath))
+    {
+        return result;
+    }
+
+    std::wstring base = NormalizeFolderPath(folderPath);
+    std::wstring pattern = base;
+    if (!pattern.empty() && pattern.back() != L'\\')
+    {
+        pattern.push_back(L'\\');
+    }
+    pattern += L"*";
+
+    struct RawItem
+    {
+        CollectionEntry entry;
+        bool isDir = false;
+
+    };
+    std::vector<RawItem> items;
+
+
+    WIN32_FIND_DATAW fd{};
+    HANDLE find = FindFirstFileW(pattern.c_str(), &fd);
+    if (find == INVALID_HANDLE_VALUE)
+    {
+        return result;
+    }
+
+    do
+    {
+        const std::wstring fileName = fd.cFileName;
+        if (fileName == L"." || fileName == L"..")
+        {
+            continue;
+        }
+        if ((fd.dwFileAttributes
+             & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) != 0)
+        {
+            continue;
+        }
+
+        const bool isDir =
+            (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        if (downloads)
+        {
+            const auto ext = GetFileExtension(fileName);
+            if (ext == L".crdownload" || ext == L".part" || ext == L".tmp"
+                || ext == L".downloading" || ext == L".download" || ext == L".td"
+                || ext == L".xltd" || ext == L".aria2" || ext == L".bc!") continue;
+        }
+        if (downloads && isDir) continue;
+        std::wstring fullPath = base;
+        if (!fullPath.empty() && fullPath.back() != L'\\')
+        {
+            fullPath.push_back(L'\\');
+        }
+        fullPath += fileName;
+
+        CollectionEntry entry;
+        entry.name = downloads ? fileName : FriendlyCollectionItemName(fileName, isDir);
+        entry.path = std::move(fullPath);
+        entry.resolvedPath = entry.path;
+
+        RawItem raw;
+        raw.entry = std::move(entry);
+        raw.entry.created = fd.ftCreationTime;
+        raw.isDir = isDir;
+        items.push_back(std::move(raw));
+    }
+    while (FindNextFileW(find, &fd));
+
+    FindClose(find);
+
+    std::sort(items.begin(), items.end(),
+              [downloads](const RawItem& a, const RawItem& b)
+              {
+                  if (downloads)
+                  {
+                      const LONG order = CompareFileTime(&a.entry.created, &b.entry.created);
+                      if (order != 0) return order > 0;
+                  }
+                  if (a.isDir != b.isDir)
+                  {
+                      return a.isDir > b.isDir;
+                  }
+                  return _wcsicmp(a.entry.name.c_str(), b.entry.name.c_str()) < 0;
+              });
+    if (downloads && items.size() > limit) items.resize(limit);
+
+    result.reserve(items.size());
+    for (RawItem& raw : items)
+    {
+        result.push_back(std::move(raw.entry));
+    }
+    return result;
+}
+
+std::wstring MakeCollectionIconFile(const std::wstring& seed)
+{
+    return L"col_" + MakeStableId(seed) + L".png";
+}
+
+PlateStyle DefaultCollectionPlate()
+{
+    PlateStyle plate;
+    plate.enabled = true;
+    plate.iconScale = 0.0f;
+    plate.opacity = 0.80f;
+    plate.customBottom = false;
+    plate.top = L"#323745";
+    plate.strokeColor.clear();
+    plate.strokeOpacity = 0.34f;
+    return plate;
+}
+
+ComPtr<IWICBitmapSource> AsBitmapSource(IWICBitmap* bitmap)
+{
+    if (bitmap)
+    {
+        bitmap->AddRef();
+    }
+    return ComPtr<IWICBitmapSource>(bitmap);
+}
+
+void SendShellShortcut(bool search)
+{
+    INPUT inputs[4]{};
+    UINT count = 0;
+
+    inputs[count].type = INPUT_KEYBOARD;
+    inputs[count].ki.wVk = VK_LWIN;
+    ++count;
+
+    if (search)
+    {
+        inputs[count].type = INPUT_KEYBOARD;
+        inputs[count].ki.wVk = L'S';
+        ++count;
+
+        inputs[count].type = INPUT_KEYBOARD;
+        inputs[count].ki.wVk = L'S';
+        inputs[count].ki.dwFlags = KEYEVENTF_KEYUP;
+        ++count;
+    }
+
+    inputs[count].type = INPUT_KEYBOARD;
+    inputs[count].ki.wVk = VK_LWIN;
+    inputs[count].ki.dwFlags = KEYEVENTF_KEYUP;
+    ++count;
+
+    SendInput(count, inputs, sizeof(INPUT));
+}
+
+HWND ActiveDialogOwner(HWND fallback)
+{
+    HWND active = GetActiveWindow();
+    if (active && IsWindow(active) && IsWindowVisible(active))
+    {
+        return active;
+    }
+    return fallback;
+}
+
+D2D1_COLOR_F ColorFOf(COLORREF color, float alpha)
+{
+    return D2D1::ColorF(
+        static_cast<float>(GetRValue(color)) / 255.0f,
+        static_cast<float>(GetGValue(color)) / 255.0f,
+        static_cast<float>(GetBValue(color)) / 255.0f,
+        alpha);
+}
+
+ClockTimeTheme EvaluateClockTheme(const std::array<ClockTimeTheme, 6>& themes,
+                                  int hour, int minute)
+{
+    struct Anchor { int minuteOfDay; size_t index; };
+    constexpr Anchor kAnchors[] = {
+        {0, 5},      // 00:00 午夜
+        {390, 0},    // 06:30 早晨
+        {570, 1},    // 09:30 上午
+        {720, 2},    // 12:00 中午
+        {930, 3},    // 15:30 下午
+        {1110, 4},   // 18:30 傍晚
+        {1440, 5},   // 24:00 午夜
+    };
+
+    const int clampedHour = std::clamp(hour, 0, 23);
+    const int clampedMin = std::clamp(minute, 0, 59);
+    const int now = clampedHour * 60 + clampedMin;
+
+    auto lerpByte = [](BYTE a, BYTE b, float t) -> BYTE
+    {
+        return static_cast<BYTE>(std::lround(
+            static_cast<float>(a) + (static_cast<float>(b) - static_cast<float>(a)) * t));
+    };
+    auto lerpColor = [&](COLORREF a, COLORREF b, float t) -> COLORREF
+    {
+        return RGB(lerpByte(GetRValue(a), GetRValue(b), t),
+                   lerpByte(GetGValue(a), GetGValue(b), t),
+                   lerpByte(GetBValue(a), GetBValue(b), t));
+    };
+    auto effectiveMiddle = [&](const ClockTimeTheme& th) -> COLORREF
+    {
+        return th.useMiddle ? th.middle : lerpColor(th.top, th.bottom, 0.5f);
+    };
+
+    for (size_t i = 0; i + 1 < std::size(kAnchors); ++i)
+    {
+        if (now >= kAnchors[i].minuteOfDay && now <= kAnchors[i + 1].minuteOfDay)
+        {
+            const float span = static_cast<float>(
+                kAnchors[i + 1].minuteOfDay - kAnchors[i].minuteOfDay);
+            const float t = span > 0.0f
+                ? ClampF(static_cast<float>(now - kAnchors[i].minuteOfDay) / span, 0.0f, 1.0f)
+                : 0.0f;
+            const ClockTimeTheme& a = themes[kAnchors[i].index];
+            const ClockTimeTheme& b = themes[kAnchors[i + 1].index];
+            ClockTimeTheme out;
+            out.top = lerpColor(a.top, b.top, t);
+            out.useMiddle = a.useMiddle || b.useMiddle;
+            out.middle = lerpColor(effectiveMiddle(a), effectiveMiddle(b), t);
+            out.bottom = lerpColor(a.bottom, b.bottom, t);
+            out.text = lerpColor(a.text, b.text, t);
+            out.border = lerpColor(a.border, b.border, t);
+            return out;
+        }
+    }
+    return themes[5];
+}
+
+} // namespace ld

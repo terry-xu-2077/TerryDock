@@ -1,4 +1,5 @@
 #include "MacUi.h"
+#include "ColorPicker.h"
 #include "DockRenderer.h"
 
 #include <commctrl.h>
@@ -2094,6 +2095,17 @@ Form::Control& Form::AddAction(std::wstring label, std::wstring buttonText,
     return control;
 }
 
+Form::Control& Form::AddDisclosure(
+    std::wstring label, bool* expanded,
+    std::function<void(D2D1_COLOR_F& top, bool& useMid,
+                       D2D1_COLOR_F& mid, D2D1_COLOR_F& bottom)> preview)
+{
+    Control& control = NewControl(Kind::Disclosure, std::move(label));
+    control.boolValue = expanded;
+    control.gradientPreview = std::move(preview);
+    return control;
+}
+
 Form::Control& Form::AddItemList(std::wstring emptyText,
                                  std::function<std::vector<ListItem>()> provider,
                                  std::function<void(size_t)> onRemove)
@@ -2764,6 +2776,27 @@ void Form::LayoutPage(Page& page)
 
     for (Section& section : page.sections)
     {
+        bool anyVisible = false;
+        for (Control* control : section.rows)
+        {
+            if (IsVisible(*control))
+            {
+                anyVisible = true;
+                break;
+            }
+        }
+        if (!anyVisible)
+        {
+            section.titleRect = D2D1::RectF();
+            section.card = D2D1::RectF();
+            for (Control* control : section.rows)
+            {
+                control->row = D2D1::RectF();
+                control->box = D2D1::RectF();
+            }
+            continue;
+        }
+
         if (!section.title.empty())
         {
             section.titleRect = D2D1::RectF(x0 + 4.0f, y, x0 + innerW, y + 18.0f);
@@ -2774,12 +2807,19 @@ void Form::LayoutPage(Page& page)
         for (Control* control : section.rows)
         {
             Control& c = *control;
+            if (!IsVisible(c))
+            {
+                c.row = D2D1::RectF();
+                c.box = D2D1::RectF();
+                continue;
+            }
             float h = 40.0f;
             switch (c.kind)
             {
             case Kind::Slider: h = 44.0f; break;
             case Kind::Edit: h = 46.0f; break;
             case Kind::Action: h = 40.0f; break;
+            case Kind::Disclosure: h = 40.0f; break;
             case Kind::ItemList:
             {
                 c.listCache = c.listProvider ? c.listProvider()
@@ -2898,6 +2938,11 @@ void Form::LayoutPage(Page& page)
                     cy + 14.0f);
                 break;
             }
+            case Kind::Disclosure:
+                c.box = D2D1::RectF(
+                    right - (c.gradientPreview ? 66.0f : 24.0f),
+                    cy - 11.0f, right, cy + 11.0f);
+                break;
             case Kind::Action:
             {
                 const float bw = std::max(
@@ -3157,6 +3202,11 @@ bool Form::IsEnabled(const Control& control) const
     return !control.enabled || control.enabled();
 }
 
+bool Form::IsVisible(const Control& control) const
+{
+    return !control.visible || control.visible();
+}
+
 // --- painting ------------------------------------------------------------------
 
 void Form::Paint()
@@ -3346,6 +3396,19 @@ void Form::DrawPage(const Page& page)
     const Palette& p = *palette_;
     for (const Section& section : page.sections)
     {
+        bool anyVisible = false;
+        for (const Control* control : section.rows)
+        {
+            if (IsVisible(*control))
+            {
+                anyVisible = true;
+                break;
+            }
+        }
+        if (!anyVisible)
+        {
+            continue;
+        }
         if (!section.title.empty())
         {
             Text(section.title, sectionTitle_.Get(), section.titleRect,
@@ -3365,10 +3428,36 @@ void Form::DrawPage(const Page& page)
         for (size_t i = 0; i < section.rows.size(); ++i)
         {
             Control& control = *section.rows[i];
-            DrawControl(control);
-            if (!section.plain && i + 1 < section.rows.size())
+            if (!IsVisible(control))
             {
-                FillRect(D2D1::RectF(control.row.left + kRowPadX,
+                continue;
+            }
+            DrawControl(control);
+            bool hasNextVisible = false;
+            for (size_t j = i + 1; j < section.rows.size(); ++j)
+            {
+                if (IsVisible(*section.rows[j]))
+                {
+                    hasNextVisible = true;
+                    break;
+                }
+            }
+            if (!section.plain && hasNextVisible)
+            {
+                const Control* nextVisible = nullptr;
+                for (size_t j = i + 1; j < section.rows.size(); ++j)
+                {
+                    if (IsVisible(*section.rows[j]))
+                    {
+                        nextVisible = section.rows[j];
+                        break;
+                    }
+                }
+                const float sepIndent = (control.indent > 0
+                    && nextVisible && nextVisible->indent > 0)
+                    ? static_cast<float>(control.indent) * 18.0f
+                    : 0.0f;
+                FillRect(D2D1::RectF(control.row.left + kRowPadX + sepIndent,
                                      control.row.bottom - 1.0f / scale_,
                                      control.row.right, control.row.bottom),
                          p.separator);
@@ -3407,29 +3496,43 @@ void Form::DrawControl(Control& c)
     const bool pressed = pressed_.target == Target::Control
         && pressed_.index >= 0 && controls_[pressed_.index].get() == &c;
 
+    // --- nested indentation background & guide bar --------------------------
+    const float indentPx = c.indent > 0
+        ? static_cast<float>(c.indent) * 18.0f : 0.0f;
+    if (c.indent > 0)
+    {
+        FillRect(c.row,
+                 p.dark ? Rgb(0, 0, 0, 0.16f) : Rgb(0, 0, 0, 0.03f));
+        const float barX = c.row.left + kRowPadX + 2.0f;
+        FillRect(D2D1::RectF(barX, c.row.top, barX + 2.0f, c.row.bottom),
+                 Fade(p.accent, 0.55f));
+    }
+
     // --- label --------------------------------------------------------------
     if (c.kind != Kind::Header && c.kind != Kind::Paragraph
         && c.kind != Kind::ItemList && c.kind != Kind::IconGrid)
     {
+        const float labelLeft = c.row.left + kRowPadX + indentPx;
         const float labelRight = c.kind == Kind::Info
             ? c.row.right - kRowPadX
-            : std::max(c.row.left + 40.0f, c.box.left - 12.0f);
+            : std::max(labelLeft + 40.0f, c.box.left - 12.0f);
+        const D2D1_COLOR_F labelColor = Fade(p.text, c.indent > 0 ? a * 0.88f : a);
         if (c.sublabel.empty())
         {
             Text(c.label, body_.Get(),
-                 D2D1::RectF(c.row.left + kRowPadX, c.row.top,
+                 D2D1::RectF(labelLeft, c.row.top,
                              c.kind == Kind::Edit ? c.box.left - 8.0f : labelRight,
                              c.row.bottom),
-                 Fade(p.text, a));
+                 labelColor);
         }
         else
         {
             Text(c.label, body_.Get(),
-                 D2D1::RectF(c.row.left + kRowPadX, cy - 18.0f, labelRight,
+                 D2D1::RectF(labelLeft, cy - 18.0f, labelRight,
                              cy + 1.0f),
-                 Fade(p.text, a));
+                 labelColor);
             Text(c.sublabel, small_.Get(),
-                 D2D1::RectF(c.row.left + kRowPadX, cy + 1.0f, labelRight,
+                 D2D1::RectF(labelLeft, cy + 1.0f, labelRight,
                              cy + 18.0f),
                  Fade(p.secondaryText, a));
         }
@@ -3586,6 +3689,71 @@ void Form::DrawControl(Control& c)
         if (!c.buttonText.empty())
         {
             drawInlineBtn(c.button, c.buttonText, Target::ControlButton);
+        }
+        break;
+    }
+
+    case Kind::Disclosure:
+    {
+        const bool expanded = c.boolValue && *c.boolValue;
+        const bool hovered = hover_.target == Target::Control
+            && hover_.index >= 0 && controls_[hover_.index].get() == &c;
+        if (pressed || hovered)
+        {
+            FillRound(Inflate(c.row, -3.0f, -2.0f), 6.0f,
+                      Fade(p.text, pressed ? 0.09f : 0.05f));
+        }
+
+        const float chevX = c.row.right - 16.0f;
+        if (c.gradientPreview)
+        {
+            D2D1_COLOR_F top{}, mid{}, bot{};
+            bool useMid = false;
+            c.gradientPreview(top, useMid, mid, bot);
+            const D2D1_RECT_F pill = D2D1::RectF(
+                chevX - 50.0f, cy - 9.0f, chevX - 14.0f, cy + 9.0f);
+            D2D1_GRADIENT_STOP stops[3]{};
+            UINT32 count = 2;
+            if (useMid)
+            {
+                stops[0] = {0.0f, top};
+                stops[1] = {0.5f, mid};
+                stops[2] = {1.0f, bot};
+                count = 3;
+            }
+            else
+            {
+                stops[0] = {0.0f, top};
+                stops[1] = {1.0f, bot};
+            }
+            ComPtr<ID2D1GradientStopCollection> coll;
+            ComPtr<ID2D1LinearGradientBrush> grad;
+            if (SUCCEEDED(target_->CreateGradientStopCollection(
+                    stops, count, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP,
+                    coll.AddressOf()))
+                && SUCCEEDED(target_->CreateLinearGradientBrush(
+                    D2D1::LinearGradientBrushProperties(
+                        D2D1::Point2F(0.0f, pill.top),
+                        D2D1::Point2F(0.0f, pill.bottom)),
+                    coll.Get(), grad.AddressOf())))
+            {
+                grad->SetOpacity(a);
+                target_->FillRoundedRectangle(
+                    D2D1::RoundedRect(pill, 5.0f, 5.0f), grad.Get());
+            }
+            else
+            {
+                FillRound(pill, 5.0f, Fade(top, a));
+            }
+            StrokeRound(pill, 5.0f, Fade(p.controlBorder, a));
+        }
+
+        DrawChevron(target_.Get(), brush_.Get(), chevX, cy, 8.0f,
+                    expanded ? 2 : 0,
+                    Fade(hovered ? p.text : p.secondaryText, a), 1.6f);
+        if (focused)
+        {
+            DrawFocusRing(Inflate(c.row, -2.0f, -2.0f), 6.0f);
         }
         break;
     }
@@ -4219,7 +4387,7 @@ Form::Hit Form::HitTest(float x, float y) const
     for (size_t i = 0; i < controls_.size(); ++i)
     {
         const Control& c = *controls_[i];
-        if (c.page != page_ || !IsEnabled(c))
+        if (c.page != page_ || !IsVisible(c) || !IsEnabled(c))
         {
             continue;
         }
@@ -4251,6 +4419,12 @@ Form::Hit Form::HitTest(float x, float y) const
                 return Hit{Target::ControlButton, static_cast<int>(i)};
             }
             if (Contains(c.box, px, py))
+            {
+                return Hit{Target::Control, static_cast<int>(i)};
+            }
+            break;
+        case Kind::Disclosure:
+            if (Contains(c.row, px, py))
             {
                 return Hit{Target::Control, static_cast<int>(i)};
             }
@@ -4963,6 +5137,14 @@ void Form::Activate(const Hit& hit)
 
     switch (control.kind)
     {
+    case Kind::Disclosure:
+        if (control.boolValue)
+        {
+            *control.boolValue = !*control.boolValue;
+            Refresh();
+        }
+        break;
+
     case Kind::Switch:
         if (control.boolValue)
         {
@@ -5009,18 +5191,25 @@ void Form::Activate(const Hit& hit)
         {
             break;
         }
-        static COLORREF customColors[16] = {};
-        CHOOSECOLORW chooser{};
-        chooser.lStructSize = sizeof(chooser);
-        chooser.hwndOwner = hwnd_;
-        chooser.rgbResult = *control.colorValue;
-        chooser.lpCustColors = customColors;
-        chooser.Flags = CC_FULLOPEN | CC_RGBINIT | CC_ANYCOLOR;
-        if (ChooseColorW(&chooser))
-        {
-            *control.colorValue = chooser.rgbResult;
-            Notify(control);
-        }
+        const COLORREF original = *control.colorValue;
+        COLORREF chosen = original;
+        const D2D1_RECT_F boxClient = ToClient(pages_[page_], control.box);
+        POINT anchor{
+            static_cast<LONG>(std::lround(Px((boxClient.left + boxClient.right) * 0.5f))),
+            static_cast<LONG>(std::lround(Px(boxClient.bottom + 6.0f)))
+        };
+        ClientToScreen(hwnd_, &anchor);
+        const bool accepted = ShowColorPicker(
+            hwnd_, original, anchor, chosen,
+            [this, &control](COLORREF live)
+            {
+                *control.colorValue = live;
+                Notify(control);
+                Invalidate();
+            });
+        *control.colorValue = accepted ? chosen : original;
+        Notify(control);
+        Invalidate();
         break;
     }
 

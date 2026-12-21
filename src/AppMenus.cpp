@@ -1,0 +1,1155 @@
+#include "AppInternal.h"
+
+namespace ld
+{
+
+const wchar_t* App::UiText(const wchar_t* chinese) const
+{
+    if (!chinese || !config_.settings.englishLanguage)
+    {
+        return chinese;
+    }
+
+    struct Translation { const wchar_t* zh; const wchar_t* en; };
+    static constexpr Translation translations[] =
+    {
+        {L"打开", L"Open"},
+        {L"打开新窗口", L"Open new window"},
+        {L"开始", L"Start"},
+        {L"搜索", L"Search"},
+        {L"固定到 Dock", L"Pin to Dock"},
+        {L"图标配置…", L"Icon settings..."},
+        {L"图标配置 — ", L"Icon settings — "},
+        {L"从 Dock 移除", L"Remove from Dock"},
+        {L"退出应用", L"Quit app"},
+        {L"添加应用", L"Add application"},
+        {L"没有可添加的运行应用", L"No running apps to add"},
+        {L"添加正在运行的应用", L"Add running applications"},
+        {L"添加Dock应用", L"Add Dock apps"},
+        {L"开始（Win 图标）", L"Start (Win icon)"},
+        {L"计算机管理", L"Computer Management"},
+        {L"终端", L"Terminal"},
+        {L"终端（管理员）", L"Terminal (Admin)"},
+        {L"任务管理器", L"Task Manager"},
+        {L"运行", L"Run"},
+        {L"桌面", L"Desktop"},
+        {L"数字时钟", L"Digital clock"},
+        {L"回收站", L"Recycle Bin"},
+        {L"打开回收站", L"Open Recycle Bin"},
+        {L"清空回收站", L"Empty Recycle Bin"},
+        {L"存储清理…", L"Storage cleanup..."},
+        {L"回收站属性…", L"Recycle Bin properties..."},
+        {L"系统托盘", L"System tray"},
+        {L"系统设置", L"System Settings"},
+        {L"呼出系统托盘", L"Show system tray"},
+        {L"隐藏系统托盘", L"Hide system tray"},
+        {L"快捷设置（网络/音量/蓝牙）", L"Quick settings (Network/Volume/Bluetooth)"},
+        {L"通知中心", L"Notification Center"},
+        {L"系统托盘设置…", L"System tray settings..."},
+        {L"右下角呼出托盘", L"Bottom-right corner tray peek"},
+        {L"阻止底部任务栏时，鼠标移至屏幕右下角自动临时显示托盘", L"When hiding the taskbar, move pointer to the bottom-right corner to peek the tray"},
+        {L"Dock 设置…", L"Dock settings..."},
+        {L"退出", L"Quit"},
+        {L"显示器", L"Display"},
+        {L"Chinese", L"Chinese"},
+        {L"English", L"English"},
+        {L"行为", L"Behavior"},
+        {L"背景栏", L"Dock background"},
+        {L"图标", L"Icons"},
+        {L"气泡", L"Tooltips"},
+        {L"关于", L"About"},
+        {L"背景栏模式", L"Panel mode"},
+        {L"固定宽度（进入时展开）", L"Fixed width (expand on hover)"},
+        {L"弹性跟随图标", L"Elastic (follows icons)"},
+        {L"无动画（名称气泡正常）", L"No animation (tooltips enabled)"},
+        {L"停靠位置", L"Dock position"},
+        {L"底部", L"Bottom"},
+        {L"顶部", L"Top"},
+        {L"左侧（竖排）", L"Left (vertical)"},
+        {L"右侧（竖排）", L"Right (vertical)"},
+        {L"图标大小", L"Icon size"},
+
+        {L"放大倍率", L"Magnification"},
+        {L"自动隐藏/覆盖模式（不占用桌面下方空间）", L"Auto-hide/overlay (does not reserve screen space)"},
+        {L"自动隐藏/覆盖模式", L"Auto-hide/overlay mode"},
+        {L"收回延迟", L"Hide delay"},
+        {L"自动隐藏动画时长", L"Auto-hide animation duration"},
+        {L"消息提醒", L"Message alerts"},
+        {L"有新消息时图标弹跳 2 下并显示未读红点", L"Bounce icon twice and show unread dot on new messages"},
+        {L"阻止底部任务栏浮现", L"Block bottom taskbar"},
+        {L"隐藏当前屏幕底部的 Windows 任务栏，退出后自动恢复", L"Hide the bottom Windows taskbar on this display; restores on exit"},
+        {L"整体大小", L"Overall size"},
+        {L"背景栏外观", L"Dock background appearance"},
+        {L"自定义背景渐变", L"Custom background gradient"},
+        {L"毛玻璃", L"Frosted glass"},
+        {L"背景栏不透明度", L"Background opacity"},
+        {L"背景栏圆角", L"Background corner radius"},
+        {L"顶部颜色", L"Top color"},
+        {L"底部颜色", L"Bottom color"},
+        {L"全局图标设置", L"Global icon settings"},
+        {L"圆角半径", L"Corner radius"},
+        {L"图标在底板内的比例", L"Icon scale inside plate"},
+        {L"不透明度", L"Opacity"},
+        {L"内描边粗细", L"Inner stroke width"},
+        {L"描边不透明度", L"Stroke opacity"},
+        {L"名称气泡", L"Name tooltip"},
+        {L"气泡不透明度", L"Tooltip opacity"},
+        {L"淡入淡出时长", L"Fade duration"},
+        {L"气泡比例", L"Tooltip scale"},
+        {L"气泡圆角", L"Tooltip corner radius"},
+        {L"运行应用预览沿用这些设置", L"Running-app previews use these settings"},
+        {L"保存", L"Save"},
+        {L"取消", L"Cancel"},
+        {L"固定宽度（进入时展开）", L"Fixed width (expand on hover)"},
+        {L"弹性跟随图标", L"Elastic (follows icons)"},
+        {L"无动画（名称气泡正常）", L"No animation (tooltips enabled)"},
+        {L"底部", L"Bottom"},
+        {L"顶部", L"Top"},
+        {L"左侧（竖排）", L"Left (vertical)"},
+        {L"右侧（竖排）", L"Right (vertical)"},
+        {L"名称", L"Name"},
+        {L"程序", L"Application"},
+        {L"附加命令", L"Arguments"},
+        {L"图标文件", L"Icon file"},
+        {L"打开所在文件夹", L"Open file location"},
+        {L"浏览…", L"Browse..."},
+        {L"来自所选程序", L"From selected application"},
+        {L"选择程序", L"Select application"},
+        {L"选择图标", L"Select icon"},
+        {L"作者：TerryXu 和 ChatGPT", L"Authors: TerryXu and ChatGPT"},
+        {L"联系邮箱：851858419@.com", L"Contact: 851858419@.com"},
+        {L"简介：LightDock 是一款轻量、可自定义的 Windows 桌面停靠栏，让常用应用触手可及。\n支持将停靠栏放置在屏幕的上、下、左、右侧，并可设置自动隐藏、展开动画和图标悬停效果。\n你还可以调整图标大小、间距、背景渐变、圆角和透明度，打造适合自己的桌面风格。", L"About: LightDock is a lightweight, customizable Windows desktop dock that keeps your favorite apps within easy reach.\nPlace it along any screen edge and tailor its auto-hide behavior, reveal animation, and icon hover effects.\nAdjust icon size and spacing, background gradients, corner radius, and opacity to make your desktop your own."},
+        {L"语言", L"Language"},
+        {L"Dock 设置", L"Dock settings"},
+        {L"行为", L"Behavior"},
+        {L"背景栏", L"Dock background"},
+        {L"图标", L"Icons"},
+        {L"气泡", L"Tooltips"},
+        {L"无法启动该 Windows 打包应用。请确认应用仍已安装；若此程序来自旧版本，可先运行应用，再从 Dock 重新固定。",
+         L"Could not activate this packaged Windows app. Check that it is still installed. Open it from Start, then pin it to the Dock again if needed."},
+        {L"快捷方式", L"Shortcut"},
+        {L"图标外观", L"Icon appearance"},
+        {L"自动隐藏/覆盖", L"Auto-hide/overlay"},
+        {L"自定义背景渐变", L"Custom background gradient"},
+        {L"启用圆角底板", L"Enable rounded icon plate"},
+        {L"自定义底板透明度", L"Custom plate opacity"},
+        {L"底板透明度", L"Plate opacity"},
+        {L"自定义第二颜色（渐变）", L"Custom second color (gradient)"},
+        {L"自定义描边颜色", L"Custom stroke color"},
+        {L"自定义描边透明度", L"Custom stroke opacity"},
+        {L"浏览...", L"Browse..."},
+        {L"恢复默认值", L"Restore defaults"},
+        {L"自动隐藏/覆盖模式（不占用停靠边空间）", L"Auto-hide/overlay (does not reserve dock-edge space)"},
+        {L"添加应用…", L"Add Application..."},
+        {L"  · 主显示器", L"  · Primary"},
+        {L"通用", L"General"},
+        {L"自动隐藏", L"Auto-hide"},
+        {L"不占用停靠边的屏幕空间", L"Doesn't reserve space along the docked edge"},
+        {L"动画时长", L"Animation duration"},
+        {L"外观", L"Appearance"},
+        {L"圆角", L"Corner radius"},
+        {L"颜色", L"Color"},
+        {L"关闭渐变时，背景栏使用单一颜色。", L"With the gradient off, the dock background uses a single color."},
+        {L"背景颜色", L"Background color"},
+        {L"渐变", L"Gradient"},
+        {L"渐变底部颜色", L"Gradient bottom color"},
+        {L"渐变关闭", L"Gradient off"},
+        {L"底板", L"Icon plate"},
+        {L"这些是全部图标的默认值；可在图标右键菜单的“图标配置…”中单独调整。", L"Defaults for every icon. Fine-tune a single icon with \u201CIcon settings...\u201D in its context menu."},
+        {L"图标比例", L"Icon scale"},
+        {L"内描边", L"Inner stroke"},
+        {L"粗细", L"Width"},
+        {L"比例", L"Scale"},
+        {L"作者", L"Authors"},
+        {L"联系邮箱", L"Contact"},
+        {L"轻量、可自定义的 Windows 桌面停靠栏", L"A lightweight, customizable dock for Windows"},
+        {L"LightDock 让常用应用触手可及。停靠栏可以放在屏幕的上、下、左、右侧，"
+         L"支持自动隐藏、展开动画和图标悬停放大；图标大小、间距、背景渐变、"
+         L"圆角和透明度都可以按你的喜好调整。",
+         L"LightDock keeps your favorite apps within easy reach. Place it along any screen edge, with auto-hide, reveal animation and hover magnification. Icon size, spacing, background gradient, corner radius and opacity can all be tuned to taste."},
+        {L"应用", L"Application"},
+        {L"自定义透明度", L"Custom opacity"},
+        {L"透明度", L"Opacity"},
+        {L"描边颜色", L"Stroke color"},
+        {L"（自动）", L" (auto)"},
+        {L"（默认）", L" (default)"},
+        {L"无法打开应用", L"Couldn't open the app"},
+        {L"移出 Dock", L"Remove from Dock"},
+        {L"移除", L"Remove"},
+        {L"好", L"OK"},
+        {L"搜索引擎", L"Search engine"},
+        {L"聚焦搜索设置…", L"Spotlight settings…"},
+        {L"搜索结果", L"Search results"},
+        {L"聚焦搜索", L"Spotlight"},
+        {L"网页搜索", L"Web search"},
+        {L"百度", L"Baidu"},
+        {L"联网建议", L"Online suggestions"},
+        {L"复制完整路径", L"Copy full path"},
+        {L"开启联网建议后，输入停顿时会将关键词发送给所选引擎。关闭后仅在打开网页搜索时发送。",
+         L"Online suggestions send your query to the selected engine after you pause typing. Otherwise, it is sent only when you open a web search."},
+        {L"本机结果", L"Local results"},
+        {L"搜索隐私", L"Search privacy"},
+        {L"排除位置", L"Excluded locations"},
+        {L"文件夹或磁盘", L"Folder or drive"},
+        {L"添加…", L"Add…"},
+        {L"选择文件夹或磁盘", L"Choose a folder or drive"},
+        {L"拖入文件夹或磁盘", L"Drop folders or drives here"},
+        {L"整个磁盘", L"Entire drive"},
+        {L"拖入文件夹或磁盘即可排除整个目录。保存后在后台更新索引，移除条目可恢复搜索。",
+         L"Drop folders or drives to exclude them and their contents. Save to update the index. Remove an entry to search it again."},
+        {L"隐藏项目、系统属性项目及其他用户目录始终跳过。排除位置仅影响本机文件搜索。",
+         L"Hidden items, system items and other user profiles are always skipped. Exclusions only apply to local file search."},
+        {L"搜索应用", L"Search apps"},
+        {L"搜索应用、文件和文件夹", L"Search apps, files and folders"},
+        {L"正在搜索…", L"Searching…"},
+        {L"正在建立文件索引，结果会自动更新", L"Indexing files. Results will update automatically."},
+        {L"没有找到匹配项", L"No matches found"},
+        {L"文件", L"File"},
+        {L"PDF 文稿", L"PDF Documents"},
+        {L"文稿", L"Documents"},
+        {L"图像", L"Images"},
+        {L"影音", L"Media"},
+        {L"压缩包", L"Archives"},
+        {L"其他文件", L"Other Files"},
+        {L"所有应用", L"All apps"},
+        {L"没有找到应用", L"No matching apps"},
+        {L"打开系统开始菜单", L"Windows Start menu"},
+        {L"以管理员身份运行", L"Run as administrator"},
+        {L"锁定", L"Lock"},
+        {L"注销", L"Sign out"},
+        {L"重启", L"Restart"},
+        {L"关机", L"Shut down"},
+        {L"置顶", L"Pinned"},
+        {L"取消置顶", L"Unpin"},
+        {L"把应用拖到这里，或点击图标右上角的图钉来置顶", L"Drag apps here, or click the pin on an app's icon"},
+        {L"未分组", L"Ungrouped"},
+        {L"已隐藏", L"Hidden"},
+        {L"隐藏", L"Hide"},
+        {L"取消隐藏", L"Unhide"},
+        {L"设置", L"Settings"},
+        {L"电源", L"Power"},
+        {L"内置 Dock 应用", L"Built-in Dock app"},
+        {L"时钟显示", L"Clock display"},
+        {L"显示样式", L"Display style"},
+        {L"数字显示", L"Digital"},
+        {L"双格数字", L"Wide digital"},
+        {L"数字时钟配色", L"Digital clock colors"},
+        {L"底色", L"Background color"},
+        {L"底部光晕", L"Bottom glow"},
+        {L"外边框", L"Outer border"},
+        {L"分隔线", L"Divider"},
+        {L"小时数字", L"Hour digits"},
+        {L"分钟数字", L"Minute digits"},
+        {L"表盘底板", L"Clock face plate"},
+        {L"配色模式", L"Color mode"},
+        {L"自动变色", L"Auto by time"},
+        {L"固定配色", L"Fixed palette"},
+        {L"透明度", L"Opacity"},
+        {L"底板透明度", L"Plate opacity"},
+        {L"边框透明度", L"Border opacity"},
+        {L"时段配色", L"Time-of-day palettes"},
+        {L"展开", L"Expand"},
+        {L"收起", L"Collapse"},
+        {L"早晨 (06:30)", L"Morning (06:30)"},
+        {L"上午 (09:30)", L"Forenoon (09:30)"},
+        {L"中午 (12:00)", L"Noon (12:00)"},
+        {L"下午 (15:30)", L"Afternoon (15:30)"},
+        {L"傍晚 (18:30)", L"Evening (18:30)"},
+        {L"午夜 (00:00)", L"Midnight (00:00)"},
+        {L"顶部颜色 (0%)", L"Top color (0%)"},
+        {L"启用中间色 (50%)", L"Use middle stop (50%)"},
+        {L"中间色 (50%)", L"Middle color (50%)"},
+        {L"底部颜色 (100%)", L"Bottom color (100%)"},
+        {L"文字颜色", L"Text color"},
+        {L"边框颜色", L"Border color"},
+        {L"表盘显示", L"Analog watch face"},
+        {L"使用默认图标", L"Default built-in icon"},
+        {L"合集", L"Collection"},
+        {L"合集设置", L"Collection settings"},
+        {L"边框", L"Border"},
+        {L"缺省方块", L"Empty tiles"},
+        {L"菜单", L"Menu"},
+        {L"自定义菜单背景色", L"Custom menu background"},
+        {L"菜单背景色", L"Menu background"},
+        {L"跟随图标底板", L"Use icon background"},
+        {L"添加合集", L"Add collection"},
+        {L"新建自定义合集", L"New custom collection"},
+        {L"下载", L"Downloads"},
+        {L"最近下载", L"Recent downloads"},
+        {L"下载图标", L"Downloads icon"},
+        {L"系统图标", L"System icon"},
+        {L"最新文件", L"Latest file"},
+        {L"文件堆栈", L"File stack"},
+        {L"添加下载文件夹…", L"Add download folder…"},
+        {L"移除下载来源", L"Remove download source"},
+        {L"添加文件夹合集…", L"Add folder collection..."},
+        {L"新建合集", L"New Collection"},
+        {L"打开菜单", L"Open menu"},
+        {L"在资源管理器中打开", L"Open in Explorer"},
+        {L"刷新预览", L"Refresh preview"},
+        {L"添加文件…", L"Add files..."},
+        {L"添加文件夹…", L"Add folder..."},
+        {L"移除条目", L"Remove entry"},
+        {L"文件夹为空", L"Folder is empty"},
+        {L"合集为空（可拖入文件或图标）", L"Collection is empty (drag files or Dock icons here)"},
+        {L"更多项目", L"More items"},
+        {L"查看更多", L"View more"},
+        {L"选择文件夹", L"Select folder"},
+        {L"添加到合集", L"Add to collection"},
+        {L"文件夹", L"Folder"},
+        {L"类型", L"Type"},
+        {L"自定义合集（支持拖入不同来源项目）", L"Custom collection (accepts dragged files or apps)"},
+        {L"已收录条目", L"Items"},
+        {L" 项", L" items"},
+        {L"添加合集…", L"Add collection..."},
+        {L"编辑合集…", L"Edit collection..."},
+        {L"文件夹合集（未选择目录）", L"Folder collection (no directory chosen)"},
+        {L"自定义合集 · ", L"Custom collection · "},
+        {L"合集类型", L"Collection type"},
+        {L"自定义合集（多来源汇总）", L"Custom collection (items from anywhere)"},
+        {L"文件夹合集（自动同步目录）", L"Folder collection (mirrors folder)"},
+        {L"绑定文件夹", L"Linked folder"},
+        {L"添加条目", L"Add items"},
+        {L"提示：也可以直接把文件、快捷方式或文件夹拖入此窗口", L"Tip: You can also drag files, shortcuts, or folders into this window"},
+        {L"从文件添加", L"Add from files"},
+        {L"从文件夹添加", L"Add from folder"},
+        {L"合集内容", L"Collection items"},
+        {L"暂无条目：点击上方按钮或直接把文件拖入此窗口", L"No items yet: click a button above or drag files here"},
+        {L"清空列表", L"Clear list"},
+        {L"创建合集", L"Create collection"},
+        {L"请选择有效文件夹", L"Select a valid folder"},
+        {L"文件夹合集需要指定一个存在的本地目录。", L"A folder collection requires an existing local directory."},
+        {L"自定义合集（多来源手动添加）", L"Custom collection (add items manually)"},
+        {L"监控文件夹（自动同步目录变化）", L"Monitored folder (auto-sync directory)"},
+        {L"监控文件夹", L"Monitored folder"},
+        {L"自定义合集支持修改每项的名称与图标；如需自动同步整个目录，请在上方选择“监控文件夹”", L"Edit each item's name and icon below, or switch type above to monitor an entire folder"},
+        {L"添加文件", L"Add files"},
+        {L"暂无目录：可选择或拖入文件夹到这里", L"No folder linked: browse or drop a folder here"},
+        {L"暂无条目：可拖入文件到这里", L"No items yet: drag and drop files here"},
+        {L"此模式自动监控整个文件夹内容并实时同步，不是批量导入", L"Automatically mirrors the folder contents in real time (not a batch import)"},
+        {L"支持程序、快捷方式、网址或文件，或点击上方「添加文件…」", L"Drop apps, shortcuts, URLs, or files, or click \"Add files...\" above"},
+        {L"拖入其他文件夹可切换监控目录", L"Drop another folder here to switch directory"},
+        {L"可继续拖入文件到这里添加", L"Drop more files here to add"},
+        {L"编辑", L"Edit"},
+        {L"编辑条目", L"Edit item"},
+        {L"编辑合集条目", L"Edit collection item"},
+        {L"当前图标", L"Current icon"},
+        {L"默认图标", L"Default icon"},
+        {L"条目设置", L"Item settings"},
+        {L"图标", L"Icon"},
+        {L"恢复默认图标", L"Reset icon"},
+        {L"确定", L"OK"},
+        {L"图标库", L"Icon Library"},
+        {L"自定义图标", L"Custom icons"},
+        {L"内置 Emoji 图标", L"Built-in Emoji icons"},
+        {L"添加图片 / ICO", L"Add image / ICO"},
+        {L"图标库目录", L"Library folder"},
+        {L"打开文件夹", L"Open folder"},
+        {L"暂无自定义图标", L"No custom icons yet"},
+        {L"点击上方「添加文件…」或直接将图片、ICO 拖入此处", L"Click \"Add files...\" above or drop image / ICO files here"},
+        {L"暂无 Emoji 图标", L"No Emoji icons"},
+        {L"打开图标库", L"Open library"},
+        {L"支持 PNG、ICO、JPG、BMP、WebP，可直接拖入添加；悬停图标右上角可删除。", L"Supports PNG, ICO, JPG, BMP, WebP. Drop to add; hover top-right to remove."},
+        {L"在任意应用、内置图标或合集条目的图标设置中，均可从图标库直接选用。", L"Available when picking an icon for any app, built-in item, or collection entry."},
+        {L"内置图标库", L"Icon library"},
+        {L"选择图标…", L"Choose icon..."},
+        {L"更改图标", L"Change icon"},
+        {L"从图标库选择", L"Choose from Icon Library"},
+        {L"Emoji 图标", L"Emoji"},
+        {L"点击选择 Emoji（双击立即应用）", L"Click an Emoji to select (double-click to apply)"},
+        {L"搜集的图片与 ICO", L"Collected images & ICO files"},
+        {L"使用所选图标", L"Use Selected"},
+        {L"图标库：", L"Library: "},
+        {L"添加图标到图标库", L"Add icons to library"},
+    };
+
+    for (const Translation& entry : translations)
+    {
+        if (wcscmp(chinese, entry.zh) == 0)
+        {
+            return entry.en;
+        }
+    }
+    return chinese;
+}
+
+UINT App::RunMenu(const std::vector<ui::MenuItem>& items, POINT anchor,
+                  ui::MenuOptions options)
+{
+    // Keep the dock's frame clock running while the menu owns the message
+    // loop, so hover/launch animations finish smoothly underneath it.
+    auto lastFrame = std::chrono::steady_clock::now();
+    options.idle = [this, &lastFrame]()
+    {
+        const auto now = std::chrono::steady_clock::now();
+        const double dt = std::min(
+            std::chrono::duration<double>(now - lastFrame).count(), 0.05);
+        lastFrame = now;
+        if (animating_ || needsRender_)
+        {
+            needsRender_ = false;
+            Tick(dt);
+        }
+    };
+
+    SetForegroundWindow(window_.Handle());
+    return ui::TrackMenu(window_.Handle(), items, anchor, options);
+}
+
+void App::ShowContextMenu(int index, float x, float y)
+{
+    using ui::MenuItem;
+    std::vector<MenuItem> menu;
+    menuRunningCandidates_.clear();
+
+    if (index >= 0)
+    {
+        const DockItem& item = *items_[static_cast<size_t>(index)];
+
+        if (item.kind == DockItemKind::Pinned)
+        {
+            menu.push_back(MenuItem::Command(
+                kMenuOpen, UiText(item.running ? L"打开新窗口" : L"打开")));
+            menu.push_back(MenuItem::Separator());
+            menu.push_back(MenuItem::Command(kMenuOpenFolder,
+                                             UiText(L"打开所在文件夹")));
+            menu.push_back(MenuItem::Command(kMenuEdit, UiText(L"图标配置…")));
+            menu.push_back(MenuItem::Separator());
+            menu.push_back(MenuItem::Command(kMenuRemove,
+                                             UiText(L"从 Dock 移除")));
+            if (item.running)
+            {
+                menu.push_back(MenuItem::Separator());
+                menu.push_back(MenuItem::Command(kMenuQuitApp,
+                                                 UiText(L"退出应用")));
+            }
+        }
+        else if (item.kind == DockItemKind::RunningTransient)
+        {
+            menu.push_back(MenuItem::Command(kMenuOpen, UiText(L"打开新窗口")));
+            menu.push_back(MenuItem::Separator());
+            menu.push_back(MenuItem::Command(kMenuOpenFolder,
+                                             UiText(L"打开所在文件夹")));
+            menu.push_back(MenuItem::Command(kMenuPinRunning,
+                                             UiText(L"固定到 Dock")));
+            menu.push_back(MenuItem::Separator());
+            menu.push_back(MenuItem::Command(kMenuQuitApp,
+                                             UiText(L"退出应用")));
+        }
+        else if (item.kind == DockItemKind::Collection)
+        {
+            menu.push_back(MenuItem::Command(
+                kMenuOpen, UiText(L"打开菜单")));
+            if (item.collectionIsFolder)
+            {
+                menu.push_back(MenuItem::Command(
+                    kMenuCollectionOpenFolder, UiText(L"在资源管理器中打开")));
+                menu.push_back(MenuItem::Command(
+                    kMenuCollectionRefresh, UiText(L"刷新预览")));
+            }
+            menu.push_back(MenuItem::Separator());
+            menu.push_back(MenuItem::Command(
+                kMenuEditCollection, UiText(L"编辑合集…")));
+            menu.push_back(MenuItem::Command(kMenuEdit, UiText(L"图标配置…")));
+            menu.push_back(MenuItem::Separator());
+            menu.push_back(MenuItem::Command(
+                kMenuRemove, UiText(L"从 Dock 移除")));
+        }
+        else if (item.IsDownloads())
+        {
+            menu.push_back(MenuItem::Command(kMenuOpen, UiText(L"最近下载")));
+            menu.push_back(MenuItem::Separator());
+            menu.push_back(MenuItem::Command(kMenuDownloadsSettings, UiText(L"下载图标设置…")));
+            menu.push_back(MenuItem::Separator());
+            menu.push_back(MenuItem::Command(kMenuRemove, UiText(L"从 Dock 移除")));
+        }
+        else if (item.kind == DockItemKind::TrashWidget)
+        {
+            menu.push_back(MenuItem::Command(
+                kMenuEmptyTrash, UiText(L"清空回收站"),
+                trashItemCount_ > 0));
+            menu.push_back(MenuItem::Command(
+                kMenuTrashProperties, UiText(L"回收站属性…")));
+            menu.push_back(MenuItem::Separator());
+            menu.push_back(MenuItem::Command(kMenuEdit, UiText(L"图标配置…")));
+            menu.push_back(MenuItem::Separator());
+            menu.push_back(MenuItem::Command(
+                kMenuRemove, UiText(L"从 Dock 移除")));
+        }
+        else if (item.kind == DockItemKind::SystemTray)
+        {
+            menu.push_back(MenuItem::Command(
+                kMenuOpen,
+                UiText(trayPeekActive_ ? L"隐藏系统托盘" : L"呼出系统托盘")));
+            menu.push_back(MenuItem::Command(
+                kMenuTrayQuickSettings,
+                UiText(L"快捷设置（网络/音量/蓝牙）")));
+            menu.push_back(MenuItem::Command(
+                kMenuTrayNotifications, UiText(L"通知中心")));
+            menu.push_back(MenuItem::Separator());
+            menu.push_back(MenuItem::Command(
+                kMenuTraySettings, UiText(L"系统托盘设置…")));
+            menu.push_back(MenuItem::Separator());
+            menu.push_back(MenuItem::Command(kMenuEdit, UiText(L"图标配置…")));
+            menu.push_back(MenuItem::Separator());
+            menu.push_back(MenuItem::Command(
+                kMenuRemove, UiText(L"从 Dock 移除")));
+        }
+        else
+        {
+            if (item.kind == DockItemKind::StartButton)
+            {
+                menu.push_back(MenuItem::Command(
+                    kMenuComputerManagement, UiText(L"计算机管理")));
+                menu.push_back(MenuItem::Command(kMenuTerminal, UiText(L"终端")));
+                menu.push_back(MenuItem::Command(
+                    kMenuTerminalAdmin, UiText(L"终端（管理员）")));
+                menu.push_back(MenuItem::Command(
+                    kMenuTaskManager, UiText(L"任务管理器")));
+                menu.push_back(MenuItem::Command(kMenuRun, UiText(L"运行")));
+                menu.push_back(MenuItem::Command(kMenuDesktop, UiText(L"桌面")));
+                menu.push_back(MenuItem::Separator());
+            }
+            menu.push_back(MenuItem::Command(kMenuOpen, UiText(L"打开")));
+            if (item.kind == DockItemKind::SearchButton)
+            {
+                std::vector<MenuItem> engines;
+                for (int i = 0; i < web::kEngines; ++i)
+                    engines.push_back(MenuItem::Command(kMenuGoogle + i,
+                        UiText(web::Name(i)), true, config_.search.engine == i));
+                menu.push_back(MenuItem::Submenu(UiText(L"搜索引擎"), std::move(engines)));
+                menu.push_back(MenuItem::Command(kMenuSpotlight, UiText(L"聚焦搜索设置…")));
+                menu.push_back(MenuItem::Separator());
+            }
+            menu.push_back(MenuItem::Command(kMenuEdit, UiText(L"图标配置…")));
+            menu.push_back(MenuItem::Separator());
+            menu.push_back(MenuItem::Command(kMenuRemove,
+                                             UiText(L"从 Dock 移除")));
+        }
+    }
+    else
+    {
+        menu.push_back(MenuItem::Command(kMenuAdd, UiText(L"添加应用…")));
+
+        std::vector<MenuItem> running;
+        menuRunningCandidates_ = FindRunningTaskbarApplications();
+        for (size_t i = 0; i < menuRunningCandidates_.size(); ++i)
+        {
+            const std::wstring& path = menuRunningCandidates_[i];
+            AppInfo info = icons_.Inspect(path, 32);
+            std::wstring label = info.name.empty()
+                ? GetShellDisplayName(path) : info.name;
+            if (label.empty())
+            {
+                label = path;
+            }
+            MenuItem entry = MenuItem::Command(
+                kMenuAddRunningBase + static_cast<UINT>(i), label);
+            entry.icon = AsBitmapSource(info.icon.Get());
+            running.push_back(std::move(entry));
+        }
+        if (running.empty())
+        {
+            running.push_back(MenuItem::Command(
+                kMenuAddRunningBase, UiText(L"没有可添加的运行应用"), false));
+        }
+        menu.push_back(MenuItem::Submenu(UiText(L"添加正在运行的应用"),
+                                         std::move(running)));
+
+        std::vector<MenuItem> dockApps;
+        auto addBuiltInMenu = [&](UINT cmdId, const wchar_t* label,
+                                  DockItemKind kind, SystemDockGlyph glyph)
+        {
+            MenuItem entry = MenuItem::Command(
+                cmdId, UiText(label), true, HasBuiltInDockItem(kind));
+            ComPtr<IWICBitmap> bmp = CreateSystemDockGlyph(
+                icons_.Factory(), glyph);
+            entry.icon = AsBitmapSource(bmp.Get());
+            dockApps.push_back(std::move(entry));
+        };
+        addBuiltInMenu(kMenuToggleDockStart, L"开始（Win 图标）",
+                       DockItemKind::StartButton, SystemDockGlyph::Start);
+        addBuiltInMenu(kMenuToggleDockSearch, L"搜索",
+                       DockItemKind::SearchButton, SystemDockGlyph::Search);
+        addBuiltInMenu(kMenuToggleDockClock, L"数字时钟",
+                       DockItemKind::ClockWidget, SystemDockGlyph::Clock);
+        addBuiltInMenu(kMenuToggleDockSettings, L"系统设置",
+                       DockItemKind::SystemSettings, SystemDockGlyph::Settings);
+        {
+            auto downloads = MenuItem::Command(kMenuToggleDownloads, UiText(L"下载"), true,
+                HasBuiltInDockItem(DockItemKind::DownloadsWidget));
+            auto icon = icons_.LoadDownloadsIcon(48);
+            downloads.icon = AsBitmapSource(icon.Get());
+            dockApps.push_back(std::move(downloads));
+        }
+        {
+            MenuItem trashEntry = MenuItem::Command(
+                kMenuToggleDockTrash, UiText(L"回收站"), true,
+                HasBuiltInDockItem(DockItemKind::TrashWidget));
+            ComPtr<IWICBitmap> trashBmp =
+                (trashItemCount_ > 0 && trashFullIcon_)
+                ? trashFullIcon_ : trashEmptyIcon_;
+            trashEntry.icon = AsBitmapSource(trashBmp.Get());
+            dockApps.push_back(std::move(trashEntry));
+        }
+        menu.push_back(MenuItem::Submenu(UiText(L"添加Dock应用"),
+                                         std::move(dockApps)));
+
+        {
+            MenuItem addCol = MenuItem::Command(
+                kMenuAddCollection, UiText(L"添加合集…"));
+            ComPtr<IWICBitmap> colBmp = CreateSystemDockGlyph(
+                icons_.Factory(), SystemDockGlyph::Collection);
+            addCol.icon = AsBitmapSource(colBmp.Get());
+            menu.push_back(std::move(addCol));
+        }
+
+        menu.push_back(MenuItem::Separator());
+        {
+            MenuItem trayCmd = MenuItem::Command(
+                kMenuSystemTrayPeek,
+                UiText(trayPeekActive_ ? L"隐藏系统托盘" : L"系统托盘"));
+            ComPtr<IWICBitmap> trayBmp = CreateSystemDockGlyph(
+                icons_.Factory(), SystemDockGlyph::SystemTray);
+            trayCmd.icon = AsBitmapSource(trayBmp.Get());
+            menu.push_back(std::move(trayCmd));
+        }
+        menu.push_back(MenuItem::Command(kMenuSettings, UiText(L"Dock 设置…")));
+    }
+
+    menuIndex_ = index;
+
+    const RECT bounds = window_.GetBounds();
+    const D2D1_POINT_2F physical = dockTransform_.ToPhysical(x, y);
+    POINT screen{};
+    screen.x = bounds.left + static_cast<LONG>(std::lround(physical.x));
+    screen.y = bounds.top + static_cast<LONG>(std::lround(physical.y));
+
+    const UINT command = RunMenu(menu, screen);
+    if (command != 0)
+    {
+        HandleMenuCommand(command);
+    }
+    menuRunningCandidates_.clear();
+}
+
+void App::ShowTrayMenu()
+{
+    using ui::MenuItem;
+
+    // Tray menu is the "home" for global actions: dock settings, picking a
+    // display, language and quitting. Adding apps lives in the dock
+    // blank-area menu and drag & drop.
+    std::vector<MenuItem> menu;
+    menu.push_back(MenuItem::Command(kMenuSettings, UiText(L"Dock 设置…")));
+    AppendMonitorMenu(menu);
+    menu.push_back(MenuItem::Submenu(UiText(L"语言"),
+        {
+            MenuItem::Command(kMenuLanguageChinese, L"简体中文", true,
+                              !config_.settings.englishLanguage),
+            MenuItem::Command(kMenuLanguageEnglish, L"English", true,
+                              config_.settings.englishLanguage),
+        }));
+    menu.push_back(MenuItem::Separator());
+    menu.push_back(MenuItem::Command(kMenuAbout, UiText(L"关于")));
+    menu.push_back(MenuItem::Separator());
+    menu.push_back(MenuItem::Command(kMenuExit, UiText(L"退出")));
+
+    POINT cursor{};
+    GetCursorPos(&cursor);
+
+    ui::MenuOptions options;
+    options.alignRight = true;
+    options.alignBottom = true;
+    const UINT command = RunMenu(menu, cursor, options);
+    if (command != 0)
+    {
+        HandleMenuCommand(command);
+    }
+}
+
+void App::HandleMenuCommand(UINT id)
+{
+    if (id >= kMenuAddRunningBase
+        && id < kMenuCollectionRemoveEntryBase)
+    {
+        AddRunningApplication(static_cast<size_t>(id - kMenuAddRunningBase));
+        menuRunningCandidates_.clear();
+        menuIndex_ = -1;
+        return;
+    }
+
+    if (id >= kMenuCollectionRemoveEntryBase
+        && id < kMenuCollectionItemBase)
+    {
+        if (menuIndex_ >= 0)
+        {
+            RemoveEntryFromCollection(
+                static_cast<size_t>(menuIndex_),
+                static_cast<size_t>(id - kMenuCollectionRemoveEntryBase));
+        }
+        menuIndex_ = -1;
+        return;
+    }
+
+    switch (id)
+    {
+    case kMenuOpen:
+        if (menuIndex_ >= 0 && static_cast<size_t>(menuIndex_) < items_.size())
+        {
+            const size_t index = static_cast<size_t>(menuIndex_);
+            const auto& item = *items_[index];
+            // Only the explicit "Open new window" action bypasses reuse.
+            LaunchApplication(index, item.running || item.kind == DockItemKind::RunningTransient);
+        }
+
+        break;
+
+    case kMenuAddCollection:
+        ShowCreateCollectionDialog();
+        break;
+
+    case kMenuEditCollection:
+        if (menuIndex_ >= 0
+            && EditItem(static_cast<size_t>(menuIndex_), 0))
+        {
+            SaveConfiguration();
+            UpdateSurfaceAndGeometry();
+            WakeAnimation();
+        }
+        break;
+
+    case kMenuCollectionOpenFolder:
+        if (menuIndex_ >= 0
+            && menuIndex_ < static_cast<int>(items_.size()))
+        {
+            AppLauncher::Open(
+                items_[static_cast<size_t>(menuIndex_)]->targetPath);
+        }
+        break;
+
+    case kMenuCollectionRefresh:
+        if (menuIndex_ >= 0
+            && menuIndex_ < static_cast<int>(items_.size()))
+        {
+            RefreshCollectionPreview(
+                *items_[static_cast<size_t>(menuIndex_)], true);
+            SaveConfiguration();
+            WakeAnimation();
+        }
+        break;
+
+    case kMenuCollectionAddFiles:
+        if (menuIndex_ >= 0
+            && menuIndex_ < static_cast<int>(items_.size()))
+        {
+            const std::wstring targetId =
+                items_[static_cast<size_t>(menuIndex_)]->id;
+            const std::vector<std::wstring> files = PickCollectionFiles();
+            const int resolvedIndex = FindItemIndex(items_, targetId.c_str());
+            if (resolvedIndex >= 0 && !files.empty())
+            {
+                AddPathsToCollection(static_cast<size_t>(resolvedIndex), files);
+            }
+        }
+        break;
+
+    case kMenuCollectionAddFolderEntry:
+        if (menuIndex_ >= 0
+            && menuIndex_ < static_cast<int>(items_.size()))
+        {
+            const std::wstring targetId =
+                items_[static_cast<size_t>(menuIndex_)]->id;
+            const std::wstring folder = PickFolder(UiText(L"选择文件夹"));
+            const int resolvedIndex = FindItemIndex(items_, targetId.c_str());
+            if (resolvedIndex >= 0 && !folder.empty())
+            {
+                AddPathsToCollection(
+                    static_cast<size_t>(resolvedIndex), {folder});
+            }
+        }
+        break;
+
+    case kMenuOpenFolder:
+        if (menuIndex_ >= 0)
+        {
+            const DockItem& item =
+                *items_[static_cast<size_t>(menuIndex_)];
+            const std::wstring& path = item.resolvedPath.empty()
+                ? item.targetPath : item.resolvedPath;
+            AppLauncher::RevealInExplorer(path);
+        }
+
+        break;
+
+    case kMenuPinRunning:
+        if (menuIndex_ >= 0
+            && menuIndex_ < static_cast<int>(items_.size()))
+        {
+            const DockItem& item =
+                *items_[static_cast<size_t>(menuIndex_)];
+            if (item.kind == DockItemKind::RunningTransient)
+            {
+                const std::wstring path = item.resolvedPath.empty()
+                    ? item.targetPath : item.resolvedPath;
+                AddApplication(path, item.runtimeAppUserModelId);
+            }
+        }
+
+        break;
+
+    case kMenuToggleDockStart:
+        ToggleBuiltInDockApp(DockItemKind::StartButton);
+        break;
+
+    case kMenuComputerManagement:
+        AppLauncher::Open(SystemToolPath(L"compmgmt.msc"));
+        break;
+
+    case kMenuTerminal:
+    case kMenuTerminalAdmin:
+        OpenSystemTerminal(window_.Handle(), id == kMenuTerminalAdmin);
+        break;
+
+    case kMenuTaskManager:
+        AppLauncher::Open(SystemToolPath(L"Taskmgr.exe"));
+        break;
+
+    case kMenuRun:
+        SendWinKeyCombo('R');
+        break;
+
+    case kMenuDesktop:
+        SendWinKeyCombo('D');
+        break;
+
+    case kMenuToggleDockSearch:
+        ToggleBuiltInDockApp(DockItemKind::SearchButton);
+        break;
+
+    case kMenuToggleDockClock:
+        ToggleBuiltInDockApp(DockItemKind::ClockWidget);
+        break;
+
+    case kMenuToggleDownloads:
+        ToggleBuiltInDockApp(DockItemKind::DownloadsWidget);
+        previewFolders_.clear();
+        RefreshDownloadStack();
+        break;
+    case kMenuDownloadsSettings:
+        ShowDownloadsSettings();
+        break;
+
+    case kMenuToggleDockTrash:
+        ToggleBuiltInDockApp(DockItemKind::TrashWidget);
+        break;
+
+    case kMenuToggleDockSettings:
+        ToggleBuiltInDockApp(DockItemKind::SystemSettings);
+        break;
+
+    case kMenuSystemTrayPeek:
+        ToggleSystemTrayPeek();
+        break;
+
+    case kMenuTrayQuickSettings:
+        SendWinKeyCombo('A');
+        break;
+
+    case kMenuTrayNotifications:
+        SendWinKeyCombo('N');
+        break;
+
+    case kMenuTraySettings:
+        ShellExecuteW(nullptr, L"open", L"ms-settings:taskbar",
+                      nullptr, nullptr, SW_SHOWNORMAL);
+        break;
+
+    case kMenuEmptyTrash:
+        EmptyTrash();
+        break;
+
+    case kMenuTrashStorage:
+        ShellExecuteW(nullptr, L"open", L"ms-settings:storagesense",
+                      nullptr, nullptr, SW_SHOWNORMAL);
+        break;
+
+    case kMenuTrashProperties:
+        OpenTrashProperties();
+        break;
+
+    case kMenuRemove:
+        if (menuIndex_ >= 0)
+        {
+            RemoveApplication(static_cast<size_t>(menuIndex_));
+        }
+
+        break;
+
+    case kMenuQuitApp:
+        if (menuIndex_ >= 0)
+        {
+            QuitApplication(static_cast<size_t>(menuIndex_));
+        }
+
+        break;
+
+    case kMenuEdit:
+        if (menuIndex_ >= 0)
+        {
+            const int page = items_[static_cast<size_t>(menuIndex_)]->kind
+                    == DockItemKind::Collection
+                ? 1 : 0;
+            if (EditItem(static_cast<size_t>(menuIndex_), page))
+            {
+                SaveConfiguration();
+                UpdateSurfaceAndGeometry();
+                WakeAnimation();
+            }
+        }
+
+        break;
+
+    case kMenuSpotlight:
+        ShowSearchSettings();
+        break;
+    case kMenuGoogle:
+    case kMenuBing:
+    case kMenuBaidu:
+        config_.search.engine = static_cast<int>(id - kMenuGoogle);
+        launcher_.ConfigureSearch(config_.search);
+        SaveConfiguration();
+        break;
+
+    case kMenuSettings:
+        if (ShowSettings())
+        {
+            ApplySettings();
+        }
+
+        break;
+
+    case kMenuLanguageChinese:
+    case kMenuLanguageEnglish:
+        config_.settings.englishLanguage = id == kMenuLanguageEnglish;
+        for (auto& item : items_)
+        {
+            if (item->kind == DockItemKind::StartButton)
+            {
+                item->name = UiText(L"开始");
+            }
+            else if (item->kind == DockItemKind::SearchButton)
+            {
+                item->name = UiText(L"搜索");
+            }
+        }
+        clockDay_ = -1;
+        RefreshClock();
+        RefreshTrash(true);
+        SaveConfiguration();
+        needsRender_ = true;
+        break;
+
+    case kMenuAbout:
+        // "About" is the last page of the settings window.
+        if (ShowSettings(kSettingsAboutPage))
+        {
+            ApplySettings();
+        }
+
+        break;
+
+    case kMenuAdd:
+    {
+        const std::vector<std::wstring> paths = PickApplicationFiles();
+        for (const std::wstring& path : paths)
+        {
+            AddApplication(path);
+        }
+
+        break;
+    }
+
+    case kMenuExit:
+        if (window_.Handle())
+        {
+            PostMessageW(window_.Handle(), WM_CLOSE, 0, 0);
+        }
+
+        break;
+
+    default:
+        if (id >= kMenuMonitorBase)
+        {
+            SelectMonitor(static_cast<int>(id - kMenuMonitorBase));
+        }
+
+        break;
+    }
+
+    menuIndex_ = -1;
+}
+
+
+std::wstring App::PickFile(const wchar_t* title,
+                            const COMDLG_FILTERSPEC* filters,
+                            UINT filterCount)
+{
+    const std::vector<std::wstring> paths =
+        PickFiles(title, filters, filterCount, false);
+    return paths.empty() ? std::wstring() : paths.front();
+}
+
+std::vector<std::wstring> App::PickFiles(
+    const wchar_t* title, const COMDLG_FILTERSPEC* filters,
+    UINT filterCount, bool allowMultiSelect,
+    const std::wstring& initialDir)
+{
+    std::vector<std::wstring> paths;
+    ComPtr<IFileOpenDialog> dialog;
+
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_ALL,
+                                IID_PPV_ARGS(dialog.AddressOf()))))
+    {
+        return paths;
+    }
+
+    DWORD options = 0;
+    if (SUCCEEDED(dialog->GetOptions(&options)))
+    {
+        dialog->SetOptions(options
+                           | FOS_FORCEFILESYSTEM
+                           | FOS_FILEMUSTEXIST
+                           | FOS_PATHMUSTEXIST
+                           | FOS_NOCHANGEDIR
+                           | FOS_DONTADDTORECENT
+                           | (allowMultiSelect
+                                  ? static_cast<DWORD>(FOS_ALLOWMULTISELECT)
+                                  : 0u));
+    }
+
+    dialog->SetFileTypes(filterCount, filters);
+    dialog->SetFileTypeIndex(1);
+    dialog->SetTitle(title);
+
+    if (!initialDir.empty())
+    {
+        EnsureDirectoryExists(initialDir);
+        ComPtr<IShellItem> folderItem;
+        if (SUCCEEDED(SHCreateItemFromParsingName(
+                initialDir.c_str(), nullptr,
+                IID_PPV_ARGS(folderItem.AddressOf())))
+            && folderItem)
+        {
+            dialog->SetFolder(folderItem.Get());
+        }
+    }
+
+    if (FAILED(dialog->Show(ActiveDialogOwner(window_.Handle()))))
+    {
+        return paths;
+    }
+
+    ComPtr<IShellItemArray> results;
+    if (FAILED(dialog->GetResults(results.AddressOf())))
+    {
+        return paths;
+    }
+
+    DWORD count = 0;
+    if (FAILED(results->GetCount(&count)))
+    {
+        return paths;
+    }
+
+    paths.reserve(count);
+    for (DWORD i = 0; i < count; ++i)
+    {
+        ComPtr<IShellItem> result;
+        if (FAILED(results->GetItemAt(i, result.AddressOf())))
+        {
+            continue;
+        }
+
+        wchar_t* path = nullptr;
+        if (FAILED(result->GetDisplayName(SIGDN_FILESYSPATH, &path)) || !path)
+        {
+            continue;
+        }
+
+        paths.emplace_back(path);
+        CoTaskMemFree(path);
+    }
+
+    return paths;
+}
+
+std::vector<std::wstring> App::PickApplicationFiles()
+{
+    const COMDLG_FILTERSPEC filters[] =
+    {
+        {L"应用程序 (*.exe; *.lnk)", L"*.exe;*.lnk"},
+        {L"所有文件 (*.*)", L"*.*"},
+    };
+
+    return PickFiles(L"添加应用到 LightDock", filters,
+                     ARRAYSIZE(filters), true);
+}
+
+std::wstring App::PickFolder(const wchar_t* title)
+{
+    ComPtr<IFileOpenDialog> dialog;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_ALL,
+                                IID_PPV_ARGS(dialog.AddressOf()))))
+    {
+        return {};
+    }
+
+    DWORD options = 0;
+    if (SUCCEEDED(dialog->GetOptions(&options)))
+    {
+        dialog->SetOptions(options
+                           | FOS_PICKFOLDERS
+                           | FOS_FORCEFILESYSTEM
+                           | FOS_PATHMUSTEXIST
+                           | FOS_NOCHANGEDIR
+                           | FOS_DONTADDTORECENT);
+    }
+    if (title)
+    {
+        dialog->SetTitle(title);
+    }
+    if (FAILED(dialog->Show(ActiveDialogOwner(window_.Handle()))))
+    {
+        return {};
+    }
+
+    ComPtr<IShellItem> result;
+    if (FAILED(dialog->GetResult(result.AddressOf())) || !result)
+    {
+        return {};
+    }
+
+    wchar_t* path = nullptr;
+    std::wstring folder;
+    if (SUCCEEDED(result->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path)
+    {
+        folder = path;
+        CoTaskMemFree(path);
+    }
+    return folder;
+}
+
+std::vector<std::wstring> App::PickCollectionFiles()
+{
+    const COMDLG_FILTERSPEC filters[] =
+    {
+        {L"所有文件 (*.*)", L"*.*"},
+        {L"应用与快捷方式 (*.exe; *.lnk; *.url)", L"*.exe;*.lnk;*.url"},
+    };
+
+    return PickFiles(UiText(L"添加到合集"), filters, ARRAYSIZE(filters), true);
+}
+
+
+} // namespace ld

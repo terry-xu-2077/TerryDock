@@ -173,6 +173,31 @@ DockConfig Config::Load()
 
     if (const auto* v = root.Find("clockWide"))
         config.settings.clockWide = v->AsBool(false);
+    if (const json::Value* v = root.Find("clockAutoColor"))
+    {
+        config.settings.clockAutoColor = v->AsBool(config.settings.clockAutoColor);
+    }
+    if (const json::Value* themes = root.Find("clockThemes"))
+    {
+        const auto& items = themes->Items();
+        for (size_t i = 0; i < config.settings.clockThemes.size() && i < items.size(); ++i)
+        {
+            const json::Value& t = items[i];
+            auto& dst = config.settings.clockThemes[i];
+            if (const json::Value* v = t.Find("top"))
+                dst.top = ColorRefOf(Utf8ToWide(v->AsString()), dst.top);
+            if (const json::Value* v = t.Find("useMiddle"))
+                dst.useMiddle = v->AsBool(dst.useMiddle);
+            if (const json::Value* v = t.Find("middle"))
+                dst.middle = ColorRefOf(Utf8ToWide(v->AsString()), dst.middle);
+            if (const json::Value* v = t.Find("bottom"))
+                dst.bottom = ColorRefOf(Utf8ToWide(v->AsString()), dst.bottom);
+            if (const json::Value* v = t.Find("text"))
+                dst.text = ColorRefOf(Utf8ToWide(v->AsString()), dst.text);
+            if (const json::Value* v = t.Find("border"))
+                dst.border = ColorRefOf(Utf8ToWide(v->AsString()), dst.border);
+        }
+    }
     if (const json::Value* colors = root.Find("digitalClockColors"))
     {
         for (const auto& [key, field] : kDigitalClockColorFields)
@@ -655,6 +680,20 @@ bool Config::Save(const DockConfig& config)
     root.Set("clockAnalog",
              json::Value(config.settings.clockAnalog));
     root.Set("clockWide", json::Value(config.settings.clockWide));
+    root.Set("clockAutoColor", json::Value(config.settings.clockAutoColor));
+    json::Value themes(json::Value::Type::Array);
+    for (const auto& t : config.settings.clockThemes)
+    {
+        json::Value obj(json::Value::Type::Object);
+        obj.Set("top", json::Value(WideToUtf8(HexOf(t.top))));
+        obj.Set("useMiddle", json::Value(t.useMiddle));
+        obj.Set("middle", json::Value(WideToUtf8(HexOf(t.middle))));
+        obj.Set("bottom", json::Value(WideToUtf8(HexOf(t.bottom))));
+        obj.Set("text", json::Value(WideToUtf8(HexOf(t.text))));
+        obj.Set("border", json::Value(WideToUtf8(HexOf(t.border))));
+        themes.PushBack(std::move(obj));
+    }
+    root.Set("clockThemes", std::move(themes));
     json::Value clockColors(json::Value::Type::Object);
     for (const auto& [key, field] : kDigitalClockColorFields)
     {
