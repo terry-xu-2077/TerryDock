@@ -39,6 +39,7 @@ void App::PollProcesses()
             ProcessSnapshot snapshot;
             snapshot.names = std::move(names);
             snapshot.windows = FindRunningTaskbarWindows(dock);
+            snapshot.explorerFolders = QueryOpenExplorerFolders();
             ProcessMonitor::Query(snapshot.names, snapshot.running);
             return snapshot;
         });
@@ -84,6 +85,12 @@ void App::ApplyProcessQuery()
         return;
     }
 
+    for (auto it = snapshot.explorerFolders.rbegin();
+         it != snapshot.explorerFolders.rend(); ++it)
+    {
+        RecordRecentExplorerFolder(*it);
+    }
+
     std::erase_if(snapshot.windows, [](const RunningWindowInfo& info)
     {
         DWORD pid = 0;
@@ -100,7 +107,8 @@ void App::ApplyProcessQuery()
         if (item.kind != DockItemKind::Pinned)
         {
             const bool isRunning = item.kind == DockItemKind::RunningTransient
-                || (item.kind == DockItemKind::SystemSettings
+                || ((item.kind == DockItemKind::SystemSettings
+                     || item.kind == DockItemKind::FileExplorer)
                     && !item.windows.empty());
             if (isRunning != item.running)
             {
@@ -180,7 +188,8 @@ void App::RefreshRunningApplications(const std::vector<RunningWindowInfo>& windo
     for (auto& item : items_)
     {
         if (item->kind == DockItemKind::Pinned
-            || item->kind == DockItemKind::SystemSettings)
+            || item->kind == DockItemKind::SystemSettings
+            || item->kind == DockItemKind::FileExplorer)
         {
             item->windows.clear();
             item->runtimeApplicationName.clear();
@@ -213,6 +222,19 @@ void App::RefreshRunningApplications(const std::vector<RunningWindowInfo>& windo
                     && !item->appUserModelId.empty()
                     && EqualsIgnoreCase(
                         item->appUserModelId, window.appUserModelId))
+                {
+                    return item.get();
+                }
+            }
+        }
+
+        const std::wstring procNameForBuiltIn = window.path.empty()
+            ? std::wstring() : GetFileName(window.path);
+        if (EqualsIgnoreCase(procNameForBuiltIn, L"explorer.exe"))
+        {
+            for (auto& item : items_)
+            {
+                if (item->kind == DockItemKind::FileExplorer)
                 {
                     return item.get();
                 }
@@ -476,10 +498,19 @@ void App::RefreshRunningApplications(const std::vector<RunningWindowInfo>& windo
             item->name = group.applicationName;
         }
 
+        const std::wstring exeName = GetFileName(group.path);
         const bool hostedShellApp =
-            EqualsIgnoreCase(
-                GetFileName(group.path),
-                L"ApplicationFrameHost.exe");
+            EqualsIgnoreCase(exeName, L"ApplicationFrameHost.exe");
+        const bool sharedRuntimeHost =
+            EqualsIgnoreCase(exeName, L"python.exe")
+            || EqualsIgnoreCase(exeName, L"pythonw.exe")
+            || EqualsIgnoreCase(exeName, L"java.exe")
+            || EqualsIgnoreCase(exeName, L"javaw.exe")
+            || EqualsIgnoreCase(exeName, L"javaws.exe")
+            || EqualsIgnoreCase(exeName, L"wscript.exe")
+            || EqualsIgnoreCase(exeName, L"cscript.exe")
+            || EqualsIgnoreCase(exeName, L"mshta.exe")
+            || EqualsIgnoreCase(exeName, L"electron.exe");
 
         if (hostedShellApp
             && !item->windows.empty()
@@ -514,7 +545,7 @@ void App::RefreshRunningApplications(const std::vector<RunningWindowInfo>& windo
                 }
             }
         }
-        else if (!hostedShellApp)
+        else if (sharedRuntimeHost)
         {
             // A per-window icon can identify an app hosted by a shared EXE,
             // such as a Tk window running under pythonw.exe. Only take an
@@ -554,6 +585,36 @@ void App::RefreshRunningApplications(const std::vector<RunningWindowInfo>& windo
                 }
             }
         }
+        else if (!hostedShellApp)
+        {
+            // Ordinary Win32 apps (e.g. Adobe Photoshop, Premiere, Chrome) often
+            // set a 16x16 or 32x32 WM_SETICON on their window. Always prefer
+            // the high-resolution EXE/Shell icon and only fall back to HICON.
+            if (identityChanged || !item->iconSource || item->runtimeWindowIconLoaded)
+            {
+                AppInfo refreshed = icons_.Inspect(group.path, 256);
+                if (refreshed.icon)
+                {
+                    item->iconSource = refreshed.icon;
+                    item->runtimeWindowIconLoaded = false;
+                    item->icon.Reset();
+                    item->iconBitmapScale = 0.0f;
+                    item->iconCornerFraction = -1.0f;
+                }
+                else if (!item->iconSource && !item->windows.empty())
+                {
+                    if (ComPtr<IWICBitmap> windowIcon =
+                            icons_.LoadWindowIcon(item->windowHandle, 256))
+                    {
+                        item->iconSource = std::move(windowIcon);
+                        item->runtimeWindowIconLoaded = true;
+                        item->icon.Reset();
+                        item->iconBitmapScale = 0.0f;
+                        item->iconCornerFraction = -1.0f;
+                    }
+                }
+            }
+        }
 
         contentChanged = true;
         nextTransient.push_back(std::move(item));
@@ -586,10 +647,19 @@ void App::RefreshRunningApplications(const std::vector<RunningWindowInfo>& windo
         item->processName = info.processName.empty()
             ? GetFileName(item->resolvedPath) : info.processName;
 
+        const std::wstring exeName = GetFileName(group.path);
         const bool hostedShellApp =
-            EqualsIgnoreCase(
-                GetFileName(group.path),
-                L"ApplicationFrameHost.exe");
+            EqualsIgnoreCase(exeName, L"ApplicationFrameHost.exe");
+        const bool sharedRuntimeHost =
+            EqualsIgnoreCase(exeName, L"python.exe")
+            || EqualsIgnoreCase(exeName, L"pythonw.exe")
+            || EqualsIgnoreCase(exeName, L"java.exe")
+            || EqualsIgnoreCase(exeName, L"javaw.exe")
+            || EqualsIgnoreCase(exeName, L"javaws.exe")
+            || EqualsIgnoreCase(exeName, L"wscript.exe")
+            || EqualsIgnoreCase(exeName, L"cscript.exe")
+            || EqualsIgnoreCase(exeName, L"mshta.exe")
+            || EqualsIgnoreCase(exeName, L"electron.exe");
 
         if (hostedShellApp && !group.windows.empty())
         {
@@ -610,7 +680,7 @@ void App::RefreshRunningApplications(const std::vector<RunningWindowInfo>& windo
             item->runtimeWindowIconLoaded = false;
         }
 
-        if (!hostedShellApp && !group.windows.empty())
+        if (sharedRuntimeHost && !group.windows.empty())
         {
             item->iconSource = icons_.LoadWindowIcon(
                 group.windows.front().hwnd, 256, true);
@@ -620,9 +690,17 @@ void App::RefreshRunningApplications(const std::vector<RunningWindowInfo>& windo
 
         if (!item->iconSource)
         {
-            // Inherited class icons use the high-resolution EXE resource.
+            // Ordinary Win32 apps use the high-resolution EXE resource icon.
             item->iconSource = info.icon;
             item->runtimeWindowIconLoaded = false;
+        }
+
+        if (!item->iconSource && !hostedShellApp && !group.windows.empty())
+        {
+            item->iconSource = icons_.LoadWindowIcon(
+                group.windows.front().hwnd, 256);
+            item->runtimeWindowIconLoaded =
+                static_cast<bool>(item->iconSource);
         }
 
         item->running = true;
@@ -1089,6 +1167,11 @@ std::vector<std::wstring> App::FindRunningTaskbarApplications() const
         const bool alreadyPinned = std::any_of(
             items_.begin(), items_.end(), [&](const auto& item)
             {
+                if (item->kind == DockItemKind::FileExplorer
+                    && EqualsIgnoreCase(GetFileName(window.path), L"explorer.exe"))
+                {
+                    return true;
+                }
                 return item->kind == DockItemKind::Pinned
                     && ((item->appUserModelId.empty()
                             && (item->id == id
@@ -1124,6 +1207,26 @@ std::vector<std::wstring> App::FindRunningTaskbarApplications() const
     }
 
     return filtered;
+}
+
+void App::RecordRecentExplorerFolder(const std::wstring& path)
+{
+    std::wstring normalized = NormalizeFolderPath(path);
+    if (normalized.empty())
+    {
+        return;
+    }
+
+    std::erase_if(recentExplorerFolders_, [&](const std::wstring& existing)
+    {
+        return EqualsIgnoreCase(existing, normalized);
+    });
+    recentExplorerFolders_.insert(recentExplorerFolders_.begin(),
+                                  std::move(normalized));
+    if (recentExplorerFolders_.size() > 16)
+    {
+        recentExplorerFolders_.resize(16);
+    }
 }
 
 void App::AddRunningApplication(size_t index)

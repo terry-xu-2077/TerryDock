@@ -874,27 +874,53 @@ ComPtr<IWICBitmap> IconLoader::LoadWindowIcon(
         return candidate;
     };
 
-    HICON icon = explicitIcon(ICON_BIG);
-    if (!icon)
+    auto iconPixelSize = [](HICON candidate) -> int
     {
+        if (!candidate) return 0;
+        ICONINFO ii{};
+        if (!GetIconInfo(candidate, &ii)) return 0;
+        int dim = 0;
+        BITMAP bm{};
+        if (ii.hbmColor && GetObjectW(ii.hbmColor, sizeof(bm), &bm) > 0)
+        {
+            dim = (std::max)(static_cast<int>(bm.bmWidth),
+                             static_cast<int>(std::abs(bm.bmHeight)));
+        }
+        else if (ii.hbmMask && GetObjectW(ii.hbmMask, sizeof(bm), &bm) > 0)
+        {
+            dim = (std::max)(static_cast<int>(bm.bmWidth),
+                             static_cast<int>(std::abs(bm.bmHeight) / 2));
+        }
+        if (ii.hbmColor) DeleteObject(ii.hbmColor);
+        if (ii.hbmMask) DeleteObject(ii.hbmMask);
+        return dim;
+    };
+
+    HICON icon = nullptr;
+    int bestDim = 0;
+    auto consider = [&](HICON candidate)
+    {
+        if (!candidate) return;
+        const int dim = iconPixelSize(candidate);
+        if (!icon || dim > bestDim)
+        {
+            icon = candidate;
+            bestDim = dim;
+        }
+    };
+
+    consider(explicitIcon(ICON_BIG));
 #ifdef ICON_SMALL2
-        icon = explicitIcon(ICON_SMALL2);
+    consider(explicitIcon(ICON_SMALL2));
 #endif
-    }
-    if (!icon)
+    consider(explicitIcon(ICON_SMALL));
+    if (!explicitOnly)
     {
-        icon = explicitIcon(ICON_SMALL);
-    }
-    if (!icon && !explicitOnly)
-    {
-        icon = classBig;
-    }
-    if (!icon && !explicitOnly)
-    {
-        icon = classSmall;
+        consider(classBig);
+        consider(classSmall);
     }
 
-    if (!icon)
+    if (!icon || (explicitOnly && bestDim > 0 && bestDim <= 24))
     {
         return {};
     }

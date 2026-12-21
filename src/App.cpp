@@ -487,6 +487,15 @@ std::unique_ptr<DockItem> App::CreateBuiltInDockItem(DockItemKind kind)
             icons_.Factory(), SystemDockGlyph::Settings);
         break;
 
+    case DockItemKind::FileExplorer:
+        item->id = L"__lightdock_explorer";
+        item->name = UiText(L"文件浏览器");
+        item->targetPath = WindowsExplorerPath();
+        item->resolvedPath = item->targetPath;
+        item->processName = L"explorer.exe";
+        item->iconSource = icons_.Inspect(item->targetPath, 256).icon;
+        break;
+
     case DockItemKind::ClockWidget:
     default:
         item->kind = DockItemKind::ClockWidget;
@@ -888,7 +897,8 @@ void App::LoadItems()
         if ((kind == DockItemKind::StartButton
              || kind == DockItemKind::SearchButton
              || kind == DockItemKind::SystemTray
-             || kind == DockItemKind::SystemSettings)
+             || kind == DockItemKind::SystemSettings
+             || kind == DockItemKind::FileExplorer)
             && !entry.iconFile.empty())
         {
             const std::wstring customPath = cacheDirectory + L"\\" + entry.iconFile;
@@ -934,6 +944,25 @@ void App::LoadItems()
         {
             addBuiltInFromEntry(DockItemKind::SystemSettings, entry);
             continue;
+        }
+        if (entry.id == L"__lightdock_explorer")
+        {
+            addBuiltInFromEntry(DockItemKind::FileExplorer, entry);
+            continue;
+        }
+        if (!entry.isCollection && entry.arguments.empty()
+            && !HasBuiltInDockItem(DockItemKind::FileExplorer))
+        {
+            const std::wstring exeName = !entry.processName.empty()
+                ? entry.processName
+                : GetFileName(!entry.resolvedPath.empty()
+                                  ? entry.resolvedPath : entry.targetPath);
+            if (EqualsIgnoreCase(exeName, L"explorer.exe"))
+            {
+                addBuiltInFromEntry(DockItemKind::FileExplorer, entry);
+                migratedPackagedPins = true;
+                continue;
+            }
         }
         if (entry.id == L"__lightdock_tray")
         {
@@ -1149,6 +1178,16 @@ void App::AddApplication(const std::wstring& path,
     if (info.resolvedPath.empty())
     {
         info.resolvedPath = path;
+    }
+
+    if (appUserModelId.empty()
+        && EqualsIgnoreCase(GetFileName(info.resolvedPath), L"explorer.exe"))
+    {
+        if (!HasBuiltInDockItem(DockItemKind::FileExplorer))
+        {
+            ToggleBuiltInDockApp(DockItemKind::FileExplorer);
+        }
+        return;
     }
 
     std::wstring packagedAppId;
@@ -1438,6 +1477,22 @@ void App::LaunchApplication(size_t index, bool forceNewInstance)
         return;
     }
 
+    if (item.kind == DockItemKind::FileExplorer)
+    {
+        if (!forceNewInstance && !item.windows.empty()
+            && AppLauncher::ActivateWindow(item.windows.front().hwnd))
+        {
+            return;
+        }
+        QueueShellQuery<int>([]()
+        {
+            ShellExecuteW(nullptr, L"open", L"explorer.exe",
+                          nullptr, nullptr, SW_SHOWNORMAL);
+            return 0;
+        });
+        return;
+    }
+
     if (item.kind == DockItemKind::Collection || item.IsDownloads())
     {
         OpenCollectionMenu(index);
@@ -1576,7 +1631,10 @@ void App::LaunchApplication(size_t index, bool forceNewInstance)
 
 void App::QuitApplication(size_t index)
 {
-    if (index >= items_.size() || IsBuiltInDockKind(items_[index]->kind))
+    if (index >= items_.size()
+        || (IsBuiltInDockKind(items_[index]->kind)
+            && items_[index]->kind != DockItemKind::FileExplorer
+            && items_[index]->kind != DockItemKind::SystemSettings))
     {
         return;
     }

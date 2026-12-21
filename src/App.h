@@ -116,6 +116,8 @@ private:
         kMenuRun = 40,
         kMenuDesktop = 41,
         kMenuToggleDockSettings = 42,
+        kMenuToggleDockExplorer = 43,
+        kMenuRecentFolderBase = 200,
         kMenuAddRunningBase = 1000,
         kMenuCollectionRemoveEntryBase = 20000,
         kMenuCollectionItemBase = 30000,
@@ -207,7 +209,9 @@ private:
         std::vector<RunningWindowInfo> windows;
         std::vector<std::wstring> names;
         std::vector<bool> running;
+        std::vector<std::wstring> explorerFolders;
     };
+    void RecordRecentExplorerFolder(const std::wstring& path);
     std::future<ProcessSnapshot> processQuery_;
     bool discardProcessQuery_ = false;
     void ApplyProcessQuery();
@@ -603,6 +607,8 @@ private:
     ComPtr<IWICBitmap> trashFullIcon_;
     std::vector<LibraryIconEntry> emojiLibrary_;
     std::vector<LibraryIconEntry> customIconLibrary_;
+    std::vector<std::wstring> recentExplorerFolders_;
+    std::vector<std::wstring> menuRecentFolders_;
 };
 
 } // namespace ld

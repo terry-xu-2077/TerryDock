@@ -1,5 +1,10 @@
 #include "AppInternal.h"
 
+#include <exdisp.h>
+#include <objectarray.h>
+#include <shlwapi.h>
+#include <shobjidl.h>
+
 namespace ld
 {
 
@@ -1757,6 +1762,395 @@ ClockTimeTheme EvaluateClockTheme(const std::array<ClockTimeTheme, 6>& themes,
         }
     }
     return themes[sorted.back().index];
+}
+
+std::wstring WindowsExplorerPath()
+{
+    wchar_t dir[MAX_PATH]{};
+    const UINT len = GetWindowsDirectoryW(dir, ARRAYSIZE(dir));
+    if (len == 0 || len >= ARRAYSIZE(dir))
+    {
+        return L"C:\\Windows\\explorer.exe";
+    }
+    std::wstring path(dir, len);
+    if (!path.empty() && path.back() != L'\\')
+    {
+        path.push_back(L'\\');
+    }
+    path += L"explorer.exe";
+    return path;
+}
+
+std::vector<std::wstring> QueryOpenExplorerFolders()
+{
+    std::vector<std::wstring> folders;
+    ComPtr<IShellWindows> shellWindows;
+    if (FAILED(CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_ALL,
+                                IID_PPV_ARGS(&shellWindows)))
+        || !shellWindows)
+    {
+        return folders;
+    }
+
+    long count = 0;
+    if (FAILED(shellWindows->get_Count(&count)) || count <= 0)
+    {
+        return folders;
+    }
+
+    for (long i = 0; i < count; ++i)
+    {
+        VARIANT index{};
+        index.vt = VT_I4;
+        index.lVal = i;
+
+        ComPtr<IDispatch> disp;
+        if (FAILED(shellWindows->Item(index, &disp)) || !disp)
+        {
+            continue;
+        }
+
+        ComPtr<IWebBrowserApp> browser;
+        if (FAILED(disp->QueryInterface(IID_PPV_ARGS(&browser))) || !browser)
+        {
+            continue;
+        }
+
+        BSTR url = nullptr;
+        if (FAILED(browser->get_LocationURL(&url)) || !url)
+        {
+            continue;
+        }
+
+        std::wstring urlStr(url, SysStringLen(url));
+        SysFreeString(url);
+
+        if (!StartsWithIgnoreCase(urlStr, L"file:"))
+        {
+            continue;
+        }
+
+        wchar_t pathBuf[4096]{};
+        DWORD pathLen = ARRAYSIZE(pathBuf);
+        if (SUCCEEDED(PathCreateFromUrlW(urlStr.c_str(), pathBuf, &pathLen, 0))
+            && pathBuf[0] != L'\0')
+        {
+            std::wstring normalized = NormalizeFolderPath(pathBuf);
+            if (!normalized.empty())
+            {
+                const bool exists = std::any_of(
+                    folders.begin(), folders.end(),
+                    [&](const std::wstring& existing)
+                    {
+                        return EqualsIgnoreCase(existing, normalized);
+                    });
+                if (!exists)
+                {
+                    folders.push_back(std::move(normalized));
+                }
+            }
+        }
+    }
+
+    return folders;
+}
+
+std::vector<std::wstring> EnumerateRecentFolders(
+    const std::vector<std::wstring>& trackedRecent, size_t limit)
+{
+    std::vector<std::wstring> result;
+    if (limit == 0)
+    {
+        return result;
+    }
+
+    auto isUncPath = [](const std::wstring& p) -> bool
+    {
+        return p.size() >= 2 && p[0] == L'\\' && p[1] == L'\\';
+    };
+
+    auto tryAdd = [&](std::wstring raw, bool allowUncWithoutStat)
+    {
+        if (result.size() >= limit || raw.empty())
+        {
+            return;
+        }
+        std::wstring normalized = NormalizeFolderPath(std::move(raw));
+        if (normalized.empty())
+        {
+            return;
+        }
+        if (isUncPath(normalized))
+        {
+            if (!allowUncWithoutStat)
+            {
+                return;
+            }
+        }
+        else if (!IsDirectoryPath(normalized))
+        {
+            return;
+        }
+
+        const bool dup = std::any_of(
+            result.begin(), result.end(),
+            [&](const std::wstring& existing)
+            {
+                return EqualsIgnoreCase(existing, normalized);
+            });
+        if (!dup)
+        {
+            result.push_back(std::move(normalized));
+        }
+    };
+
+    // 1. Live currently open File Explorer windows.
+    for (std::wstring& path : QueryOpenExplorerFolders())
+    {
+        tryAdd(std::move(path), true);
+        if (result.size() >= limit) return result;
+    }
+
+    // 2. Recently observed/opened Explorer folders from this session.
+    for (const std::wstring& path : trackedRecent)
+    {
+        tryAdd(path, true);
+        if (result.size() >= limit) return result;
+    }
+
+    // 3. Windows Recent Items folder (*.lnk sorted by last write time desc).
+    PWSTR recentDirRaw = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Recent, 0, nullptr, &recentDirRaw))
+        && recentDirRaw)
+    {
+        std::wstring recentDir = NormalizeFolderPath(recentDirRaw);
+        CoTaskMemFree(recentDirRaw);
+
+        struct RecentLnk
+        {
+            std::wstring filePath;
+            ULONGLONG writeTime = 0;
+        };
+        std::vector<RecentLnk> links;
+
+        std::wstring pattern = recentDir;
+        if (!pattern.empty() && pattern.back() != L'\\')
+        {
+            pattern.push_back(L'\\');
+        }
+        pattern += L"*.lnk";
+
+        WIN32_FIND_DATAW fd{};
+        HANDLE find = FindFirstFileW(pattern.c_str(), &fd);
+        if (find != INVALID_HANDLE_VALUE)
+        {
+            do
+            {
+                if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
+                {
+                    continue;
+                }
+                ULARGE_INTEGER uli{};
+                uli.LowPart = fd.ftLastWriteTime.dwLowDateTime;
+                uli.HighPart = fd.ftLastWriteTime.dwHighDateTime;
+                std::wstring full = recentDir;
+                if (!full.empty() && full.back() != L'\\')
+                {
+                    full.push_back(L'\\');
+                }
+                full += fd.cFileName;
+                links.push_back({std::move(full), uli.QuadPart});
+            }
+            while (FindNextFileW(find, &fd));
+            FindClose(find);
+        }
+
+        std::sort(links.begin(), links.end(),
+                  [](const RecentLnk& a, const RecentLnk& b)
+                  {
+                      return a.writeTime > b.writeTime;
+                  });
+
+        ComPtr<IShellLinkW> shellLink;
+        ComPtr<IPersistFile> persistFile;
+        if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr,
+                                       CLSCTX_INPROC_SERVER,
+                                       IID_PPV_ARGS(&shellLink)))
+            && shellLink
+            && SUCCEEDED(shellLink->QueryInterface(IID_PPV_ARGS(&persistFile)))
+            && persistFile)
+        {
+            const size_t maxScan = std::min<size_t>(links.size(), 60);
+            for (size_t i = 0; i < maxScan && result.size() < limit; ++i)
+            {
+                if (FAILED(persistFile->Load(links[i].filePath.c_str(), STGM_READ)))
+                {
+                    continue;
+                }
+                wchar_t target[MAX_PATH]{};
+                if (SUCCEEDED(shellLink->GetPath(target, ARRAYSIZE(target),
+                                                 nullptr, SLGP_RAWPATH))
+                    && target[0] != L'\0')
+                {
+                    tryAdd(target, false);
+                }
+                else
+                {
+                    PIDLIST_ABSOLUTE pidl = nullptr;
+                    if (SUCCEEDED(shellLink->GetIDList(&pidl)) && pidl)
+                    {
+                        if (SHGetPathFromIDListW(pidl, target) && target[0] != L'\0')
+                        {
+                            tryAdd(target, false);
+                        }
+                        CoTaskMemFree(pidl);
+                    }
+                }
+            }
+        }
+    }
+    if (result.size() >= limit) return result;
+
+    // 4. Windows Explorer Jump List via IApplicationDocumentLists (Recent, then Frequent).
+    ComPtr<IApplicationDocumentLists> docLists;
+    if (SUCCEEDED(CoCreateInstance(CLSID_ApplicationDocumentLists, nullptr,
+                                   CLSCTX_INPROC_SERVER,
+                                   IID_PPV_ARGS(&docLists)))
+        && docLists)
+    {
+        if (SUCCEEDED(docLists->SetAppID(L"Microsoft.Windows.Explorer")))
+        {
+            const APPDOCLISTTYPE listTypes[2] = {ADLT_RECENT, ADLT_FREQUENT};
+            for (APPDOCLISTTYPE listType : listTypes)
+            {
+                if (result.size() >= limit) break;
+                ComPtr<IObjectArray> items;
+                if (FAILED(docLists->GetList(listType, 16, IID_PPV_ARGS(&items)))
+                    || !items)
+                {
+                    continue;
+                }
+                UINT count = 0;
+                items->GetCount(&count);
+                for (UINT i = 0; i < count && result.size() < limit; ++i)
+                {
+                    ComPtr<IShellItem> shellItem;
+                    if (SUCCEEDED(items->GetAt(i, IID_PPV_ARGS(&shellItem)))
+                        && shellItem)
+                    {
+                        PWSTR fsPath = nullptr;
+                        if (SUCCEEDED(shellItem->GetDisplayName(
+                                SIGDN_FILESYSPATH, &fsPath))
+                            && fsPath)
+                        {
+                            tryAdd(fsPath, false);
+                            CoTaskMemFree(fsPath);
+                        }
+                        continue;
+                    }
+                    ComPtr<IShellLinkW> link;
+                    if (SUCCEEDED(items->GetAt(i, IID_PPV_ARGS(&link))) && link)
+                    {
+                        wchar_t target[MAX_PATH]{};
+                        if (SUCCEEDED(link->GetPath(target, ARRAYSIZE(target),
+                                                    nullptr, SLGP_RAWPATH))
+                            && target[0] != L'\0')
+                        {
+                            tryAdd(target, false);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (result.size() >= limit) return result;
+
+    // 5. Fallback: Windows Quick Access folders (non-default folders first).
+    PIDLIST_ABSOLUTE qaPidl = nullptr;
+    if (SUCCEEDED(SHParseDisplayName(
+            L"shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}",
+            nullptr, &qaPidl, 0, nullptr))
+        && qaPidl)
+    {
+        ComPtr<IShellFolder> desktop;
+        ComPtr<IShellFolder> qaFolder;
+        if (SUCCEEDED(SHGetDesktopFolder(&desktop)) && desktop
+            && SUCCEEDED(desktop->BindToObject(qaPidl, nullptr,
+                                               IID_PPV_ARGS(&qaFolder)))
+            && qaFolder)
+        {
+            std::vector<std::wstring> defaultFolders;
+            const KNOWNFOLDERID defaultIds[] = {
+                FOLDERID_Desktop, FOLDERID_Downloads, FOLDERID_Documents,
+                FOLDERID_Pictures, FOLDERID_Music, FOLDERID_Videos
+            };
+            for (const KNOWNFOLDERID& kf : defaultIds)
+            {
+                PWSTR p = nullptr;
+                if (SUCCEEDED(SHGetKnownFolderPath(kf, 0, nullptr, &p)) && p)
+                {
+                    defaultFolders.push_back(NormalizeFolderPath(p));
+                    CoTaskMemFree(p);
+                }
+            }
+            auto isDefaultFolder = [&](const std::wstring& p) -> bool
+            {
+                return std::any_of(
+                    defaultFolders.begin(), defaultFolders.end(),
+                    [&](const std::wstring& d) { return EqualsIgnoreCase(p, d); });
+            };
+
+            std::vector<std::wstring> nonDefaultQa;
+            std::vector<std::wstring> defaultQa;
+            ComPtr<IEnumIDList> enumerator;
+            if (SUCCEEDED(qaFolder->EnumObjects(
+                    nullptr, SHCONTF_FOLDERS, &enumerator))
+                && enumerator)
+            {
+                PITEMID_CHILD child = nullptr;
+                ULONG fetched = 0;
+                while (enumerator->Next(1, &child, &fetched) == S_OK && fetched == 1)
+                {
+                    STRRET strret{};
+                    wchar_t pathBuf[MAX_PATH]{};
+                    if (SUCCEEDED(qaFolder->GetDisplayNameOf(
+                            child, SHGDN_FORPARSING, &strret))
+                        && SUCCEEDED(StrRetToBufW(
+                            &strret, child, pathBuf, ARRAYSIZE(pathBuf)))
+                        && pathBuf[0] != L'\0')
+                    {
+                        std::wstring norm = NormalizeFolderPath(pathBuf);
+                        if (!norm.empty() && !isUncPath(norm) && IsDirectoryPath(norm))
+                        {
+                            if (isDefaultFolder(norm))
+                            {
+                                defaultQa.push_back(std::move(norm));
+                            }
+                            else
+                            {
+                                nonDefaultQa.push_back(std::move(norm));
+                            }
+                        }
+                    }
+                    CoTaskMemFree(child);
+                }
+            }
+
+            for (std::wstring& p : nonDefaultQa)
+            {
+                tryAdd(std::move(p), false);
+                if (result.size() >= limit) break;
+            }
+            for (std::wstring& p : defaultQa)
+            {
+                tryAdd(std::move(p), false);
+                if (result.size() >= limit) break;
+            }
+        }
+        CoTaskMemFree(qaPidl);
+    }
+
+    return result;
 }
 
 } // namespace ld

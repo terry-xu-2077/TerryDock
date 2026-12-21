@@ -26,6 +26,7 @@ enum class DockItemKind
     TrashWidget,
     SystemTray,
     SystemSettings,
+    FileExplorer,
 
     /// Temporary icon for an unpinned app that currently owns taskbar windows.
     RunningTransient,
@@ -39,7 +40,8 @@ inline bool IsBuiltInDockKind(DockItemKind kind)
         || kind == DockItemKind::DownloadsWidget
         || kind == DockItemKind::TrashWidget
         || kind == DockItemKind::SystemTray
-        || kind == DockItemKind::SystemSettings;
+        || kind == DockItemKind::SystemSettings
+        || kind == DockItemKind::FileExplorer;
 }
 
 inline bool IsPersistentDockKind(DockItemKind kind)

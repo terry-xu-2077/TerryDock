@@ -118,6 +118,10 @@ ComPtr<IWICBitmap> CreateSystemDockGlyph(IWICImagingFactory* wic,
 
 void SendWinKeyCombo(WORD vk);
 std::wstring SystemToolPath(const wchar_t* name);
+std::wstring WindowsExplorerPath();
+std::vector<std::wstring> QueryOpenExplorerFolders();
+std::vector<std::wstring> EnumerateRecentFolders(
+    const std::vector<std::wstring>& trackedRecent, size_t limit = 5);
 void OpenSystemTerminal(HWND owner, bool elevated);
 bool IsWindowCloakedSimple(HWND hwnd);
 bool IsTrayShellWindowClass(HWND hwnd);

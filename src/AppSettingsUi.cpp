@@ -1337,7 +1337,8 @@ bool App::EditItem(size_t index, int initialPage)
     const bool allowCustomIconFile = item.kind == DockItemKind::StartButton
         || item.kind == DockItemKind::SearchButton
         || item.kind == DockItemKind::SystemTray
-        || item.kind == DockItemKind::SystemSettings;
+        || item.kind == DockItemKind::SystemSettings
+        || item.kind == DockItemKind::FileExplorer;
 
     // Snapshot for the live preview rollback on cancel.
     m.originalPlate = item.plate;
@@ -2314,15 +2315,23 @@ bool App::EditItem(size_t index, int initialPage)
                 if (allowCustomIconFile && editor_.item)
                 {
                     editor_.resetDefaultIcon = true;
-                    editor_.pendingIcon = CreateSystemDockGlyph(
-                        icons_.Factory(),
-                        editor_.item->kind == DockItemKind::StartButton
-                            ? SystemDockGlyph::Start
-                            : (editor_.item->kind == DockItemKind::SystemTray
-                                   ? SystemDockGlyph::SystemTray
-                                   : (editor_.item->kind == DockItemKind::SystemSettings
-                                          ? SystemDockGlyph::Settings
-                                          : SystemDockGlyph::Search)));
+                    if (editor_.item->kind == DockItemKind::FileExplorer)
+                    {
+                        editor_.pendingIcon = icons_.Inspect(
+                            WindowsExplorerPath(), 256).icon;
+                    }
+                    else
+                    {
+                        editor_.pendingIcon = CreateSystemDockGlyph(
+                            icons_.Factory(),
+                            editor_.item->kind == DockItemKind::StartButton
+                                ? SystemDockGlyph::Start
+                                : (editor_.item->kind == DockItemKind::SystemTray
+                                       ? SystemDockGlyph::SystemTray
+                                       : (editor_.item->kind == DockItemKind::SystemSettings
+                                              ? SystemDockGlyph::Settings
+                                              : SystemDockGlyph::Search)));
+                    }
                     editor_.pendingIconPath.clear();
                     editor_.item->iconSource = editor_.pendingIcon;
                     editor_.item->icon.Reset();

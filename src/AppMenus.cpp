@@ -363,6 +363,7 @@ const wchar_t* App::UiText(const wchar_t* chinese) const
         {L"点击选择 Emoji（双击立即应用）", L"Click an Emoji to select (double-click to apply)"},
         {L"搜集的图片与 ICO", L"Collected images & ICO files"},
         {L"使用所选图标", L"Use Selected"},
+        {L"文件浏览器", L"File Explorer"},
         {L"图标库：", L"Library: "},
         {L"添加图标到图标库", L"Add icons to library"},
     };
@@ -405,6 +406,7 @@ void App::ShowContextMenu(int index, float x, float y)
     using ui::MenuItem;
     std::vector<MenuItem> menu;
     menuRunningCandidates_.clear();
+    menuRecentFolders_.clear();
 
     if (index >= 0)
     {
@@ -479,6 +481,62 @@ void App::ShowContextMenu(int index, float x, float y)
             menu.push_back(MenuItem::Separator());
             menu.push_back(MenuItem::Command(
                 kMenuRemove, UiText(L"从 Dock 移除")));
+        }
+        else if (item.kind == DockItemKind::FileExplorer)
+        {
+            menuRecentFolders_ = EnumerateRecentFolders(recentExplorerFolders_, 5);
+            ComPtr<IWICBitmap> fallbackFolderIcon;
+            for (size_t i = 0; i < menuRecentFolders_.size(); ++i)
+            {
+                const std::wstring& folderPath = menuRecentFolders_[i];
+                const bool isUnc = folderPath.size() >= 2
+                    && folderPath[0] == L'\\' && folderPath[1] == L'\\';
+                std::wstring label;
+                ComPtr<IWICBitmap> folderIcon;
+                if (!isUnc)
+                {
+                    AppInfo info = icons_.Inspect(folderPath, 32);
+                    label = !info.name.empty() ? info.name : GetShellDisplayName(folderPath);
+                    folderIcon = info.icon;
+                }
+                if (label.empty())
+                {
+                    label = GetFileName(folderPath);
+                }
+                if (label.empty())
+                {
+                    label = folderPath;
+                }
+                if (!folderIcon)
+                {
+                    if (!fallbackFolderIcon)
+                    {
+                        fallbackFolderIcon = icons_.Inspect(WindowsExplorerPath(), 32).icon;
+                    }
+                    folderIcon = fallbackFolderIcon;
+                }
+
+                MenuItem entry = MenuItem::Command(
+                    kMenuRecentFolderBase + static_cast<UINT>(i), label);
+                entry.icon = AsBitmapSource(folderIcon.Get());
+                menu.push_back(std::move(entry));
+            }
+            if (!menuRecentFolders_.empty())
+            {
+                menu.push_back(MenuItem::Separator());
+            }
+            menu.push_back(MenuItem::Command(
+                kMenuOpen, UiText(item.running ? L"打开新窗口" : L"打开")));
+            menu.push_back(MenuItem::Command(kMenuEdit, UiText(L"图标配置…")));
+            menu.push_back(MenuItem::Separator());
+            menu.push_back(MenuItem::Command(kMenuRemove,
+                                             UiText(L"从 Dock 移除")));
+            if (item.running)
+            {
+                menu.push_back(MenuItem::Separator());
+                menu.push_back(MenuItem::Command(kMenuQuitApp,
+                                                 UiText(L"退出应用")));
+            }
         }
         else if (item.kind == DockItemKind::SystemTray)
         {
@@ -580,6 +638,15 @@ void App::ShowContextMenu(int index, float x, float y)
         addBuiltInMenu(kMenuToggleDockSettings, L"系统设置",
                        DockItemKind::SystemSettings, SystemDockGlyph::Settings);
         {
+            MenuItem explorerEntry = MenuItem::Command(
+                kMenuToggleDockExplorer, UiText(L"文件浏览器"), true,
+                HasBuiltInDockItem(DockItemKind::FileExplorer));
+            ComPtr<IWICBitmap> explorerBmp =
+                icons_.Inspect(WindowsExplorerPath(), 48).icon;
+            explorerEntry.icon = AsBitmapSource(explorerBmp.Get());
+            dockApps.push_back(std::move(explorerEntry));
+        }
+        {
             auto downloads = MenuItem::Command(kMenuToggleDownloads, UiText(L"下载"), true,
                 HasBuiltInDockItem(DockItemKind::DownloadsWidget));
             auto icon = icons_.LoadDownloadsIcon(48);
@@ -635,6 +702,7 @@ void App::ShowContextMenu(int index, float x, float y)
         HandleMenuCommand(command);
     }
     menuRunningCandidates_.clear();
+    menuRecentFolders_.clear();
 }
 
 void App::ShowTrayMenu()
@@ -674,6 +742,24 @@ void App::ShowTrayMenu()
 
 void App::HandleMenuCommand(UINT id)
 {
+    if (id >= kMenuRecentFolderBase && id < kMenuRecentFolderBase + 32)
+    {
+        const size_t recentIndex = static_cast<size_t>(id - kMenuRecentFolderBase);
+        if (recentIndex < menuRecentFolders_.size())
+        {
+            const std::wstring folderPath = menuRecentFolders_[recentIndex];
+            RecordRecentExplorerFolder(folderPath);
+            QueueShellQuery<int>([folderPath]()
+            {
+                AppLauncher::Open(folderPath);
+                return 0;
+            });
+        }
+        menuRecentFolders_.clear();
+        menuIndex_ = -1;
+        return;
+    }
+
     if (id >= kMenuAddRunningBase
         && id < kMenuCollectionRemoveEntryBase)
     {
@@ -852,6 +938,10 @@ void App::HandleMenuCommand(UINT id)
         ToggleBuiltInDockApp(DockItemKind::SystemSettings);
         break;
 
+    case kMenuToggleDockExplorer:
+        ToggleBuiltInDockApp(DockItemKind::FileExplorer);
+        break;
+
     case kMenuSystemTrayPeek:
         ToggleSystemTrayPeek();
         break;
@@ -945,6 +1035,14 @@ void App::HandleMenuCommand(UINT id)
             else if (item->kind == DockItemKind::SearchButton)
             {
                 item->name = UiText(L"搜索");
+            }
+            else if (item->kind == DockItemKind::SystemSettings)
+            {
+                item->name = UiText(L"系统设置");
+            }
+            else if (item->kind == DockItemKind::FileExplorer)
+            {
+                item->name = UiText(L"文件浏览器");
             }
         }
         clockDay_ = -1;
