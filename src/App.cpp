@@ -956,6 +956,7 @@ enum class SystemDockGlyph
     Collection,
 
     SystemTray,
+    Settings,
 };
 
 ComPtr<IWICBitmap> CreateSystemDockGlyph(IWICImagingFactory* wic,
@@ -1024,29 +1025,56 @@ ComPtr<IWICBitmap> CreateSystemDockGlyph(IWICImagingFactory* wic,
 
     if (glyph == SystemDockGlyph::Start)
     {
-        // Four clean Windows panes, deliberately drawn rather than taken from
-        // a system executable so Windows 10/11 icon resource changes cannot
-        // break the Dock button.
-        constexpr BYTE r = 0;
-        constexpr BYTE g = 164;
-        constexpr BYTE b = 239;
-        const int left = 48;
-        const int top = 48;
-        const int pane = 74;
-        const int gap = 10;
+        // Windows 11 Fluent 4-pane Start glyph: smooth diagonal cyan-to-azure
+        // gradient with crisp anti-aliased rounded panes.
+        constexpr float pane = 84.0f;
+        constexpr float gap = 10.0f;
+        constexpr float total = pane * 2.0f + gap;
+        constexpr float left0 = (256.0f - total) * 0.5f;
+        constexpr float top0 = (256.0f - total) * 0.5f;
+        constexpr float cornerR = 6.5f;
 
         for (int py = 0; py < 2; ++py)
         {
             for (int px = 0; px < 2; ++px)
             {
-                const int x0 = left + px * (pane + gap);
-                const int y0 = top + py * (pane + gap);
+                const float x0 = left0 + px * (pane + gap);
+                const float y0 = top0 + py * (pane + gap);
+                const float pcx = x0 + pane * 0.5f;
+                const float pcy = y0 + pane * 0.5f;
+                const float half = pane * 0.5f;
 
-                for (int y = y0; y < y0 + pane; ++y)
+                const int minY = (std::max)(0, static_cast<int>(std::floor(y0 - 2.0f)));
+                const int maxY = (std::min)(static_cast<int>(kSize) - 1, static_cast<int>(std::ceil(y0 + pane + 2.0f)));
+                const int minX = (std::max)(0, static_cast<int>(std::floor(x0 - 2.0f)));
+                const int maxX = (std::min)(static_cast<int>(kSize) - 1, static_cast<int>(std::ceil(x0 + pane + 2.0f)));
+
+                for (int y = minY; y <= maxY; ++y)
                 {
-                    for (int x = x0; x < x0 + pane; ++x)
+                    const float fy = static_cast<float>(y) + 0.5f;
+                    for (int x = minX; x <= maxX; ++x)
                     {
-                        writePixel(x, y, r, g, b, 1.0f);
+                        const float fx = static_cast<float>(x) + 0.5f;
+                        const float ax = std::fabs(fx - pcx) - (half - cornerR);
+                        const float ay = std::fabs(fy - pcy) - (half - cornerR);
+                        const float ox = (std::max)(ax, 0.0f);
+                        const float oy = (std::max)(ay, 0.0f);
+                        const float sdf = std::sqrt(ox * ox + oy * oy)
+                            + (std::min)((std::max)(ax, ay), 0.0f) - cornerR;
+                        const float cov = ClampF(0.5f - sdf, 0.0f, 1.0f);
+                        if (cov <= 0.0f)
+                        {
+                            continue;
+                        }
+
+                        // Diagonal luminous-cyan (top-left) to Windows azure (bottom-right).
+                        const float t = ClampF(
+                            ((fx - left0) + (fy - top0)) / (total * 2.0f),
+                            0.0f, 1.0f);
+                        const BYTE r = static_cast<BYTE>(std::lround(118.0f - 110.0f * t));
+                        const BYTE g = static_cast<BYTE>(std::lround(236.0f - 98.0f * t));
+                        const BYTE b = static_cast<BYTE>(std::lround(255.0f - 13.0f * t));
+                        writePixel(x, y, r, g, b, cov);
                     }
                 }
             }
@@ -1165,55 +1193,90 @@ ComPtr<IWICBitmap> CreateSystemDockGlyph(IWICImagingFactory* wic,
     }
     else if (glyph == SystemDockGlyph::Search)
     {
-        // Anti-aliased magnifier built from a circular ring and a rounded
-        // diagonal handle.
-        constexpr BYTE r = 224;
-        constexpr BYTE g = 226;
-        constexpr BYTE b = 230;
-        constexpr float cx = 108.0f;
-        constexpr float cy = 108.0f;
-        constexpr float radius = 58.0f;
-        constexpr float thickness = 18.0f;
-        constexpr float hx0 = 149.0f;
-        constexpr float hy0 = 149.0f;
-        constexpr float hx1 = 207.0f;
-        constexpr float hy1 = 207.0f;
-        constexpr float handleRadius = 9.0f;
+        // Windows 11 Fluent magnifier: bold silver-white ring and rounded
+        // diagonal handle with a subtle tinted glass lens interior.
+        constexpr float cx = 112.0f;
+        constexpr float cy = 110.0f;
+        constexpr float outerR = 74.0f;
+        constexpr float innerR = 50.0f;
+        constexpr float hx0 = 158.0f;
+        constexpr float hy0 = 156.0f;
+        constexpr float hx1 = 212.0f;
+        constexpr float hy1 = 210.0f;
+        constexpr float handleR = 12.0f;
 
         const float vx = hx1 - hx0;
         const float vy = hy1 - hy0;
         const float vv = vx * vx + vy * vy;
 
-        for (int y = 28; y < 228; ++y)
+        auto blendOver = [&](float& dr, float& dg, float& db, float& da,
+                             float sr, float sg, float sb, float sa)
         {
-            for (int x = 28; x < 228; ++x)
+            const float outA = sa + da * (1.0f - sa);
+            if (outA <= 0.0f)
+            {
+                return;
+            }
+            dr = (sr * sa + dr * da * (1.0f - sa)) / outA;
+            dg = (sg * sa + dg * da * (1.0f - sa)) / outA;
+            db = (sb * sa + db * da * (1.0f - sa)) / outA;
+            da = outA;
+        };
+
+        for (int y = 20; y < 236; ++y)
+        {
+            const float fy = static_cast<float>(y) + 0.5f;
+            const float ty = ClampF((fy - 36.0f) / 184.0f, 0.0f, 1.0f);
+            for (int x = 20; x < 236; ++x)
             {
                 const float fx = static_cast<float>(x) + 0.5f;
-                const float fy = static_cast<float>(y) + 0.5f;
-
                 const float dx = fx - cx;
                 const float dy = fy - cy;
                 const float radial = std::sqrt(dx * dx + dy * dy);
-                const float ringDistance =
-                    std::fabs(radial - radius) - thickness * 0.5f;
-                const float ringCoverage =
-                    ClampF(1.0f - ringDistance, 0.0f, 1.0f);
 
+                float pr = 0.0f, pg = 0.0f, pb = 0.0f, pa = 0.0f;
+
+                // Subtle dark translucent lens inside the ring.
+                const float lensCov = ClampF(0.5f - (radial - (innerR + 1.5f)), 0.0f, 1.0f);
+                if (lensCov > 0.0f)
+                {
+                    blendOver(pr, pg, pb, pa, 62.0f, 66.0f, 74.0f, lensCov * 0.65f);
+                }
+
+                // Bold ring + rounded handle union.
+                const float ringSdf = (std::max)(radial - outerR, innerR - radial);
                 const float wx = fx - hx0;
                 const float wy = fy - hy0;
-                const float t = ClampF((wx * vx + wy * vy) / vv,
-                                       0.0f, 1.0f);
+                const float t = ClampF((wx * vx + wy * vy) / vv, 0.0f, 1.0f);
                 const float qx = hx0 + vx * t;
                 const float qy = hy0 + vy * t;
-                const float lx = fx - qx;
-                const float ly = fy - qy;
-                const float lineDistance =
-                    std::sqrt(lx * lx + ly * ly) - handleRadius;
-                const float lineCoverage =
-                    ClampF(1.0f - lineDistance, 0.0f, 1.0f);
+                const float handleSdf = std::sqrt(
+                    (fx - qx) * (fx - qx) + (fy - qy) * (fy - qy)) - handleR;
+                const float bodySdf = (std::min)(ringSdf, handleSdf);
+                const float bodyCov = ClampF(0.5f - bodySdf, 0.0f, 1.0f);
+                if (bodyCov > 0.0f)
+                {
+                    const float br = 248.0f - 30.0f * ty;
+                    const float bg = 250.0f - 28.0f * ty;
+                    const float bb = 252.0f - 24.0f * ty;
+                    blendOver(pr, pg, pb, pa, br, bg, bb, bodyCov);
+                }
 
-                writePixel(x, y, r, g, b,
-                           (std::max)(ringCoverage, lineCoverage));
+                if (pa <= 0.0f)
+                {
+                    continue;
+                }
+
+                BYTE* pixel = pixels + static_cast<size_t>(y) * stride
+                    + static_cast<size_t>(x) * 4;
+                const BYTE alpha = static_cast<BYTE>(std::lround(ClampF(pa, 0.0f, 1.0f) * 255.0f));
+                pixel[3] = alpha;
+                pixel[2] = static_cast<BYTE>(
+                    (static_cast<unsigned int>(std::lround(ClampF(pr, 0.0f, 255.0f))) * alpha + 127) / 255);
+                pixel[1] = static_cast<BYTE>(
+                    (static_cast<unsigned int>(std::lround(ClampF(pg, 0.0f, 255.0f))) * alpha + 127) / 255);
+                pixel[0] = static_cast<BYTE>(
+                    (static_cast<unsigned int>(std::lround(ClampF(pb, 0.0f, 255.0f))) * alpha + 127) / 255);
             }
         }
     }
@@ -1282,6 +1345,99 @@ ComPtr<IWICBitmap> CreateSystemDockGlyph(IWICImagingFactory* wic,
         // Optically centered upward chevron (^).
         drawSegment(88.0f, 146.0f, 128.0f, 104.0f, 8.5f);
         drawSegment(128.0f, 104.0f, 168.0f, 146.0f, 8.5f);
+    }
+    else if (glyph == SystemDockGlyph::Settings)
+    {
+        // Transparent-background 6-tooth slate gear with white inner ring
+        // and deep blue center disc, so the Dock's own customizable plate
+        // (or floating mode, like the Start icon) frames it at full size.
+        constexpr float cx = 128.0f;
+        constexpr float cy = 128.0f;
+        constexpr float kPi = 3.14159265358979323846f;
+        constexpr float gearRadius = 110.0f;
+
+        auto blendOver = [&](float& dr, float& dg, float& db, float& da,
+                             float sr, float sg, float sb, float sa)
+        {
+            const float outA = sa + da * (1.0f - sa);
+            if (outA <= 0.0f)
+            {
+                return;
+            }
+            dr = (sr * sa + dr * da * (1.0f - sa)) / outA;
+            dg = (sg * sa + dg * da * (1.0f - sa)) / outA;
+            db = (sb * sa + db * da * (1.0f - sa)) / outA;
+            da = outA;
+        };
+
+        for (int y = 12; y <= 244; ++y)
+        {
+            const float fy = static_cast<float>(y) + 0.5f;
+            const float ty = ClampF((fy - (cy - gearRadius)) / (gearRadius * 2.0f),
+                                    0.0f, 1.0f);
+            for (int x = 12; x <= 244; ++x)
+            {
+                const float fx = static_cast<float>(x) + 0.5f;
+                const float dx = fx - cx;
+                const float dy = fy - cy;
+                const float dist = std::sqrt(dx * dx + dy * dy);
+
+                // 6-tooth sculpted gear silhouette (no baked-in plate).
+                float gearSdf = dist - gearRadius;
+                for (int k = 0; k < 6; ++k)
+                {
+                    const float angle = (30.0f + 60.0f * static_cast<float>(k))
+                        * (kPi / 180.0f);
+                    const float vx = cx + std::cos(angle) * 122.0f;
+                    const float vy = cy + std::sin(angle) * 122.0f;
+                    const float vDist = std::sqrt(
+                        (fx - vx) * (fx - vx) + (fy - vy) * (fy - vy));
+                    gearSdf = (std::max)(gearSdf, 40.0f - vDist);
+                }
+                const float gearCov = ClampF(0.5f - gearSdf, 0.0f, 1.0f);
+                if (gearCov <= 0.0f)
+                {
+                    continue;
+                }
+
+                float pr = 136.0f - 26.0f * ty;
+                float pg = 144.0f - 26.0f * ty;
+                float pb = 152.0f - 26.0f * ty;
+                float pa = gearCov;
+
+                // Crisp white inner ring around the center disc.
+                const float ringCov = ClampF(0.5f - (dist - 56.0f), 0.0f, 1.0f);
+                if (ringCov > 0.0f)
+                {
+                    const float wr = 248.0f - 16.0f * ty;
+                    const float wg = 250.0f - 14.0f * ty;
+                    const float wb = 252.0f - 10.0f * ty;
+                    blendOver(pr, pg, pb, pa, wr, wg, wb, ringCov);
+                }
+
+                // Deep Windows-blue center circle.
+                const float centerCov = ClampF(0.5f - (dist - 37.0f), 0.0f, 1.0f);
+                if (centerCov > 0.0f)
+                {
+                    const float ct = ClampF((fy - (cy - 37.0f)) / 74.0f, 0.0f, 1.0f);
+                    const float cr = 18.0f - 12.0f * ct;
+                    const float cg = 116.0f - 36.0f * ct;
+                    const float cb = 200.0f - 44.0f * ct;
+                    blendOver(pr, pg, pb, pa, cr, cg, cb, centerCov);
+                }
+
+                BYTE* pixel = pixels + static_cast<size_t>(y) * stride
+                    + static_cast<size_t>(x) * 4;
+                const BYTE alpha = static_cast<BYTE>(std::lround(ClampF(pa, 0.0f, 1.0f) * 255.0f));
+                pixel[3] = alpha;
+                pixel[2] = static_cast<BYTE>(
+                    (static_cast<unsigned int>(std::lround(ClampF(pr, 0.0f, 255.0f))) * alpha + 127) / 255);
+                pixel[1] = static_cast<BYTE>(
+                    (static_cast<unsigned int>(std::lround(ClampF(pg, 0.0f, 255.0f))) * alpha + 127) / 255);
+                pixel[0] = static_cast<BYTE>(
+                    (static_cast<unsigned int>(std::lround(ClampF(pb, 0.0f, 255.0f))) * alpha + 127) / 255);
+            }
+        }
     }
 
     return bitmap;
@@ -1831,7 +1987,8 @@ int App::Run(HINSTANCE instance)
     {
         // Input can wake the loop early. Keep the deadline anchored to the
         // previous frame so neither mouse traffic nor drawing time adds drift.
-        const bool paced = animating_ || shellPopupPlacementPending_;
+        const bool paced = animating_ || shellPopupPlacementPending_
+            || cursorInDockBounds_;
         WaitForInputOrFrame(timer, paced ? nextFrame
             : lastFrame_ + std::chrono::milliseconds(kIdleIntervalMs));
 
@@ -2051,6 +2208,13 @@ std::unique_ptr<DockItem> App::CreateBuiltInDockItem(DockItemKind kind)
         item->name = UiText(L"系统托盘");
         item->iconSource = CreateSystemDockGlyph(
             icons_.Factory(), SystemDockGlyph::SystemTray);
+        break;
+
+    case DockItemKind::SystemSettings:
+        item->id = L"__lightdock_settings";
+        item->name = UiText(L"系统设置");
+        item->iconSource = CreateSystemDockGlyph(
+            icons_.Factory(), SystemDockGlyph::Settings);
         break;
 
     case DockItemKind::ClockWidget:
@@ -2446,7 +2610,8 @@ void App::LoadItems()
         }
         if ((kind == DockItemKind::StartButton
              || kind == DockItemKind::SearchButton
-             || kind == DockItemKind::SystemTray)
+             || kind == DockItemKind::SystemTray
+             || kind == DockItemKind::SystemSettings)
             && !entry.iconFile.empty())
         {
             const std::wstring customPath = cacheDirectory + L"\\" + entry.iconFile;
@@ -2486,6 +2651,11 @@ void App::LoadItems()
         if (entry.id == L"__lightdock_trash")
         {
             addBuiltInFromEntry(DockItemKind::TrashWidget, entry);
+            continue;
+        }
+        if (entry.id == L"__lightdock_settings")
+        {
+            addBuiltInFromEntry(DockItemKind::SystemSettings, entry);
             continue;
         }
         if (entry.id == L"__lightdock_tray")
@@ -2916,6 +3086,17 @@ void App::LaunchApplication(size_t index, bool forceNewInstance)
         ClearItemAttention(item);
     }
 
+    auto triggerBounce = [&]()
+    {
+        item.launching = true;
+        item.launchElapsed = 0.0;
+        item.launchBouncesRemaining = 1;
+        item.bounceTimer = 0.0f;
+        item.bounceSpring.Reset(0.0f);
+        WakeAnimation();
+    };
+    triggerBounce();
+
     // Windows 11 never lets its Start menu / search flyout be moved next to
     // the Dock, so both buttons open LightDock's own launcher instead. It
     // lists the same apps (shell:AppsFolder) and points at the icon.
@@ -2953,6 +3134,18 @@ void App::LaunchApplication(size_t index, bool forceNewInstance)
     if (item.kind == DockItemKind::SystemTray)
     {
         ToggleSystemTrayPeek();
+        return;
+    }
+
+    if (item.kind == DockItemKind::SystemSettings)
+    {
+        if (!forceNewInstance && !item.windows.empty()
+            && AppLauncher::ActivateWindow(item.windows.front().hwnd))
+        {
+            return;
+        }
+        ShellExecuteW(nullptr, L"open", L"ms-settings:",
+                      nullptr, nullptr, SW_SHOWNORMAL);
         return;
     }
 
@@ -3023,15 +3216,6 @@ void App::LaunchApplication(size_t index, bool forceNewInstance)
         }
     }
 
-    const bool shouldBounce = !(forceNewInstance && item.running);
-    if (shouldBounce)
-    {
-        item.launching = true;
-        item.launchElapsed = 0.0;
-        item.bounceTimer = 0.0f;
-        item.bounceSpring.Reset(0.0f);
-    }
-
     const std::wstring& launchPath = item.resolvedPath.empty()
         ? item.targetPath : item.resolvedPath;
     const std::wstring effectiveArgs = !item.arguments.empty()
@@ -3077,6 +3261,7 @@ void App::LaunchApplication(size_t index, bool forceNewInstance)
     if (!launched)
     {
         item.launching = false;
+        item.launchBouncesRemaining = 0;
         item.bounceSpring.Reset(0.0f);
     }
 
@@ -3408,6 +3593,26 @@ bool App::ShowCreateCollectionDialog()
     };
     listCtrl.listEditable = [&]() { return mode == 0; };
     listCtrl.editButtonText = UiText(L"编辑");
+    listCtrl.onListReorder = [&](size_t from, size_t to)
+    {
+        if (mode != 0 || from >= customEntries.size()
+            || to >= customEntries.size() || from == to)
+        {
+            return;
+        }
+        if (from < to)
+        {
+            std::rotate(customEntries.begin() + static_cast<ptrdiff_t>(from),
+                        customEntries.begin() + static_cast<ptrdiff_t>(from + 1),
+                        customEntries.begin() + static_cast<ptrdiff_t>(to + 1));
+        }
+        else
+        {
+            std::rotate(customEntries.begin() + static_cast<ptrdiff_t>(to),
+                        customEntries.begin() + static_cast<ptrdiff_t>(from),
+                        customEntries.begin() + static_cast<ptrdiff_t>(from + 1));
+        }
+    };
     listCtrl.onListEdit = [&](size_t idx)
     {
         if (mode == 0 && idx < customEntries.size())
@@ -4357,6 +4562,88 @@ void App::OpenCollectionMenu(size_t index)
     top.a = bottom.a = item.collectionColors.menuOpacity;
     options.bubbleTop = top;
     options.bubbleBottom = bottom;
+
+    if (!isFolder && !item.IsDownloads() && entries.size() > 1)
+    {
+        options.reorderIdMin = kMenuCollectionItemBase;
+        options.reorderIdMax = kMenuCollectionItemBase
+            + static_cast<UINT>(entries.size() - 1);
+        options.onReorder = [this, itemId, &entries](UINT fromId, UINT toId)
+        {
+            const size_t fromIdx = static_cast<size_t>(fromId - kMenuCollectionItemBase);
+            const size_t toIdx = static_cast<size_t>(toId - kMenuCollectionItemBase);
+            auto moveEntry = [](auto& list, size_t from, size_t to)
+            {
+                if (from >= list.size() || to >= list.size() || from == to)
+                {
+                    return;
+                }
+                if (from < to)
+                {
+                    std::rotate(list.begin() + static_cast<ptrdiff_t>(from),
+                                list.begin() + static_cast<ptrdiff_t>(from + 1),
+                                list.begin() + static_cast<ptrdiff_t>(to + 1));
+                }
+                else
+                {
+                    std::rotate(list.begin() + static_cast<ptrdiff_t>(to),
+                                list.begin() + static_cast<ptrdiff_t>(from),
+                                list.begin() + static_cast<ptrdiff_t>(from + 1));
+                }
+            };
+            moveEntry(entries, fromIdx, toIdx);
+            const int current = FindItemIndex(items_, itemId.c_str());
+            if (current >= 0)
+            {
+                DockItem& collection = *items_[current];
+                moveEntry(collection.collectionEntries, fromIdx, toIdx);
+                RefreshCollectionPreview(collection, true);
+                Render();
+                SaveConfiguration();
+            }
+        };
+    }
+
+    if (!entries.empty())
+    {
+        options.contextIdMin = kMenuCollectionItemBase;
+        options.contextIdMax = kMenuCollectionItemBase
+            + static_cast<UINT>(entries.size() - 1);
+        options.onRightClick = [this, &entries](UINT itemId, POINT screenPos) -> bool
+        {
+            const size_t entryIndex =
+                static_cast<size_t>(itemId - kMenuCollectionItemBase);
+            if (entryIndex >= entries.size())
+            {
+                return false;
+            }
+            const CollectionEntry& entry = entries[entryIndex];
+            if (entry.path.empty())
+            {
+                return false;
+            }
+
+            std::vector<MenuItem> ctx;
+            ctx.push_back(MenuItem::Command(kMenuOpen, UiText(L"打开新窗口")));
+            ctx.push_back(MenuItem::Command(kMenuOpenFolder,
+                                            UiText(L"打开所在文件夹")));
+
+            const UINT ctxCmd = RunMenu(ctx, screenPos);
+            if (ctxCmd == kMenuOpen)
+            {
+                LaunchCollectionEntry(entry);
+                return true;
+            }
+            if (ctxCmd == kMenuOpenFolder)
+            {
+                const std::wstring& path = entry.resolvedPath.empty()
+                    ? entry.path : entry.resolvedPath;
+                AppLauncher::RevealInExplorer(path);
+                return true;
+            }
+            return false;
+        };
+    }
 
     collectionMenuOpen_ = true;
     Render();
@@ -5820,44 +6107,51 @@ void App::Tick(double dt)
     {
         if (config_.settings.panelMode == PanelMode::Static)
         {
-            item->launching = false;
             item->scaleSpring.Reset(1.0f);
-            item->bounceSpring.Reset(0.0f);
             item->scale = 1.0f;
-            item->bounceOffset = 0.0f;
         }
         else
         {
             item->scaleSpring.Update(hoverDt, kScaleSpring);
             item->scale = ClampF(item->scaleSpring.value,
                                  0.5f, metrics_.magnification + 0.1f);
-
-            if (item->launching)
+            if (!item->scaleSpring.Settled(kScaleSpring))
             {
-                item->launchElapsed += dt;
-                item->bounceTimer -= static_cast<float>(dt);
+                moving = true;
+            }
+        }
 
-                if (item->bounceTimer <= 0.0f)
+        if (item->launching)
+        {
+            item->launchElapsed += dt;
+            item->bounceTimer -= static_cast<float>(dt);
+
+            if (item->bounceTimer <= 0.0f && item->launchBouncesRemaining > 0)
+            {
+                item->bounceSpring.AddImpulse(bounceDir * kBounce.impulse * dockScale_);
+                --item->launchBouncesRemaining;
+                if (item->launchBouncesRemaining > 0)
                 {
-                    item->bounceSpring.AddImpulse(-kBounce.impulse * dockScale_);
                     item->bounceTimer = kBounce.interval;
                 }
-
-                if (item->launchElapsed > static_cast<double>(kBounce.timeout))
+                else
                 {
                     item->launching = false;
                 }
             }
-
-            item->bounceSpring.Update(dt, kBounce.spring);
-            item->bounceOffset = item->bounceSpring.value;
-
-            if (item->launching
-                || !item->scaleSpring.Settled(kScaleSpring)
-                || !item->bounceSpring.Settled(kBounce.spring))
+            else if (item->launchBouncesRemaining <= 0)
             {
-                moving = true;
+                item->launching = false;
             }
+        }
+
+        item->bounceSpring.Update(dt, kBounce.spring);
+        item->bounceOffset = item->bounceSpring.value;
+
+        if (item->launching
+            || !item->bounceSpring.Settled(kBounce.spring))
+        {
+            moving = true;
         }
 
         if (item->attentionBounceActive)
@@ -7200,7 +7494,14 @@ void App::ApplyProcessQuery()
         DockItem& item = *current;
         if (item.kind != DockItemKind::Pinned)
         {
-            item.running = item.kind == DockItemKind::RunningTransient;
+            const bool isRunning = item.kind == DockItemKind::RunningTransient
+                || (item.kind == DockItemKind::SystemSettings
+                    && !item.windows.empty());
+            if (isRunning != item.running)
+            {
+                item.running = isRunning;
+                needsRender_ = true;
+            }
             continue;
         }
         const size_t i = nextPin++;
@@ -7229,11 +7530,6 @@ void App::ApplyProcessQuery()
         }
 
         const bool isRunning = running[i] || !item.windows.empty();
-
-        if (isRunning && item.launching)
-        {
-            item.launching = false;
-        }
 
         if (!isRunning && item.hasAttention)
         {
@@ -7278,7 +7574,8 @@ void App::RefreshRunningApplications(const std::vector<RunningWindowInfo>& windo
     // from the current taskbar-window snapshot below.
     for (auto& item : items_)
     {
-        if (item->kind == DockItemKind::Pinned)
+        if (item->kind == DockItemKind::Pinned
+            || item->kind == DockItemKind::SystemSettings)
         {
             item->windows.clear();
             item->runtimeApplicationName.clear();
@@ -7293,6 +7590,18 @@ void App::RefreshRunningApplications(const std::vector<RunningWindowInfo>& windo
         // change after MSIX upgrades, whereas the package identity does not.
         if (!window.appUserModelId.empty())
         {
+            if (StartsWithIgnoreCase(
+                    window.appUserModelId,
+                    L"windows.immersivecontrolpanel"))
+            {
+                for (auto& item : items_)
+                {
+                    if (item->kind == DockItemKind::SystemSettings)
+                    {
+                        return item.get();
+                    }
+                }
+            }
             for (auto& item : items_)
             {
                 if (item->kind == DockItemKind::Pinned
@@ -7340,6 +7649,62 @@ void App::RefreshRunningApplications(const std::vector<RunningWindowInfo>& windo
                 restoredPinnedIdentity = true;
             }
             return item.get();
+        }
+
+        // Process name match (excluding shared shell hosts).
+        const std::wstring procName = window.path.empty()
+            ? std::wstring() : GetFileName(window.path);
+        if (!procName.empty()
+            && !EqualsIgnoreCase(procName, L"ApplicationFrameHost.exe")
+            && !EqualsIgnoreCase(procName, L"explorer.exe"))
+        {
+            for (auto& item : items_)
+            {
+                if (item->kind != DockItemKind::Pinned)
+                {
+                    continue;
+                }
+                if (!item->appUserModelId.empty()
+                    && !window.appUserModelId.empty()
+                    && !EqualsIgnoreCase(
+                        item->appUserModelId, window.appUserModelId))
+                {
+                    continue;
+                }
+                if (!item->processName.empty()
+                    && EqualsIgnoreCase(item->processName, procName))
+                {
+                    return item.get();
+                }
+            }
+        }
+
+        // Launcher-wrapped apps (e.g. DingtalkLauncher.exe spawning
+        // main\current\DingTalk.exe inside the same install folder).
+        if (!window.path.empty())
+        {
+            for (auto& item : items_)
+            {
+                if (item->kind != DockItemKind::Pinned)
+                {
+                    continue;
+                }
+                if (!item->appUserModelId.empty()
+                    && !window.appUserModelId.empty()
+                    && !EqualsIgnoreCase(
+                        item->appUserModelId, window.appUserModelId))
+                {
+                    continue;
+                }
+                const std::wstring& pinnedExe = !item->resolvedPath.empty()
+                    ? item->resolvedPath : item->targetPath;
+                const std::wstring folder = GetParentDirectory(pinnedExe);
+                if (IsSpecificAppFolder(folder)
+                    && StartsWithIgnoreCase(window.path, folder))
+                {
+                    return item.get();
+                }
+            }
         }
         return nullptr;
     };
@@ -7750,6 +8115,7 @@ void App::CheckPointer()
     UpdateSystemTrayPeek();
 
     const RECT bounds = window_.GetBounds();
+    cursorInDockBounds_ = PtInRect(&bounds, cursor) != FALSE;
     const float physicalX = static_cast<float>(cursor.x - bounds.left);
     const float physicalY = static_cast<float>(cursor.y - bounds.top);
     mousePhysicalX_ = physicalX;
@@ -7775,6 +8141,9 @@ void App::CheckPointer()
     const float y = logical.y;
 
     const bool inside = HitTest(physicalX, physicalY);
+    const bool interactive = inside || externalDragActive_
+        || draggingIndex_ >= 0 || pressedIndex_ >= 0 || windowMenuVisible_;
+    window_.SetClickThrough(!interactive);
 
     if (config_.settings.autoHide
         && shellPopupPlacementPending_
@@ -7977,7 +8346,7 @@ bool App::HitTest(float x, float y)
         const float left = frame_.panelX - metrics_.hitMargin;
         const float right = frame_.panelX + frame_.panelWidth
             + metrics_.hitMargin;
-        const float top = geometry_.panelY - metrics_.hitMargin;
+        const float top = geometry_.panelY;
         const float bottom = geometry_.panelY + geometry_.panelHeight
             + metrics_.hitMargin;
 
@@ -9246,6 +9615,7 @@ const wchar_t* App::UiText(const wchar_t* chinese) const
         {L"存储清理…", L"Storage cleanup..."},
         {L"回收站属性…", L"Recycle Bin properties..."},
         {L"系统托盘", L"System tray"},
+        {L"系统设置", L"System Settings"},
         {L"呼出系统托盘", L"Show system tray"},
         {L"隐藏系统托盘", L"Hide system tray"},
         {L"快捷设置（网络/音量/蓝牙）", L"Quick settings (Network/Volume/Bluetooth)"},
@@ -9762,6 +10132,8 @@ void App::ShowContextMenu(int index, float x, float y)
                        DockItemKind::SearchButton, SystemDockGlyph::Search);
         addBuiltInMenu(kMenuToggleDockClock, L"数字时钟",
                        DockItemKind::ClockWidget, SystemDockGlyph::Clock);
+        addBuiltInMenu(kMenuToggleDockSettings, L"系统设置",
+                       DockItemKind::SystemSettings, SystemDockGlyph::Settings);
         {
             auto downloads = MenuItem::Command(kMenuToggleDownloads, UiText(L"下载"), true,
                 HasBuiltInDockItem(DockItemKind::DownloadsWidget));
@@ -10029,6 +10401,10 @@ void App::HandleMenuCommand(UINT id)
 
     case kMenuToggleDockTrash:
         ToggleBuiltInDockApp(DockItemKind::TrashWidget);
+        break;
+
+    case kMenuToggleDockSettings:
+        ToggleBuiltInDockApp(DockItemKind::SystemSettings);
         break;
 
     case kMenuSystemTrayPeek:
@@ -10431,7 +10807,13 @@ std::vector<std::wstring> App::PickFiles(
         }
     }
 
-    if (FAILED(dialog->Show(nullptr)))
+    HWND owner = GetActiveWindow();
+    if (!owner || !IsWindow(owner) || !IsWindowVisible(owner))
+    {
+        owner = window_.Handle();
+    }
+
+    if (FAILED(dialog->Show(owner)))
     {
         return paths;
     }
@@ -10505,7 +10887,13 @@ std::wstring App::PickFolder(const wchar_t* title)
     {
         dialog->SetTitle(title);
     }
-    if (FAILED(dialog->Show(nullptr)))
+    HWND owner = GetActiveWindow();
+    if (!owner || !IsWindow(owner) || !IsWindowVisible(owner))
+    {
+        owner = window_.Handle();
+    }
+
+    if (FAILED(dialog->Show(owner)))
     {
         return {};
     }
@@ -11863,7 +12251,8 @@ bool App::EditItem(size_t index, int initialPage)
     const bool isClock = item.kind == DockItemKind::ClockWidget;
     const bool allowCustomIconFile = item.kind == DockItemKind::StartButton
         || item.kind == DockItemKind::SearchButton
-        || item.kind == DockItemKind::SystemTray;
+        || item.kind == DockItemKind::SystemTray
+        || item.kind == DockItemKind::SystemSettings;
 
     // Snapshot for the live preview rollback on cancel.
     m.originalPlate = item.plate;
@@ -12242,6 +12631,26 @@ bool App::EditItem(size_t index, int initialPage)
         };
         listCtrl.listEditable = [&colMode]() { return colMode == 0; };
         listCtrl.editButtonText = UiText(L"编辑");
+        listCtrl.onListReorder = [&colMode, &draftColEntries](size_t from, size_t to)
+        {
+            if (colMode != 0 || from >= draftColEntries.size()
+                || to >= draftColEntries.size() || from == to)
+            {
+                return;
+            }
+            if (from < to)
+            {
+                std::rotate(draftColEntries.begin() + static_cast<ptrdiff_t>(from),
+                            draftColEntries.begin() + static_cast<ptrdiff_t>(from + 1),
+                            draftColEntries.begin() + static_cast<ptrdiff_t>(to + 1));
+            }
+            else
+            {
+                std::rotate(draftColEntries.begin() + static_cast<ptrdiff_t>(to),
+                            draftColEntries.begin() + static_cast<ptrdiff_t>(from),
+                            draftColEntries.begin() + static_cast<ptrdiff_t>(from + 1));
+            }
+        };
         listCtrl.onListEdit = [this, &colMode, &draftColEntries](size_t idx)
         {
             if (colMode == 0 && idx < draftColEntries.size())
@@ -12612,7 +13021,9 @@ bool App::EditItem(size_t index, int initialPage)
                             ? SystemDockGlyph::Start
                             : (editor_.item->kind == DockItemKind::SystemTray
                                    ? SystemDockGlyph::SystemTray
-                                   : SystemDockGlyph::Search));
+                                   : (editor_.item->kind == DockItemKind::SystemSettings
+                                          ? SystemDockGlyph::Settings
+                                          : SystemDockGlyph::Search)));
                     editor_.pendingIconPath.clear();
                     editor_.item->iconSource = editor_.pendingIcon;
                     editor_.item->icon.Reset();

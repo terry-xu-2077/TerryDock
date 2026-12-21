@@ -550,7 +550,8 @@ DockConfig Config::Load()
                 || item.id == L"__lightdock_search"
                 || item.id == L"__lightdock_clock"
                 || item.id == L"__lightdock_downloads"
-                || item.id == L"__lightdock_trash";
+                || item.id == L"__lightdock_trash"
+                || item.id == L"__lightdock_settings";
             if (isBuiltIn)
             {
                 config.apps.push_back(std::move(item));

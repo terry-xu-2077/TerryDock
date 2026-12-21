@@ -734,6 +734,26 @@ void GlassLayer::Sync(HWND foreground, bool reshape)
     }
 }
 
+void DockWindow::SetClickThrough(bool clickThrough)
+{
+    if (!hwnd_ || clickThrough_ == clickThrough)
+    {
+        return;
+    }
+
+    LONG_PTR exStyle = GetWindowLongPtrW(hwnd_, GWL_EXSTYLE);
+    if (clickThrough)
+    {
+        exStyle |= WS_EX_TRANSPARENT;
+    }
+    else
+    {
+        exStyle &= ~WS_EX_TRANSPARENT;
+    }
+    SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, exStyle);
+    clickThrough_ = clickThrough;
+}
+
 void DockWindow::SetBounds(int x, int y, int width, int height)
 {
     if (!hwnd_)
@@ -938,11 +958,11 @@ LRESULT DockWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
         const float x = static_cast<float>(screen.x - bounds.left);
         const float y = static_cast<float>(screen.y - bounds.top);
 
-        // During an Explorer drag the cursor may enter the transparent
-        // margins before the pointer reaches the visible panel. Keep the
-        // whole canvas as a temporary drop target while the left button is
-        // held, otherwise OLE reports HTTRANSPARENT and DragOver stops.
-        if ((GetKeyState(VK_LBUTTON) & 0x8000) != 0)
+        // During an active Explorer drag onto the dock, keep the whole canvas
+        // as a drop target so DragOver continues across transparent margins
+        // while reordering or hovering. Do not hijack ordinary left-button
+        // drags in other windows sitting in the transparent headroom above.
+        if (host_ && host_->IsExternalDragActive())
         {
             return HTCLIENT;
         }

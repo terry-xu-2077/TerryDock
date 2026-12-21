@@ -314,7 +314,7 @@ bool HitTestDock(float px, float py,
 {
     const D2D1_RECT_F rect = D2D1::RectF(
         frame.panelX - metrics.hitMargin,
-        geometry.panelY - metrics.hitMargin,
+        geometry.panelY,
         frame.panelX + frame.panelWidth + metrics.hitMargin,
         geometry.panelY + geometry.panelHeight + metrics.hitMargin);
 

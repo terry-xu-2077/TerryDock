@@ -28,6 +28,7 @@ public:
 
         /// Point is in surface (window) pixels.
         virtual bool HitTest(float x, float y) = 0;
+        virtual bool IsExternalDragActive() const { return false; }
 
         virtual void OnMouseMove(float x, float y) = 0;
         virtual void OnMouseButton(int button, bool down, float x, float y) = 0;
@@ -67,6 +68,7 @@ public:
 
     HWND Handle() const { return hwnd_; }
 
+    void SetClickThrough(bool clickThrough);
     void SetBounds(int x, int y, int width, int height);
 
     /// Reasserts the layered dock at the topmost z-order without activating it.
@@ -135,6 +137,7 @@ private:
     ULONG trashRegistration_ = 0;
     UINT taskbarCreatedMessage_ = 0;
     bool shellHookRegistered_ = false;
+    bool clickThrough_ = false;
     int hideIndicatorWidth_ = 0;
     int hideIndicatorHeight_ = 0;
     HDC hideIndicatorDC_ = nullptr;

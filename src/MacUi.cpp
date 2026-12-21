@@ -784,6 +784,7 @@ public:
 private:
     struct Level
     {
+        std::vector<MenuItem> ownedItems;
         const std::vector<MenuItem>* items = nullptr;
         HWND hwnd = nullptr;
         float scale = 1.0f;
@@ -886,7 +887,8 @@ private:
                    int parentIndex, const Level* parent)
     {
         auto level = std::make_unique<Level>();
-        level->items = &items;
+        level->ownedItems = items;
+        level->items = &level->ownedItems;
 
         HMONITOR monitor = MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST);
         MONITORINFO info{};
@@ -1220,12 +1222,18 @@ private:
                 continue;
             }
 
+            const bool draggingRow = drag_.active
+                && levels_[drag_.level].get() == &level
+                && drag_.dragIndex == static_cast<int>(i);
             const bool highlighted = item.enabled
-                && (level.hover == static_cast<int>(i)
-                    || level.childFor == static_cast<int>(i));
+                && (draggingRow
+                    || (!drag_.active
+                        && (level.hover == static_cast<int>(i)
+                            || level.childFor == static_cast<int>(i))));
             if (highlighted)
             {
-                FillRoundRect(rt, brush, r, kMenuItemRadius, row.accent);
+                FillRoundRect(rt, brush, r, kMenuItemRadius,
+                              draggingRow ? Fade(row.accent, 0.45f) : row.accent);
             }
 
             const D2D1_COLOR_F color = !item.enabled ? (options_.bubbleTip ? row.menuText : row.menuDisabledText)
@@ -1311,6 +1319,34 @@ private:
                 DrawChevron(rt, brush, r.right - 11.0f, cy, 8.0f, 0, color,
                             1.5f);
             }
+        }
+
+        if (drag_.active && levels_[drag_.level].get() == &level
+            && drag_.rangeStart >= 0 && drag_.rangeEnd >= drag_.rangeStart)
+        {
+            float lineY = 0.0f;
+            if (drag_.insertIndex <= drag_.rangeStart)
+            {
+                lineY = level.rects[drag_.rangeStart].top - 1.0f;
+            }
+            else if (drag_.insertIndex > drag_.rangeEnd)
+            {
+                lineY = level.rects[drag_.rangeEnd].bottom + 1.0f;
+            }
+            else
+            {
+                lineY = (level.rects[drag_.insertIndex - 1].bottom
+                         + level.rects[drag_.insertIndex].top) * 0.5f;
+            }
+            const D2D1_RECT_F& ref = level.rects[drag_.rangeStart];
+            const D2D1_RECT_F bar = D2D1::RectF(
+                ref.left + 8.0f, lineY - 1.25f,
+                ref.right - 8.0f, lineY + 1.25f);
+            FillRoundRect(rt, brush, bar, 1.25f, p.accent);
+            brush->SetColor(p.accent);
+            rt->FillEllipse(
+                D2D1::Ellipse(D2D1::Point2F(ref.left + 8.0f, lineY), 3.0f, 3.0f),
+                brush);
         }
 
         if (FAILED(rt->EndDraw()))
@@ -1529,6 +1565,116 @@ private:
         Finish(item.id);
     }
 
+    bool IsReorderable(const MenuItem& item) const
+    {
+        return options_.onReorder
+            && options_.reorderIdMax >= options_.reorderIdMin
+            && item.type == MenuItem::Type::Command
+            && item.enabled
+            && item.children.empty()
+            && item.id >= options_.reorderIdMin
+            && item.id <= options_.reorderIdMax;
+    }
+
+    void ComputeReorderRange(const Level& level, int index, int& start, int& end) const
+    {
+        start = index;
+        end = index;
+        const int count = static_cast<int>(level.ownedItems.size());
+        while (start > 0 && IsReorderable(level.ownedItems[start - 1]))
+        {
+            --start;
+        }
+        while (end + 1 < count && IsReorderable(level.ownedItems[end + 1]))
+        {
+            ++end;
+        }
+    }
+
+    void UpdateDragInsert(POINT point)
+    {
+        if (drag_.level < 0 || drag_.level >= static_cast<int>(levels_.size()))
+        {
+            return;
+        }
+        Level& level = *levels_[drag_.level];
+        const float localY = static_cast<float>(point.y - level.body.top) / level.scale;
+        int nextInsert = drag_.rangeEnd + 1;
+        for (int i = drag_.rangeStart; i <= drag_.rangeEnd; ++i)
+        {
+            const float mid = (level.rects[i].top + level.rects[i].bottom) * 0.5f;
+            if (localY < mid)
+            {
+                nextInsert = i;
+                break;
+            }
+        }
+        if (nextInsert != drag_.insertIndex)
+        {
+            drag_.insertIndex = nextInsert;
+            Render(level);
+        }
+    }
+
+    void CommitDrag()
+    {
+        if (!drag_.active || drag_.level < 0
+            || drag_.level >= static_cast<int>(levels_.size()))
+        {
+            return;
+        }
+        Level& level = *levels_[drag_.level];
+        const int from = drag_.dragIndex;
+        const int target = drag_.insertIndex > from
+            ? drag_.insertIndex - 1 : drag_.insertIndex;
+        if (target < drag_.rangeStart || target > drag_.rangeEnd || target == from)
+        {
+            Render(level);
+            return;
+        }
+
+        const UINT fromId = level.ownedItems[from].id;
+        const UINT toId = level.ownedItems[target].id;
+
+        std::vector<UINT> slotIds;
+        slotIds.reserve(static_cast<size_t>(drag_.rangeEnd - drag_.rangeStart + 1));
+        for (int i = drag_.rangeStart; i <= drag_.rangeEnd; ++i)
+        {
+            slotIds.push_back(level.ownedItems[i].id);
+        }
+
+        if (from < target)
+        {
+            std::rotate(level.ownedItems.begin() + from,
+                        level.ownedItems.begin() + from + 1,
+                        level.ownedItems.begin() + target + 1);
+            std::rotate(level.icons.begin() + from,
+                        level.icons.begin() + from + 1,
+                        level.icons.begin() + target + 1);
+        }
+        else
+        {
+            std::rotate(level.ownedItems.begin() + target,
+                        level.ownedItems.begin() + from,
+                        level.ownedItems.begin() + from + 1);
+            std::rotate(level.icons.begin() + target,
+                        level.icons.begin() + from,
+                        level.icons.begin() + from + 1);
+        }
+
+        for (int i = drag_.rangeStart; i <= drag_.rangeEnd; ++i)
+        {
+            level.ownedItems[i].id = slotIds[static_cast<size_t>(i - drag_.rangeStart)];
+        }
+
+        level.hover = target;
+        if (options_.onReorder)
+        {
+            options_.onReorder(fromId, toId);
+        }
+        Render(level);
+    }
+
     void HandleMouse(const MSG& message)
     {
         POINT point = message.pt;
@@ -1536,6 +1682,31 @@ private:
         {
         case WM_MOUSEMOVE:
         case WM_NCMOUSEMOVE:
+            if (drag_.pending)
+            {
+                if (!drag_.active)
+                {
+                    const int dx = std::abs(point.x - drag_.startPt.x);
+                    const int dy = std::abs(point.y - drag_.startPt.y);
+                    if (dx > 4 || dy > 4)
+                    {
+                        drag_.active = true;
+                        pendingOpen_.active = false;
+                        pendingClose_.active = false;
+                        if (drag_.level >= 0
+                            && drag_.level < static_cast<int>(levels_.size()))
+                        {
+                            SetCapture(levels_[drag_.level]->hwnd);
+                            Render(*levels_[drag_.level]);
+                        }
+                    }
+                }
+                if (drag_.active)
+                {
+                    UpdateDragInsert(point);
+                    break;
+                }
+            }
             HoverAt(point);
             break;
 
@@ -1548,6 +1719,7 @@ private:
         case WM_LBUTTONDBLCLK:
         case WM_RBUTTONDBLCLK:
         {
+            drag_ = {};
             const int levelIndex = LevelAt(point);
             if (levelIndex < 0)
             {
@@ -1560,6 +1732,18 @@ private:
             {
                 OpenChild(levelIndex, index, false);
             }
+            else if (message.message == WM_LBUTTONDOWN
+                     && index >= 0
+                     && IsReorderable((*levels_[levelIndex]->items)[index]))
+            {
+                drag_.pending = true;
+                drag_.level = levelIndex;
+                drag_.dragIndex = index;
+                drag_.insertIndex = index;
+                drag_.startPt = point;
+                ComputeReorderRange(*levels_[levelIndex], index,
+                                    drag_.rangeStart, drag_.rangeEnd);
+            }
             break;
         }
 
@@ -1568,7 +1752,38 @@ private:
         case WM_NCLBUTTONUP:
         case WM_NCRBUTTONUP:
         {
+            if (message.message == WM_LBUTTONUP && drag_.pending && drag_.active)
+            {
+                ReleaseCapture();
+                CommitDrag();
+                drag_ = {};
+                downInside_ = false;
+                break;
+            }
+            drag_ = {};
             const int levelIndex = LevelAt(point);
+            if ((message.message == WM_RBUTTONUP || message.message == WM_NCRBUTTONUP)
+                && options_.onRightClick && downInside_ && levelIndex >= 0)
+            {
+                const int index = ItemAt(levelIndex, point);
+                if (index >= 0)
+                {
+                    const MenuItem& item = (*levels_[levelIndex]->items)[index];
+                    if (item.type == MenuItem::Type::Command && item.enabled
+                        && item.children.empty()
+                        && options_.contextIdMax >= options_.contextIdMin
+                        && item.id >= options_.contextIdMin
+                        && item.id <= options_.contextIdMax)
+                    {
+                        downInside_ = false;
+                        if (options_.onRightClick(item.id, point))
+                        {
+                            Finish(0);
+                        }
+                        break;
+                    }
+                }
+            }
             if (downInside_ && levelIndex >= 0)
             {
                 const int index = ItemAt(levelIndex, point);
@@ -1650,9 +1865,26 @@ private:
 
     void Finish(UINT result)
     {
+        if (drag_.active)
+        {
+            ReleaseCapture();
+        }
+        drag_ = {};
         result_ = result;
         done_ = true;
     }
+
+    struct DragState
+    {
+        bool pending = false;
+        bool active = false;
+        int level = -1;
+        int dragIndex = -1;
+        int insertIndex = -1;
+        int rangeStart = -1;
+        int rangeEnd = -1;
+        POINT startPt{};
+    };
 
     HWND owner_ = nullptr;
     MenuOptions options_;
@@ -1664,6 +1896,7 @@ private:
     std::vector<std::unique_ptr<Level>> levels_;
     Pending pendingOpen_;
     Pending pendingClose_;
+    DragState drag_;
     bool downInside_ = false;
     bool done_ = false;
     UINT result_ = 0;
@@ -3464,6 +3697,25 @@ void Form::DrawControl(Control& c)
             const float rowBot = rowTop + 42.0f;
             const float rowCy = (rowTop + rowBot) * 0.5f;
 
+            const bool isDraggedRow = listDragActive_
+                && pressed_.target == Target::ListRow
+                && pressed_.index >= 0
+                && controls_[pressed_.index].get() == &c
+                && pressed_.subIndex == static_cast<int>(i);
+            const bool isHoveredRow = !listDragActive_
+                && hover_.target == Target::ListRow
+                && hover_.index >= 0
+                && controls_[hover_.index].get() == &c
+                && hover_.subIndex == static_cast<int>(i);
+            if (isDraggedRow || isHoveredRow)
+            {
+                FillRound(D2D1::RectF(c.row.left + 4.0f, rowTop + 2.0f,
+                                      c.row.right - 4.0f, rowBot - 2.0f),
+                          6.0f,
+                          isDraggedRow ? Fade(p.accent, 0.22f)
+                                       : Fade(p.text, 0.05f));
+            }
+
             if (i > 0)
             {
                 FillRect(D2D1::RectF(c.row.left + kRowPadX,
@@ -3565,6 +3817,24 @@ void Form::DrawControl(Control& c)
                     D2D1::Point2F(rcx - arm, rcy + arm),
                     brush_.Get(), 1.4f, RoundStroke());
             }
+        }
+
+        if (listDragActive_ && pressed_.target == Target::ListRow
+            && pressed_.index >= 0 && controls_[pressed_.index].get() == &c
+            && listDragInsert_ >= 0
+            && listDragInsert_ <= static_cast<int>(c.listCache.size()))
+        {
+            const float lineY = c.row.top
+                + static_cast<float>(listDragInsert_) * 42.0f;
+            const D2D1_RECT_F bar = D2D1::RectF(
+                c.row.left + kRowPadX, lineY - 1.25f,
+                c.row.right - kRowPadX, lineY + 1.25f);
+            FillRound(bar, 1.25f, p.accent);
+            brush_->SetColor(p.accent);
+            target_->FillEllipse(
+                D2D1::Ellipse(D2D1::Point2F(c.row.left + kRowPadX, lineY),
+                              3.2f, 3.2f),
+                brush_.Get());
         }
 
         if (c.dynamicDropFooter)
@@ -4034,6 +4304,16 @@ Form::Hit Form::HitTest(float x, float y) const
                                    static_cast<int>(r)};
                     }
                 }
+                if (c.onListReorder && c.listCache.size() > 1)
+                {
+                    const D2D1_RECT_F rowRect = D2D1::RectF(
+                        c.row.left, rowTop, c.row.right, rowTop + 42.0f);
+                    if (Contains(rowRect, px, py))
+                    {
+                        return Hit{Target::ListRow, static_cast<int>(i),
+                                   static_cast<int>(r)};
+                    }
+                }
             }
             break;
         }
@@ -4100,12 +4380,20 @@ void Form::SetSliderFromX(Control& control, float x)
 
 void Form::OnMouseDown(float x, float y)
 {
+    listDragActive_ = false;
+    listDragInsert_ = -1;
     const Hit hit = HitTest(x, y);
     pressed_ = hit;
     focusVisible_ = false;
     SetCapture(hwnd_);
 
-    if (hit.target == Target::Control)
+    if (hit.target == Target::ListRow)
+    {
+        SetFocus(hwnd_);
+        listDragStartY_ = y;
+        listDragInsert_ = hit.subIndex;
+    }
+    else if (hit.target == Target::Control)
     {
         Control& control = *controls_[hit.index];
         if (control.kind == Kind::Edit)
@@ -4158,6 +4446,43 @@ void Form::OnMouseMove(float x, float y)
         tracking_ = true;
     }
 
+    if (pressed_.target == Target::ListRow
+        && pressed_.index >= 0
+        && pressed_.index < static_cast<int>(controls_.size()))
+    {
+        Control& control = *controls_[pressed_.index];
+        if (!listDragActive_ && std::fabs(y - listDragStartY_) > 4.0f)
+        {
+            listDragActive_ = true;
+        }
+        if (listDragActive_)
+        {
+            const float py = y - PageOffset(pages_[page_]);
+            const int count = static_cast<int>(control.listCache.size());
+            int insertIdx = count;
+            for (int r = 0; r < count; ++r)
+            {
+                const float mid = control.row.top
+                    + (static_cast<float>(r) + 0.5f) * 42.0f;
+                if (py < mid)
+                {
+                    insertIdx = r;
+                    break;
+                }
+            }
+            if (insertIdx != listDragInsert_)
+            {
+                listDragInsert_ = insertIdx;
+                Invalidate();
+            }
+            else
+            {
+                Invalidate();
+            }
+        }
+        return;
+    }
+
     if (pressed_.target == Target::Control)
     {
         Control& control = *controls_[pressed_.index];
@@ -4204,10 +4529,34 @@ void Form::OnMouseMove(float x, float y)
 void Form::OnMouseUp(float x, float y)
 {
     const Hit pressed = pressed_;
+    const bool wasListDrag = listDragActive_;
+    const int dragInsert = listDragInsert_;
     pressed_ = Hit{};
+    listDragActive_ = false;
+    listDragInsert_ = -1;
     if (GetCapture() == hwnd_)
     {
         ReleaseCapture();
+    }
+
+    if (pressed.target == Target::ListRow && wasListDrag
+        && pressed.index >= 0
+        && pressed.index < static_cast<int>(controls_.size()))
+    {
+        Control& control = *controls_[pressed.index];
+        const int count = static_cast<int>(control.listCache.size());
+        const int from = pressed.subIndex;
+        const int target = dragInsert > from ? dragInsert - 1 : dragInsert;
+        if (control.onListReorder && from >= 0 && from < count
+            && target >= 0 && target < count && target != from)
+        {
+            control.onListReorder(static_cast<size_t>(from),
+                                  static_cast<size_t>(target));
+            Refresh();
+            return;
+        }
+        Invalidate();
+        return;
     }
 
     if (pressed.target == Target::Footer
@@ -4908,6 +5257,8 @@ LRESULT Form::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
             && reinterpret_cast<HWND>(lParam) != hwnd_)
         {
             pressed_ = Hit{};
+            listDragActive_ = false;
+            listDragInsert_ = -1;
             Invalidate();
         }
         return 0;

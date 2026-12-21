@@ -158,6 +158,17 @@ struct MenuOptions
     /// Called on every loop iteration while the menu is open (lets the dock
     /// keep animating underneath).
     std::function<void()> idle;
+
+    /// Optional drag-to-reorder support for a contiguous command ID range.
+    UINT reorderIdMin = 0;
+    UINT reorderIdMax = 0;
+    std::function<void(UINT fromId, UINT toId)> onReorder;
+
+    /// Optional right-click context menu handler for a command ID range.
+    /// Return true to dismiss the menu after handling, false to keep it open.
+    UINT contextIdMin = 0;
+    UINT contextIdMax = 0;
+    std::function<bool(UINT itemId, POINT screenPos)> onRightClick;
 };
 
 /// Shows a menu and blocks until it is dismissed. Returns the chosen id, or 0.
@@ -261,6 +272,7 @@ public:
         std::function<std::vector<ListItem>()> listProvider;
         std::function<void(size_t)> onListEdit;
         std::function<void(size_t)> onListRemove;
+        std::function<void(size_t, size_t)> onListReorder;
         std::vector<ListItem> listCache;
         std::vector<ComPtr<ID2D1Bitmap>> listBitmaps;
         std::vector<IWICBitmapSource*> listBitmapKeys;
@@ -413,6 +425,7 @@ private:
         ListRemove,
         GridItem,
         GridRemove,
+        ListRow,
         Nav,
         Footer,
         Thumb,
@@ -448,6 +461,9 @@ private:
 
     DropTarget* dropTarget_ = nullptr;
     bool dragHover_ = false;
+    bool listDragActive_ = false;
+    float listDragStartY_ = 0.0f;
+    int listDragInsert_ = -1;
 
     void CreateTextFormats();
     void CreateEditFonts();

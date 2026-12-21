@@ -35,6 +35,7 @@ public:
 
     // --- DockWindow::Host --------------------------------------------------
     bool HitTest(float x, float y) override;
+    bool IsExternalDragActive() const override { return externalDragActive_; }
     void OnMouseMove(float x, float y) override;
     void OnMouseButton(int button, bool down, float x, float y) override;
     void OnDpiChanged(int dpi) override;
@@ -113,6 +114,7 @@ private:
         kMenuTaskManager = 39,
         kMenuRun = 40,
         kMenuDesktop = 41,
+        kMenuToggleDockSettings = 42,
         kMenuAddRunningBase = 1000,
         kMenuCollectionRemoveEntryBase = 20000,
         kMenuCollectionItemBase = 30000,
@@ -453,6 +455,7 @@ private:
     IconLoader icons_;
 
     bool mouseActive_ = false;
+    bool cursorInDockBounds_ = false;
     float mouseX_ = 0.0f;
     float mouseY_ = 0.0f;
     float mousePhysicalX_ = 0.0f;

@@ -25,6 +25,7 @@ enum class DockItemKind
     DownloadsWidget,
     TrashWidget,
     SystemTray,
+    SystemSettings,
 
     /// Temporary icon for an unpinned app that currently owns taskbar windows.
     RunningTransient,
@@ -37,7 +38,8 @@ inline bool IsBuiltInDockKind(DockItemKind kind)
         || kind == DockItemKind::ClockWidget
         || kind == DockItemKind::DownloadsWidget
         || kind == DockItemKind::TrashWidget
-        || kind == DockItemKind::SystemTray;
+        || kind == DockItemKind::SystemTray
+        || kind == DockItemKind::SystemSettings;
 }
 
 inline bool IsPersistentDockKind(DockItemKind kind)
@@ -198,6 +200,7 @@ struct DockItem
 
     /// Countdown to the next bounce impulse while launching.
     float bounceTimer = 0.0f;
+    int launchBouncesRemaining = 0;
 
     /// Rebuilds `icon` from `iconSource` at the requested display size.
     ///
