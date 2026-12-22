@@ -170,15 +170,17 @@ bool IsBottomTaskbarWindow(HWND hwnd, HMONITOR targetMonitor)
         {
             return false;
         }
-        APPBARDATA abd{};
-        abd.cbSize = sizeof(abd);
-        abd.hWnd = hwnd;
-        if (SHAppBarMessage(ABM_GETTASKBARPOS, &abd))
-        {
-            return abd.uEdge == ABE_BOTTOM;
-        }
+        // Check window geometry directly instead of SHAppBarMessage(ABM_GETTASKBARPOS),
+        // which routes via FindWindowW("Shell_TrayWnd") and cannot share its
+        // memory handle through our TrayService proxy window.
         RECT rc{};
-        return GetWindowRect(hwnd, &rc) && rc.top >= midY;
+        if (!GetWindowRect(hwnd, &rc))
+        {
+            return false;
+        }
+        const LONG width = rc.right - rc.left;
+        const LONG height = rc.bottom - rc.top;
+        return width >= height && rc.top >= midY;
     }
 
     if (wcscmp(className, L"Shell_SecondaryTrayWnd") == 0)
