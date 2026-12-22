@@ -1501,25 +1501,22 @@ void DockRenderer::DrawCollectionIcon(const D2D1_RECT_F& iconLogicalRect,
         const D2D1_RECT_F cellRect = D2D1::RectF(left, top, left + cell, top + cell);
         const D2D1_ROUNDED_RECT miniRound = D2D1::RoundedRect(cellRect, miniR, miniR);
 
+        (void)lightPlate;
+        if (placeholder.a > 0.001f)
+        {
+            badgeBrush_->SetColor(placeholder);
+            rt_->FillRoundedRectangle(miniRound, badgeBrush_.Get());
+        }
+
         ID2D1Bitmap* bmp = previewBitmaps ? previewBitmaps[slot] : nullptr;
         if (bmp)
         {
-            badgeBrush_->SetColor(lightPlate
-                ? D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.06f)
-                : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.12f));
-            rt_->FillRoundedRectangle(miniRound, badgeBrush_.Get());
-
             if (PushRoundedClip(miniRound))
             {
                 rt_->DrawBitmap(bmp, cellRect, 1.0f,
                                 D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
                 PopClip();
             }
-        }
-        else
-        {
-            badgeBrush_->SetColor(placeholder);
-            rt_->FillRoundedRectangle(miniRound, badgeBrush_.Get());
         }
     }
 

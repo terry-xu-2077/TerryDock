@@ -650,8 +650,7 @@ bool App::ShowAlert(const std::wstring& title, const std::wstring& message,
 void App::LoadSettingsModel(const DockSettings& s)
 {
     SettingsEditor& m = settings_;
-    m.mode = s.panelMode == PanelMode::Fixed ? 0
-        : s.panelMode == PanelMode::Elastic ? 1 : 2;
+    m.hoverZoom = (s.panelMode != PanelMode::Static);
     m.edge = s.dockEdge == DockEdge::Top ? 1
         : s.dockEdge == DockEdge::Left ? 2
         : s.dockEdge == DockEdge::Right ? 3 : 0;
@@ -698,8 +697,7 @@ void App::PreviewSettings()
     const SettingsEditor& m = settings_;
     DockSettings& s = config_.settings;
 
-    s.panelMode = m.mode == 1 ? PanelMode::Elastic
-        : m.mode == 2 ? PanelMode::Static : PanelMode::Fixed;
+    s.panelMode = m.hoverZoom ? PanelMode::Elastic : PanelMode::Static;
     s.dockEdge = m.edge == 1 ? DockEdge::Top
         : m.edge == 2 ? DockEdge::Left
         : m.edge == 3 ? DockEdge::Right : DockEdge::Bottom;
@@ -1023,16 +1021,13 @@ bool App::ShowSettings(int initialPage)
                    {UiText(L"底部"), UiText(L"顶部"),
                     UiText(L"左侧（竖排）"), UiText(L"右侧（竖排）")});
     form.AddSlider(UiText(L"整体大小"), &m.overallScale, 50, 150, FormatPercent);
-    form.AddChoice(UiText(L"悬停放大"), &m.mode,
-                   {UiText(L"经典放大"),
-                    UiText(L"弹性跟随"),
-                    UiText(L"关闭")});
+    form.AddSwitch(UiText(L"悬停放大"), &m.hoverZoom);
     form.AddSlider(UiText(L"放大倍率"), &m.magnify, 10, 25, [](int value)
     {
         wchar_t text[16];
         swprintf(text, 16, L"%.1f×", static_cast<double>(value) / 10.0);
         return std::wstring(text);
-    }).visible = [this]() { return settings_.mode != 2; };
+    }).visible = [this]() { return settings_.hoverZoom; };
 
     form.AddSection(UiText(L"行为与系统"));
     form.AddSwitch(UiText(L"自动隐藏 Dock"), &m.autoHide,
@@ -2163,7 +2158,7 @@ bool App::EditItem(size_t index, int initialPage)
         };
         addColorSection(L"边框", &m.strokeColor, &m.strokeOpacity);
         addColorSection(L"底板", &m.topColor, &m.opacity);
-        addColorSection(L"缺省方块", &m.placeholderColor, &m.placeholderOpacity);
+        addColorSection(L"缩略图底板", &m.placeholderColor, &m.placeholderOpacity);
 
         form.AddSection(UiText(L"菜单"));
         AddMenuColorControls(form, m.customMenuColor, m.menuColor);

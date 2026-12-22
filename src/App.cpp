@@ -3194,9 +3194,8 @@ void App::Tick(double dt)
         // the dock never pops.
         // Fixed-panel expansion stays independent of the magnification
         // setting. The extra width is based only on unscaled icon dimensions.
-        constexpr float kFixedPanelStretchPerIcon = 0.42f;
-        const float fixedStretch = static_cast<float>(items_.size())
-            * metrics_.iconSize * kFixedPanelStretchPerIcon;
+        const float fixedStretch = (std::max)(
+            0.0f, geometry_.maxPanelWidth - geometry_.basePanelWidth);
         panelWidth_.target = geometry_.basePanelWidth
             + fixedStretch * hoverPresence_;
 

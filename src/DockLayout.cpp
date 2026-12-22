@@ -110,9 +110,27 @@ DockGeometry ComputeGeometry(int itemCount, const LayoutMetrics& metrics,
         count * metrics.iconSize + (count - 1.0f) * metrics.spacing
         + dividerSpace;
 
+    // Exact peak row expansion under the Gaussian magnification curve at the
+    // middle of the row (instead of falsely assuming every icon scales to peak
+    // simultaneously).
+    float maxExtraScaleSum = 0.0f;
+    if (metrics.magnification > 1.0f && metrics.sigmaFactor > 0.0f)
+    {
+        const float mid = (count - 1.0f) * 0.5f;
+        for (int i = 0; i < safeCount; ++i)
+        {
+            const float dist = std::fabs(static_cast<float>(i) - mid)
+                / metrics.sigmaFactor;
+            if (dist < 5.0f)
+            {
+                maxExtraScaleSum += std::exp(-0.5f * dist * dist);
+            }
+        }
+        maxExtraScaleSum *= (metrics.magnification - 1.0f);
+    }
+
     const float maxRowWidth =
-        count * metrics.iconSize * metrics.magnification
-        + (count - 1.0f) * metrics.spacing + dividerSpace;
+        baseRowWidth + maxExtraScaleSum * metrics.iconSize;
 
     DockGeometry geometry;
     geometry.basePanelWidth = baseRowWidth + metrics.paddingX * 2.0f;

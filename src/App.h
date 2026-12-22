@@ -381,7 +381,7 @@ private:
         /// (the live preview writes straight into the running config).
         DockSettings original;
 
-        int mode = 0;
+        bool hoverZoom = false;
         int edge = 0;
         int overallScale = 89;
         int monitorIndex = 0;
