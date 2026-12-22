@@ -810,9 +810,14 @@ std::wstring FormatByteSize(int64_t bytes)
     }
     return buffer;
 }
-DWORD WINAPI EmptyTrashWorker(LPVOID)
+DWORD WINAPI EmptyTrashWorker(LPVOID param)
 {
+    HWND dockHwnd = reinterpret_cast<HWND>(param);
     SHEmptyRecycleBinW(nullptr, nullptr, 0);
+    if (dockHwnd && IsWindow(dockHwnd))
+    {
+        PostMessageW(dockHwnd, WM_APP + 9, 0, 0);
+    }
     return 0;
 }
 
@@ -839,7 +844,8 @@ D2D1_COLOR_F DerivedPlateBottom(const D2D1_COLOR_F& top)
 }
 
 ComPtr<IWICBitmap> CreateSystemDockGlyph(IWICImagingFactory* wic,
-                                         SystemDockGlyph glyph)
+                                         SystemDockGlyph glyph,
+                                         COLORREF tint)
 {
     if (!wic)
     {
@@ -1119,7 +1125,7 @@ ComPtr<IWICBitmap> CreateSystemDockGlyph(IWICImagingFactory* wic,
                 const float lensCov = ClampF(0.5f - (radial - (innerR + 1.5f)), 0.0f, 1.0f);
                 if (lensCov > 0.0f)
                 {
-                    blendOver(pr, pg, pb, pa, 62.0f, 66.0f, 74.0f, lensCov * 0.65f);
+                    blendOver(pr, pg, pb, pa, 62.0f, 66.0f, 74.0f, lensCov * 0.22f);
                 }
 
                 // Bold ring + rounded handle union.
@@ -1135,9 +1141,13 @@ ComPtr<IWICBitmap> CreateSystemDockGlyph(IWICImagingFactory* wic,
                 const float bodyCov = ClampF(0.5f - bodySdf, 0.0f, 1.0f);
                 if (bodyCov > 0.0f)
                 {
-                    const float br = 248.0f - 30.0f * ty;
-                    const float bg = 250.0f - 28.0f * ty;
-                    const float bb = 252.0f - 24.0f * ty;
+                    const float tr = static_cast<float>(GetRValue(tint));
+                    const float tg = static_cast<float>(GetGValue(tint));
+                    const float tb = static_cast<float>(GetBValue(tint));
+                    const float shade = 1.04f - 0.12f * ty;
+                    const float br = ClampF(tr * shade, 0.0f, 255.0f);
+                    const float bg = ClampF(tg * shade, 0.0f, 255.0f);
+                    const float bb = ClampF(tb * shade, 0.0f, 255.0f);
                     blendOver(pr, pg, pb, pa, br, bg, bb, bodyCov);
                 }
 
@@ -1303,6 +1313,273 @@ ComPtr<IWICBitmap> CreateSystemDockGlyph(IWICImagingFactory* wic,
                     const float cg = 116.0f - 36.0f * ct;
                     const float cb = 200.0f - 44.0f * ct;
                     blendOver(pr, pg, pb, pa, cr, cg, cb, centerCov);
+                }
+
+                BYTE* pixel = pixels + static_cast<size_t>(y) * stride
+                    + static_cast<size_t>(x) * 4;
+                const BYTE alpha = static_cast<BYTE>(std::lround(ClampF(pa, 0.0f, 1.0f) * 255.0f));
+                pixel[3] = alpha;
+                pixel[2] = static_cast<BYTE>(
+                    (static_cast<unsigned int>(std::lround(ClampF(pr, 0.0f, 255.0f))) * alpha + 127) / 255);
+                pixel[1] = static_cast<BYTE>(
+                    (static_cast<unsigned int>(std::lround(ClampF(pg, 0.0f, 255.0f))) * alpha + 127) / 255);
+                pixel[0] = static_cast<BYTE>(
+                    (static_cast<unsigned int>(std::lround(ClampF(pb, 0.0f, 255.0f))) * alpha + 127) / 255);
+            }
+        }
+    }
+    else if (glyph == SystemDockGlyph::TrashEmpty || glyph == SystemDockGlyph::TrashFull)
+    {
+        // macOS-inspired frosted white tapered wastebasket (empty & full).
+        const bool full = (glyph == SystemDockGlyph::TrashFull);
+        constexpr float cx = 128.0f;
+        constexpr float yTop = 44.0f;
+        constexpr float yBot = 242.0f;
+        constexpr float halfWTop = 98.0f;
+        constexpr float halfWBot = 75.0f;
+        constexpr float ryRim = 18.0f;
+        constexpr float halfWIn = 88.5f;
+        constexpr float ryIn = 12.5f;
+        constexpr float botCornerR = 28.0f;
+
+        auto sdRoundRect = [](float x, float y, float rcx, float rcy,
+                              float hx, float hy, float r) -> float
+        {
+            const float qx = std::fabs(x - rcx) - (hx - r);
+            const float qy = std::fabs(y - rcy) - (hy - r);
+            const float ox = (std::max)(qx, 0.0f);
+            const float oy = (std::max)(qy, 0.0f);
+            return std::sqrt(ox * ox + oy * oy) + (std::min)((std::max)(qx, qy), 0.0f) - r;
+        };
+
+        auto blendOver = [](float& dr, float& dg, float& db, float& da,
+                            float sr, float sg, float sb, float sa)
+        {
+            sa = ClampF(sa, 0.0f, 1.0f);
+            const float outA = sa + da * (1.0f - sa);
+            if (outA <= 0.0f) return;
+            dr = (sr * sa + dr * da * (1.0f - sa)) / outA;
+            dg = (sg * sa + dg * da * (1.0f - sa)) / outA;
+            db = (sb * sa + db * da * (1.0f - sa)) / outA;
+            da = outA;
+        };
+
+        // Tapered outer body SDF (from yTop to yBot with rounded bottom corners).
+        auto sdBody = [&](float fx, float fy) -> float
+        {
+            const float t = ClampF((fy - yTop) / (yBot - yTop), 0.0f, 1.0f);
+            const float hw = halfWTop + (halfWBot - halfWTop) * t;
+            if (fy < yTop)
+            {
+                return sdRoundRect(fx, fy, cx, yTop, halfWTop, ryRim, ryRim);
+            }
+            const float bodyCy = (yTop + yBot) * 0.5f;
+            const float bodyHy = (yBot - yTop) * 0.5f;
+            if (fy > yBot - botCornerR)
+            {
+                const float r = botCornerR;
+                const float innerHw = (std::max)(1.0f, halfWBot - r + (halfWTop - halfWBot) * (1.0f - t) * 0.6f);
+                const float dx = std::fabs(fx - cx) - innerHw;
+                const float dy = fy - (yBot - r);
+                const float ox = (std::max)(dx, 0.0f);
+                const float oy = (std::max)(dy, 0.0f);
+                return std::sqrt(ox * ox + oy * oy) + (std::min)((std::max)(dx, dy), 0.0f) - r;
+            }
+            return (std::max)(std::fabs(fx - cx) - hw, std::fabs(fy - bodyCy) - bodyHy);
+        };
+
+        for (int y = 6; y < 254; ++y)
+        {
+            const float fy = static_cast<float>(y) + 0.5f;
+            const float vt = ClampF((fy - yTop) / (yBot - yTop), 0.0f, 1.0f);
+            const float hw = halfWTop + (halfWBot - halfWTop) * vt;
+
+            for (int x = 12; x < 244; ++x)
+            {
+                const float fx = static_cast<float>(x) + 0.5f;
+                const float u = ClampF((fx - cx) / (std::max)(1.0f, hw), -1.0f, 1.0f);
+
+                float pr = 0.0f, pg = 0.0f, pb = 0.0f, pa = 0.0f;
+
+                // Subtle soft drop shadow under the base.
+                const float shDist = sdRoundRect(fx, fy, cx, yBot + 4.0f, halfWBot - 4.0f, 7.0f, 7.0f);
+                if (shDist < 9.0f)
+                {
+                    const float shAlpha = ClampF((9.0f - shDist) / 14.0f, 0.0f, 1.0f) * 0.22f;
+                    blendOver(pr, pg, pb, pa, 18.0f, 22.0f, 28.0f, shAlpha);
+                }
+
+                // 1. Back rim + inner concave cavity.
+                const float rimOuterSdf = sdRoundRect(fx, fy, cx, yTop, halfWTop, ryRim, ryRim);
+                const float rimInnerSdf = sdRoundRect(fx, fy, cx, yTop, halfWIn, ryIn, ryIn);
+                const float rimOuterCov = ClampF(0.5f - rimOuterSdf, 0.0f, 1.0f);
+                const float rimInnerCov = ClampF(0.5f - rimInnerSdf, 0.0f, 1.0f);
+
+                if (rimOuterCov > 0.0f)
+                {
+                    // Back rim ring.
+                    const float rimShade = 246.0f - 14.0f * (u * u);
+                    blendOver(pr, pg, pb, pa, rimShade, rimShade + 1.0f, rimShade + 3.0f, rimOuterCov);
+                }
+                if (rimInnerCov > 0.0f)
+                {
+                    // Inner concave cavity (darker at back/top, lighter toward front).
+                    const float cavT = ClampF((fy - (yTop - ryIn)) / (2.0f * ryIn), 0.0f, 1.0f);
+                    const float cavBase = 152.0f + 50.0f * cavT - 16.0f * (u * u);
+                    blendOver(pr, pg, pb, pa, cavBase, cavBase + 2.0f, cavBase + 5.0f, rimInnerCov);
+                }
+
+                // 2. Crumpled colorful papers peeking out the top (full state only).
+                if (full && fy <= yTop + ryRim + 6.0f)
+                {
+                    // Helper: rotated rounded quad for a crumpled paper piece.
+                    auto paperQuad = [&](float pcx, float pcy, float angle,
+                                         float phx, float phy, float prRad,
+                                         float& lx, float& ly) -> float
+                    {
+                        const float ca = std::cos(angle);
+                        const float sa = std::sin(angle);
+                        const float dx = fx - pcx;
+                        const float dy = fy - pcy;
+                        lx = dx * ca + dy * sa;
+                        ly = -dx * sa + dy * ca;
+                        // Subtle organic edge waviness for crumpled look.
+                        const float wave = 2.2f * std::sin(lx * 0.16f + ly * 0.11f);
+                        return sdRoundRect(lx, ly, 0.0f, 0.0f, phx, phy, prRad) + wave;
+                    };
+
+                    // Paper A (left): crumpled newspaper sheet with subtle ink lines.
+                    {
+                        float lx = 0.0f, ly = 0.0f;
+                        const float d = paperQuad(78.0f, 34.0f, -0.34f, 27.0f, 21.0f, 6.0f, lx, ly);
+                        const float cov = ClampF(0.5f - d, 0.0f, 1.0f);
+                        if (cov > 0.0f)
+                        {
+                            const float fold = 0.5f + 0.5f * std::sin(lx * 0.14f - ly * 0.09f);
+                            float g = 186.0f + 46.0f * fold - 18.0f * ClampF((ly + 18.0f) / 36.0f, 0.0f, 1.0f);
+                            // Faint printed text stripes.
+                            const float stripe = std::sin(ly * 1.15f);
+                            if (stripe > 0.65f && std::fabs(lx) < 16.0f)
+                            {
+                                g -= 48.0f;
+                            }
+                            blendOver(pr, pg, pb, pa, g, g + 1.0f, g + 3.0f, cov);
+                        }
+                    }
+
+                    // Paper B (center-left): golden-yellow crumpled sticky/sheet.
+                    {
+                        float lx = 0.0f, ly = 0.0f;
+                        const float d = paperQuad(112.0f, 40.0f, 0.24f, 21.0f, 18.0f, 5.0f, lx, ly);
+                        const float cov = ClampF(0.5f - d, 0.0f, 1.0f);
+                        if (cov > 0.0f)
+                        {
+                            const float fold = 0.5f + 0.5f * std::sin(lx * 0.19f + ly * 0.12f);
+                            const float r = 228.0f + 24.0f * fold;
+                            const float g = 186.0f + 34.0f * fold;
+                            const float b = 32.0f + 26.0f * fold;
+                            blendOver(pr, pg, pb, pa, r, g, b, cov);
+                        }
+                    }
+
+                    // Paper C (center-right): macOS rainbow-gradient photo card.
+                    {
+                        float lx = 0.0f, ly = 0.0f;
+                        const float d = paperQuad(150.0f, 34.0f, 0.28f, 28.0f, 22.0f, 6.0f, lx, ly);
+                        const float cov = ClampF(0.5f - d, 0.0f, 1.0f);
+                        if (cov > 0.0f)
+                        {
+                            const bool border = d > -3.5f;
+                            if (border)
+                            {
+                                blendOver(pr, pg, pb, pa, 245.0f, 247.0f, 250.0f, cov);
+                            }
+                            else
+                            {
+                                const float gx = ClampF((lx + 22.0f) / 44.0f, 0.0f, 1.0f);
+                                const float gy = ClampF((ly + 18.0f) / 36.0f, 0.0f, 1.0f);
+                                const float r = ClampF(72.0f + 183.0f * gy + 70.0f * gx, 0.0f, 255.0f);
+                                const float g = ClampF(198.0f - 82.0f * gy + 48.0f * (1.0f - std::fabs(gx - 0.5f) * 2.0f), 0.0f, 255.0f);
+                                const float b = ClampF(252.0f - 180.0f * gy, 0.0f, 255.0f);
+                                blendOver(pr, pg, pb, pa, r, g, b, cov);
+                            }
+                        }
+                    }
+
+                    // Paper D (right): vibrant sky-blue crumpled paper.
+                    {
+                        float lx = 0.0f, ly = 0.0f;
+                        const float d = paperQuad(186.0f, 36.0f, -0.22f, 21.0f, 21.0f, 6.0f, lx, ly);
+                        const float cov = ClampF(0.5f - d, 0.0f, 1.0f);
+                        if (cov > 0.0f)
+                        {
+                            const float fold = 0.5f + 0.5f * std::sin(lx * 0.22f - ly * 0.14f);
+                            const float r = 34.0f + 46.0f * fold;
+                            const float g = 148.0f + 48.0f * fold;
+                            const float b = 224.0f + 26.0f * fold;
+                            blendOver(pr, pg, pb, pa, r, g, b, cov);
+                        }
+                    }
+                }
+
+                // 3. Front frosted translucent wastebasket body (below top curve).
+                const float bodySdf = sdBody(fx, fy);
+                const float bodyCov = ClampF(0.5f - bodySdf, 0.0f, 1.0f);
+                // Front wall begins at the front arc of the rim opening.
+                const float rimFrontArcY = yTop + ryIn * std::sqrt((std::max)(0.0f, 1.0f - ClampF((fx - cx) / halfWIn, -1.0f, 1.0f) * ClampF((fx - cx) / halfWIn, -1.0f, 1.0f)));
+                const float frontWallMask = ClampF(fy - (rimFrontArcY - 0.5f), 0.0f, 1.0f);
+                const float frontBodyCov = bodyCov * frontWallMask;
+
+                if (frontBodyCov > 0.0f)
+                {
+                    // Cylindrical pearl-white frosted shading.
+                    const float edgeDark = std::pow(std::fabs(u), 2.4f) * 28.0f;
+                    const float specBand = std::exp(-std::pow((u + 0.34f) / 0.34f, 2.0f)) * 18.0f;
+                    const float rightRimGlow = std::exp(-std::pow((u - 0.84f) / 0.16f, 2.0f)) * 14.0f;
+                    const float botFrostGlow = std::pow(vt, 3.0f) * 14.0f;
+                    float fr = 220.0f - edgeDark + specBand + rightRimGlow + botFrostGlow - vt * 8.0f;
+                    float fg = 222.0f - edgeDark + specBand + rightRimGlow + botFrostGlow - vt * 8.0f;
+                    float fb = 226.0f - edgeDark + specBand + rightRimGlow + botFrostGlow - vt * 7.0f;
+
+                    if (full)
+                    {
+                        // Soft diffused shadows & pastel tints of crumpled papers behind the frosted front wall.
+                        auto softBlob = [&](float bx, float by, float br, float tintR, float tintG, float tintB, float strength)
+                        {
+                            const float d2 = (fx - bx) * (fx - bx) + (fy - by) * (fy - by);
+                            const float w = std::exp(-d2 / (2.0f * br * br)) * strength;
+                            fr = fr * (1.0f - w) + tintR * w;
+                            fg = fg * (1.0f - w) + tintG * w;
+                            fb = fb * (1.0f - w) + tintB * w;
+                        };
+                        softBlob(92.0f, 114.0f, 28.0f, 148.0f, 152.0f, 158.0f, 0.24f);
+                        softBlob(124.0f, 108.0f, 24.0f, 224.0f, 198.0f, 118.0f, 0.18f);
+                        softBlob(156.0f, 122.0f, 30.0f, 195.0f, 152.0f, 178.0f, 0.16f);
+                        softBlob(174.0f, 104.0f, 24.0f, 118.0f, 174.0f, 226.0f, 0.16f);
+                        softBlob(128.0f, 162.0f, 40.0f, 176.0f, 180.0f, 186.0f, 0.18f);
+                    }
+
+                    blendOver(pr, pg, pb, pa,
+                              ClampF(fr, 0.0f, 255.0f),
+                              ClampF(fg, 0.0f, 255.0f),
+                              ClampF(fb, 0.0f, 255.0f),
+                              frontBodyCov * 0.96f);
+                }
+
+                // 4. Front lip of the rim drawn on top of the papers so papers sit inside.
+                if (fy >= yTop - 1.0f && rimOuterCov > 0.0f && rimInnerCov < 1.0f)
+                {
+                    const float lipCov = rimOuterCov * (1.0f - rimInnerCov);
+                    if (lipCov > 0.0f)
+                    {
+                        const float lipBright = 250.0f - 10.0f * (u * u);
+                        blendOver(pr, pg, pb, pa, lipBright, lipBright + 1.0f, lipBright + 2.0f, lipCov);
+                    }
+                }
+
+                if (pa <= 0.0f)
+                {
+                    continue;
                 }
 
                 BYTE* pixel = pixels + static_cast<size_t>(y) * stride

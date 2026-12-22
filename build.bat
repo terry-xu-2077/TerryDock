@@ -62,7 +62,7 @@ if errorlevel 1 goto :dock_stopped
 
 if %DOCK_STOP_WAIT% GEQ 10 goto :force_stop_dock
 set /a "DOCK_STOP_WAIT+=1" >nul
-timeout /t 1 /nobreak >nul
+ping -n 2 127.0.0.1 >nul
 goto :wait_for_dock
 
 :force_stop_dock
@@ -73,7 +73,7 @@ if errorlevel 1 (
     goto :fail
 )
 rem Give Explorer a moment to discard any stale AppBar registration.
-timeout /t 2 /nobreak >nul
+ping -n 3 127.0.0.1 >nul
 
 :dock_stopped
 echo       Stopped.

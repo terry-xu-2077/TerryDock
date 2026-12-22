@@ -7,8 +7,8 @@
 namespace ld::clock_digits
 {
 
-// Fixed artwork for the dock clock, drawn from HarmonyOS Sans SC Medium.
-// HarmonyOS Sans SC is copyright 2021 Huawei Device Co., Ltd.
+// Fixed artwork for the dock clock, extracted from HarmonyOS Sans SC
+// (Light, Medium, Bold). HarmonyOS Sans SC is copyright 2021 Huawei Device Co., Ltd.
 enum class Op { Move, Line, Quadratic, Close };
 
 struct Command
@@ -18,7 +18,263 @@ struct Command
     D2D1_POINT_2F control{};
 };
 
-inline constexpr Command kDigit0[] = {
+inline constexpr Command kLightDigit0[] = {
+    {Op::Move, {276, 10}},
+    {Op::Quadratic, {109.5, -86}, {168, 10}},
+    {Op::Quadratic, {51, -366}, {51, -182}},
+    {Op::Quadratic, {109.5, -647.5}, {51, -551}},
+    {Op::Quadratic, {276, -744}, {168, -744}},
+    {Op::Quadratic, {444, -648}, {385, -744}},
+    {Op::Quadratic, {503, -366}, {503, -552}},
+    {Op::Quadratic, {444, -86}, {503, -182}},
+    {Op::Quadratic, {276, 10}, {385, 10}},
+    {Op::Close},
+    {Op::Move, {276, -45}},
+    {Op::Quadratic, {439, -366}, {439, -45}},
+    {Op::Quadratic, {276, -690}, {439, -690}},
+    {Op::Quadratic, {114, -366}, {114, -690}},
+    {Op::Quadratic, {276, -45}, {114, -45}},
+    {Op::Close},
+};
+
+inline constexpr Command kLightDigit1[] = {
+    {Op::Move, {105, -554}},
+    {Op::Line, {105, -615}},
+    {Op::Line, {307, -733}},
+    {Op::Line, {352, -733}},
+    {Op::Line, {352, 0}},
+    {Op::Line, {293, 0}},
+    {Op::Line, {293, -661}},
+    {Op::Close},
+};
+
+inline constexpr Command kLightDigit2[] = {
+    {Op::Move, {139, -53}},
+    {Op::Line, {499, -53}},
+    {Op::Line, {499, 0}},
+    {Op::Line, {49, 0}},
+    {Op::Line, {49, -38}},
+    {Op::Line, {307, -337}},
+    {Op::Quadratic, {391, -449.5}, {367, -405}},
+    {Op::Quadratic, {415, -544}, {415, -494}},
+    {Op::Quadratic, {376.5, -650.5}, {415, -611}},
+    {Op::Quadratic, {276, -690}, {338, -690}},
+    {Op::Quadratic, {173, -653.5}, {218, -690}},
+    {Op::Quadratic, {107, -551}, {128, -617}},
+    {Op::Line, {60, -578}},
+    {Op::Quadratic, {142.5, -701}, {82, -658}},
+    {Op::Quadratic, {280, -744}, {203, -744}},
+    {Op::Quadratic, {382, -720}, {337, -744}},
+    {Op::Quadratic, {452.5, -651.5}, {427, -696}},
+    {Op::Quadratic, {478, -547}, {478, -607}},
+    {Op::Quadratic, {449, -431}, {478, -485}},
+    {Op::Quadratic, {351, -300}, {420, -377}},
+    {Op::Close},
+};
+
+inline constexpr Command kLightDigit3[] = {
+    {Op::Move, {497, -203}},
+    {Op::Quadratic, {468.5, -90.5}, {497, -139}},
+    {Op::Quadratic, {389.5, -16}, {440, -42}},
+    {Op::Quadratic, {276, 10}, {339, 10}},
+    {Op::Quadratic, {134, -30.5}, {198, 10}},
+    {Op::Quadratic, {48, -146}, {70, -71}},
+    {Op::Line, {95, -174}},
+    {Op::Quadratic, {165, -77.5}, {115, -111}},
+    {Op::Quadratic, {276, -44}, {215, -44}},
+    {Op::Quadratic, {389.5, -88}, {346, -44}},
+    {Op::Quadratic, {433, -203}, {433, -132}},
+    {Op::Quadratic, {384.5, -316.5}, {433, -276}},
+    {Op::Quadratic, {245, -357}, {336, -357}},
+    {Op::Line, {203, -357}},
+    {Op::Line, {204, -411}},
+    {Op::Line, {249, -411}},
+    {Op::Quadratic, {364.5, -451}, {324, -411}},
+    {Op::Quadratic, {405, -554}, {405, -491}},
+    {Op::Quadratic, {368, -651.5}, {405, -614}},
+    {Op::Quadratic, {269, -689}, {331, -689}},
+    {Op::Quadratic, {170.5, -656.5}, {212, -689}},
+    {Op::Quadratic, {108, -562}, {129, -624}},
+    {Op::Line, {60, -589}},
+    {Op::Quadratic, {140.5, -704}, {84, -665}},
+    {Op::Quadratic, {272, -743}, {197, -743}},
+    {Op::Quadratic, {415, -691}, {362, -743}},
+    {Op::Quadratic, {468, -555}, {468, -639}},
+    {Op::Quadratic, {439.5, -452}, {468, -496}},
+    {Op::Quadratic, {355, -390}, {411, -408}},
+    {Op::Quadratic, {460.5, -323}, {424, -371}},
+    {Op::Quadratic, {497, -203}, {497, -275}},
+    {Op::Close},
+};
+
+inline constexpr Command kLightDigit4[] = {
+    {Op::Move, {427, -443}},
+    {Op::Line, {427, -225}},
+    {Op::Line, {538, -225}},
+    {Op::Line, {538, -173}},
+    {Op::Line, {427, -173}},
+    {Op::Line, {427, 0}},
+    {Op::Line, {368, 0}},
+    {Op::Line, {368, -173}},
+    {Op::Line, {40, -173}},
+    {Op::Line, {40, -214}},
+    {Op::Line, {327, -733}},
+    {Op::Line, {392, -733}},
+    {Op::Line, {110, -225}},
+    {Op::Line, {368, -225}},
+    {Op::Line, {368, -443}},
+    {Op::Close},
+};
+
+inline constexpr Command kLightDigit5[] = {
+    {Op::Move, {498, -227}},
+    {Op::Quadratic, {469, -104}, {498, -158}},
+    {Op::Quadratic, {388, -20}, {440, -50}},
+    {Op::Quadratic, {270, 10}, {336, 10}},
+    {Op::Quadratic, {146, -25}, {200, 10}},
+    {Op::Quadratic, {68, -128}, {92, -60}},
+    {Op::Line, {116, -156}},
+    {Op::Quadratic, {176.5, -72.5}, {137, -101}},
+    {Op::Quadratic, {270, -44}, {216, -44}},
+    {Op::Quadratic, {391.5, -95}, {347, -44}},
+    {Op::Quadratic, {436, -225}, {436, -146}},
+    {Op::Quadratic, {392.5, -354}, {436, -303}},
+    {Op::Quadratic, {272, -405}, {349, -405}},
+    {Op::Quadratic, {122, -321}, {179, -405}},
+    {Op::Line, {86, -339}},
+    {Op::Line, {138, -734}},
+    {Op::Line, {464, -734}},
+    {Op::Line, {464, -681}},
+    {Op::Line, {189, -681}},
+    {Op::Line, {152, -414}},
+    {Op::Quadratic, {280, -459}, {203, -459}},
+    {Op::Quadratic, {392.5, -429.5}, {343, -459}},
+    {Op::Quadratic, {470, -347}, {442, -400}},
+    {Op::Quadratic, {498, -227}, {498, -294}},
+    {Op::Close},
+};
+
+inline constexpr Command kLightDigit6[] = {
+    {Op::Move, {512, -220}},
+    {Op::Quadratic, {483, -102.5}, {512, -155}},
+    {Op::Quadratic, {402, -20}, {454, -50}},
+    {Op::Quadratic, {284, 10}, {350, 10}},
+    {Op::Quadratic, {165, -19.5}, {217, 10}},
+    {Op::Quadratic, {84.5, -101}, {113, -49}},
+    {Op::Quadratic, {56, -218}, {56, -153}},
+    {Op::Quadratic, {75.5, -318}, {56, -272}},
+    {Op::Quadratic, {139, -436}, {95, -364}},
+    {Op::Line, {325, -733}},
+    {Op::Line, {392, -733}},
+    {Op::Line, {219, -456}},
+    {Op::Line, {193, -418}},
+    {Op::Quadratic, {293, -447}, {236, -447}},
+    {Op::Quadratic, {408.5, -416.5}, {359, -447}},
+    {Op::Quadratic, {485, -334.5}, {458, -386}},
+    {Op::Quadratic, {512, -220}, {512, -283}},
+    {Op::Close},
+    {Op::Move, {449, -218}},
+    {Op::Quadratic, {405.5, -343.5}, {449, -295}},
+    {Op::Quadratic, {286, -392}, {362, -392}},
+    {Op::Quadratic, {197, -368}, {235, -392}},
+    {Op::Quadratic, {139, -303.5}, {159, -344}},
+    {Op::Quadratic, {119, -215}, {119, -263}},
+    {Op::Quadratic, {164.5, -92}, {119, -140}},
+    {Op::Quadratic, {284, -44}, {210, -44}},
+    {Op::Quadratic, {403.5, -92.5}, {358, -44}},
+    {Op::Quadratic, {449, -218}, {449, -141}},
+    {Op::Close},
+};
+
+inline constexpr Command kLightDigit7[] = {
+    {Op::Move, {428, -681}},
+    {Op::Line, {57, -681}},
+    {Op::Line, {57, -733}},
+    {Op::Line, {497, -733}},
+    {Op::Line, {497, -699}},
+    {Op::Line, {220, 0}},
+    {Op::Line, {154, 0}},
+    {Op::Close},
+};
+
+inline constexpr Command kLightDigit8[] = {
+    {Op::Move, {505, -204}},
+    {Op::Quadratic, {476, -94.5}, {505, -143}},
+    {Op::Quadratic, {395, -18}, {447, -46}},
+    {Op::Quadratic, {277, 10}, {343, 10}},
+    {Op::Quadratic, {158, -18}, {210, 10}},
+    {Op::Quadratic, {77, -94.5}, {106, -46}},
+    {Op::Quadratic, {48, -204}, {48, -143}},
+    {Op::Quadratic, {84.5, -323}, {48, -272}},
+    {Op::Quadratic, {184, -397}, {121, -374}},
+    {Op::Quadratic, {103.5, -460}, {133, -417}},
+    {Op::Quadratic, {74, -558}, {74, -503}},
+    {Op::Quadratic, {99.5, -651.5}, {74, -609}},
+    {Op::Quadratic, {171.5, -719}, {125, -694}},
+    {Op::Quadratic, {277, -744}, {218, -744}},
+    {Op::Quadratic, {382, -719}, {336, -744}},
+    {Op::Quadratic, {453, -651.5}, {428, -694}},
+    {Op::Quadratic, {478, -558}, {478, -609}},
+    {Op::Quadratic, {449, -460}, {478, -503}},
+    {Op::Quadratic, {369, -397}, {420, -417}},
+    {Op::Quadratic, {468.5, -323.5}, {432, -375}},
+    {Op::Quadratic, {505, -204}, {505, -272}},
+    {Op::Close},
+    {Op::Move, {135, -556}},
+    {Op::Quadratic, {173, -460}, {135, -497}},
+    {Op::Quadratic, {277, -423}, {211, -423}},
+    {Op::Quadratic, {381, -460}, {343, -423}},
+    {Op::Quadratic, {419, -556}, {419, -497}},
+    {Op::Quadratic, {380, -653}, {419, -615}},
+    {Op::Quadratic, {277, -691}, {341, -691}},
+    {Op::Quadratic, {173.5, -653}, {212, -691}},
+    {Op::Quadratic, {135, -556}, {135, -615}},
+    {Op::Close},
+    {Op::Move, {443, -206}},
+    {Op::Quadratic, {397.5, -323.5}, {443, -279}},
+    {Op::Quadratic, {277, -368}, {352, -368}},
+    {Op::Quadratic, {156.5, -323.5}, {202, -368}},
+    {Op::Quadratic, {111, -206}, {111, -279}},
+    {Op::Quadratic, {156.5, -88.5}, {111, -133}},
+    {Op::Quadratic, {277, -44}, {202, -44}},
+    {Op::Quadratic, {397, -88.5}, {351, -44}},
+    {Op::Quadratic, {443, -206}, {443, -133}},
+    {Op::Close},
+};
+
+inline constexpr Command kLightDigit9[] = {
+    {Op::Move, {498, -516}},
+    {Op::Quadratic, {478.5, -415}, {498, -461}},
+    {Op::Quadratic, {415, -298}, {459, -369}},
+    {Op::Line, {229, -1}},
+    {Op::Line, {162, -1}},
+    {Op::Line, {335, -277}},
+    {Op::Line, {361, -315}},
+    {Op::Quadratic, {261, -287}, {317, -287}},
+    {Op::Quadratic, {145.5, -317}, {195, -287}},
+    {Op::Quadratic, {69, -398.5}, {96, -347}},
+    {Op::Quadratic, {42, -513}, {42, -450}},
+    {Op::Quadratic, {71, -630.5}, {42, -578}},
+    {Op::Quadratic, {152, -713.5}, {100, -683}},
+    {Op::Quadratic, {270, -744}, {204, -744}},
+    {Op::Quadratic, {389, -714.5}, {337, -744}},
+    {Op::Quadratic, {469.5, -633}, {441, -685}},
+    {Op::Quadratic, {498, -516}, {498, -581}},
+    {Op::Close},
+    {Op::Move, {435, -519}},
+    {Op::Quadratic, {389.5, -642.5}, {435, -595}},
+    {Op::Quadratic, {270, -690}, {344, -690}},
+    {Op::Quadratic, {150.5, -641}, {196, -690}},
+    {Op::Quadratic, {105, -515}, {105, -592}},
+    {Op::Quadratic, {148.5, -390.5}, {105, -439}},
+    {Op::Quadratic, {268, -342}, {192, -342}},
+    {Op::Quadratic, {357, -366}, {319, -342}},
+    {Op::Quadratic, {415, -430}, {395, -390}},
+    {Op::Quadratic, {435, -519}, {435, -470}},
+    {Op::Close},
+};
+
+inline constexpr Command kMediumDigit0[] = {
     {Op::Move, {290, 11}},
     {Op::Quadratic, {109.5, -85}, {173, 11}},
     {Op::Quadratic, {46, -366}, {46, -181}},
@@ -41,7 +297,7 @@ inline constexpr Command kDigit0[] = {
     {Op::Close},
 };
 
-inline constexpr Command kDigit1[] = {
+inline constexpr Command kMediumDigit1[] = {
     {Op::Move, {95, -501}},
     {Op::Line, {95, -608}},
     {Op::Line, {312, -733}},
@@ -52,7 +308,7 @@ inline constexpr Command kDigit1[] = {
     {Op::Close},
 };
 
-inline constexpr Command kDigit2[] = {
+inline constexpr Command kMediumDigit2[] = {
     {Op::Move, {210, -95}},
     {Op::Line, {529, -95}},
     {Op::Line, {529, 0}},
@@ -76,7 +332,7 @@ inline constexpr Command kDigit2[] = {
     {Op::Close},
 };
 
-inline constexpr Command kDigit3[] = {
+inline constexpr Command kMediumDigit3[] = {
     {Op::Move, {527, -206}},
     {Op::Quadratic, {494.5, -89}, {527, -138}},
     {Op::Quadratic, {407, -14.5}, {462, -40}},
@@ -111,7 +367,7 @@ inline constexpr Command kDigit3[] = {
     {Op::Close},
 };
 
-inline constexpr Command kDigit4[] = {
+inline constexpr Command kMediumDigit4[] = {
     {Op::Move, {463, -444}},
     {Op::Line, {463, -250}},
     {Op::Line, {567, -250}},
@@ -130,7 +386,7 @@ inline constexpr Command kDigit4[] = {
     {Op::Close},
 };
 
-inline constexpr Command kDigit5[] = {
+inline constexpr Command kMediumDigit5[] = {
     {Op::Move, {525, -233}},
     {Op::Quadratic, {493, -104.5}, {525, -160}},
     {Op::Quadratic, {405.5, -19}, {461, -49}},
@@ -158,7 +414,7 @@ inline constexpr Command kDigit5[] = {
     {Op::Close},
 };
 
-inline constexpr Command kDigit6[] = {
+inline constexpr Command kMediumDigit6[] = {
     {Op::Move, {541, -227}},
     {Op::Quadratic, {509, -104.5}, {541, -159}},
     {Op::Quadratic, {421, -19.5}, {477, -50}},
@@ -189,7 +445,7 @@ inline constexpr Command kDigit6[] = {
     {Op::Close},
 };
 
-inline constexpr Command kDigit7[] = {
+inline constexpr Command kMediumDigit7[] = {
     {Op::Move, {402, -640}},
     {Op::Line, {55, -640}},
     {Op::Line, {55, -733}},
@@ -200,7 +456,7 @@ inline constexpr Command kDigit7[] = {
     {Op::Close},
 };
 
-inline constexpr Command kDigit8[] = {
+inline constexpr Command kMediumDigit8[] = {
     {Op::Move, {534, -208}},
     {Op::Quadratic, {504, -95}, {534, -145}},
     {Op::Quadratic, {419, -17}, {474, -45}},
@@ -245,7 +501,7 @@ inline constexpr Command kDigit8[] = {
     {Op::Close},
 };
 
-inline constexpr Command kDigit9[] = {
+inline constexpr Command kMediumDigit9[] = {
     {Op::Move, {529, -503}},
     {Op::Quadratic, {509, -401.5}, {529, -449}},
     {Op::Quadratic, {441, -277}, {489, -354}},
@@ -276,9 +532,268 @@ inline constexpr Command kDigit9[] = {
     {Op::Close},
 };
 
-inline constexpr std::span<const Command> kPaths[] = {
-    kDigit0, kDigit1, kDigit2, kDigit3, kDigit4,
-    kDigit5, kDigit6, kDigit7, kDigit8, kDigit9,
+inline constexpr Command kBoldDigit0[] = {
+    {Op::Move, {301, 12}},
+    {Op::Quadratic, {109.5, -84.5}, {177, 12}},
+    {Op::Quadratic, {42, -366}, {42, -181}},
+    {Op::Quadratic, {109.5, -649}, {42, -552}},
+    {Op::Quadratic, {301, -746}, {177, -746}},
+    {Op::Quadratic, {492, -649}, {425, -746}},
+    {Op::Quadratic, {559, -366}, {559, -552}},
+    {Op::Quadratic, {492, -84.5}, {559, -181}},
+    {Op::Quadratic, {301, 12}, {425, 12}},
+    {Op::Close},
+    {Op::Move, {301, -121}},
+    {Op::Quadratic, {380, -181.5}, {355, -121}},
+    {Op::Quadratic, {405, -366}, {405, -242}},
+    {Op::Quadratic, {380, -552}, {405, -491}},
+    {Op::Quadratic, {301, -613}, {355, -613}},
+    {Op::Quadratic, {221.5, -552.5}, {247, -613}},
+    {Op::Quadratic, {196, -366}, {196, -492}},
+    {Op::Quadratic, {221.5, -181.5}, {196, -242}},
+    {Op::Quadratic, {301, -121}, {247, -121}},
+    {Op::Close},
+};
+
+inline constexpr Command kBoldDigit1[] = {
+    {Op::Move, {88, -467}},
+    {Op::Line, {88, -606}},
+    {Op::Line, {312, -733}},
+    {Op::Line, {425, -733}},
+    {Op::Line, {425, 0}},
+    {Op::Line, {278, 0}},
+    {Op::Line, {278, -573}},
+    {Op::Close},
+};
+
+inline constexpr Command kBoldDigit2[] = {
+    {Op::Move, {261, -127}},
+    {Op::Line, {554, -127}},
+    {Op::Line, {554, 0}},
+    {Op::Line, {49, 0}},
+    {Op::Line, {49, -94}},
+    {Op::Line, {270, -342}},
+    {Op::Quadratic, {349.5, -442.5}, {327, -406}},
+    {Op::Quadratic, {372, -518}, {372, -479}},
+    {Op::Quadratic, {348, -587}, {372, -561}},
+    {Op::Quadratic, {283, -613}, {324, -613}},
+    {Op::Quadratic, {209, -582.5}, {241, -613}},
+    {Op::Quadratic, {160, -496}, {177, -552}},
+    {Op::Line, {46, -562}},
+    {Op::Quadratic, {140, -698.5}, {72, -651}},
+    {Op::Quadratic, {297, -746}, {208, -746}},
+    {Op::Quadratic, {418.5, -717.5}, {367, -746}},
+    {Op::Quadratic, {497.5, -639}, {470, -689}},
+    {Op::Quadratic, {525, -525}, {525, -589}},
+    {Op::Quadratic, {494.5, -407.5}, {525, -462}},
+    {Op::Quadratic, {386, -266}, {464, -353}},
+    {Op::Close},
+};
+
+inline constexpr Command kBoldDigit3[] = {
+    {Op::Move, {548, -204}},
+    {Op::Quadratic, {513.5, -87.5}, {548, -136}},
+    {Op::Quadratic, {420.5, -13.5}, {479, -39}},
+    {Op::Quadratic, {291, 12}, {362, 12}},
+    {Op::Quadratic, {132.5, -31}, {200, 12}},
+    {Op::Quadratic, {37, -156}, {65, -74}},
+    {Op::Line, {152, -222}},
+    {Op::Quadratic, {205, -143.5}, {168, -170}},
+    {Op::Quadratic, {288, -117}, {242, -117}},
+    {Op::Quadratic, {363.5, -143}, {333, -117}},
+    {Op::Quadratic, {394, -215}, {394, -169}},
+    {Op::Quadratic, {240, -316}, {394, -316}},
+    {Op::Line, {213, -316}},
+    {Op::Line, {213, -436}},
+    {Op::Line, {252, -436}},
+    {Op::Quadratic, {339.5, -463.5}, {309, -436}},
+    {Op::Quadratic, {370, -532}, {370, -491}},
+    {Op::Quadratic, {345, -593}, {370, -570}},
+    {Op::Quadratic, {280, -616}, {320, -616}},
+    {Op::Quadratic, {205.5, -588.5}, {237, -616}},
+    {Op::Quadratic, {157, -510}, {174, -561}},
+    {Op::Line, {47, -573}},
+    {Op::Quadratic, {138, -701.5}, {73, -657}},
+    {Op::Quadratic, {292, -746}, {203, -746}},
+    {Op::Quadratic, {413.5, -720.5}, {361, -746}},
+    {Op::Quadratic, {495, -649}, {466, -695}},
+    {Op::Quadratic, {524, -543}, {524, -603}},
+    {Op::Quadratic, {498.5, -446}, {524, -487}},
+    {Op::Quadratic, {423, -382}, {473, -405}},
+    {Op::Quadratic, {516, -314.5}, {484, -359}},
+    {Op::Quadratic, {548, -204}, {548, -270}},
+    {Op::Close},
+};
+
+inline constexpr Command kBoldDigit4[] = {
+    {Op::Move, {491, -444}},
+    {Op::Line, {491, -273}},
+    {Op::Line, {590, -273}},
+    {Op::Line, {590, -149}},
+    {Op::Line, {491, -149}},
+    {Op::Line, {491, 0}},
+    {Op::Line, {349, 0}},
+    {Op::Line, {349, -149}},
+    {Op::Line, {35, -149}},
+    {Op::Line, {35, -248}},
+    {Op::Line, {287, -733}},
+    {Op::Line, {439, -733}},
+    {Op::Line, {198, -273}},
+    {Op::Line, {349, -273}},
+    {Op::Line, {349, -444}},
+    {Op::Close},
+};
+
+inline constexpr Command kBoldDigit5[] = {
+    {Op::Move, {548, -237}},
+    {Op::Quadratic, {514.5, -103.5}, {548, -160}},
+    {Op::Quadratic, {423, -17.5}, {481, -47}},
+    {Op::Quadratic, {295, 12}, {365, 12}},
+    {Op::Quadratic, {151.5, -26}, {212, 12}},
+    {Op::Quadratic, {66, -141}, {91, -64}},
+    {Op::Line, {183, -208}},
+    {Op::Quadratic, {225, -140}, {196, -163}},
+    {Op::Quadratic, {293, -117}, {254, -117}},
+    {Op::Quadratic, {368.5, -149.5}, {342, -117}},
+    {Op::Quadratic, {395, -232}, {395, -182}},
+    {Op::Quadratic, {367.5, -315.5}, {395, -282}},
+    {Op::Quadratic, {289, -349}, {340, -349}},
+    {Op::Quadratic, {184, -284}, {223, -349}},
+    {Op::Line, {80, -335}},
+    {Op::Line, {130, -733}},
+    {Op::Line, {514, -733}},
+    {Op::Line, {514, -609}},
+    {Op::Line, {252, -609}},
+    {Op::Line, {232, -458}},
+    {Op::Quadratic, {321, -476}, {275, -476}},
+    {Op::Quadratic, {436, -446.5}, {384, -476}},
+    {Op::Quadratic, {518, -362.5}, {488, -417}},
+    {Op::Quadratic, {548, -237}, {548, -308}},
+    {Op::Close},
+};
+
+inline constexpr Command kBoldDigit6[] = {
+    {Op::Move, {564, -233}},
+    {Op::Quadratic, {529.5, -106}, {564, -162}},
+    {Op::Quadratic, {435.5, -19}, {495, -50}},
+    {Op::Quadratic, {306, 12}, {376, 12}},
+    {Op::Quadratic, {175, -19.5}, {234, 12}},
+    {Op::Quadratic, {82, -108}, {116, -51}},
+    {Op::Quadratic, {48, -240}, {48, -165}},
+    {Op::Quadratic, {69, -347.5}, {48, -296}},
+    {Op::Quadratic, {143, -483}, {90, -399}},
+    {Op::Line, {301, -733}},
+    {Op::Line, {458, -733}},
+    {Op::Line, {315, -513}},
+    {Op::Quadratic, {278, -459}, {298, -486}},
+    {Op::Quadratic, {332, -466}, {302, -466}},
+    {Op::Quadratic, {453, -436.5}, {400, -466}},
+    {Op::Quadratic, {535, -354}, {506, -407}},
+    {Op::Quadratic, {564, -233}, {564, -301}},
+    {Op::Close},
+    {Op::Move, {410, -231}},
+    {Op::Quadratic, {381, -312.5}, {410, -281}},
+    {Op::Quadratic, {305, -344}, {352, -344}},
+    {Op::Quadratic, {228, -312.5}, {257, -344}},
+    {Op::Quadratic, {199, -231}, {199, -281}},
+    {Op::Quadratic, {228.5, -149}, {199, -180}},
+    {Op::Quadratic, {305, -118}, {258, -118}},
+    {Op::Quadratic, {381, -149.5}, {352, -118}},
+    {Op::Quadratic, {410, -231}, {410, -181}},
+    {Op::Close},
+};
+
+inline constexpr Command kBoldDigit7[] = {
+    {Op::Move, {382, -606}},
+    {Op::Line, {54, -606}},
+    {Op::Line, {54, -733}},
+    {Op::Line, {545, -733}},
+    {Op::Line, {545, -643}},
+    {Op::Line, {292, 0}},
+    {Op::Line, {134, 0}},
+    {Op::Close},
+};
+
+inline constexpr Command kBoldDigit8[] = {
+    {Op::Move, {560, -210}},
+    {Op::Quadratic, {528.5, -94.5}, {560, -145}},
+    {Op::Quadratic, {438.5, -16}, {497, -44}},
+    {Op::Quadratic, {303, 12}, {380, 12}},
+    {Op::Quadratic, {164.5, -16}, {224, 12}},
+    {Op::Quadratic, {73, -94.5}, {105, -44}},
+    {Op::Quadratic, {41, -210}, {41, -145}},
+    {Op::Quadratic, {73, -323.5}, {41, -276}},
+    {Op::Quadratic, {161, -397}, {105, -371}},
+    {Op::Quadratic, {91, -459.5}, {116, -421}},
+    {Op::Quadratic, {66, -548}, {66, -498}},
+    {Op::Quadratic, {94, -647.5}, {66, -602}},
+    {Op::Quadratic, {176, -719.5}, {122, -693}},
+    {Op::Quadratic, {303, -746}, {230, -746}},
+    {Op::Quadratic, {427.5, -719.5}, {376, -746}},
+    {Op::Quadratic, {505.5, -648.5}, {479, -693}},
+    {Op::Quadratic, {532, -548}, {532, -604}},
+    {Op::Quadratic, {508, -459.5}, {532, -498}},
+    {Op::Quadratic, {442, -398}, {484, -421}},
+    {Op::Quadratic, {528.5, -323.5}, {497, -371}},
+    {Op::Quadratic, {560, -210}, {560, -276}},
+    {Op::Close},
+    {Op::Move, {217, -541}},
+    {Op::Quadratic, {240.5, -481}, {217, -505}},
+    {Op::Quadratic, {303, -457}, {264, -457}},
+    {Op::Quadratic, {365, -481}, {341, -457}},
+    {Op::Quadratic, {389, -541}, {389, -505}},
+    {Op::Quadratic, {365, -600.5}, {389, -576}},
+    {Op::Quadratic, {303, -625}, {341, -625}},
+    {Op::Quadratic, {240.5, -601}, {264, -625}},
+    {Op::Quadratic, {217, -541}, {217, -577}},
+    {Op::Close},
+    {Op::Move, {407, -223}},
+    {Op::Quadratic, {378.5, -303}, {407, -273}},
+    {Op::Quadratic, {303, -333}, {350, -333}},
+    {Op::Quadratic, {225, -303}, {254, -333}},
+    {Op::Quadratic, {196, -223}, {196, -273}},
+    {Op::Quadratic, {225.5, -145.5}, {196, -174}},
+    {Op::Quadratic, {303, -117}, {255, -117}},
+    {Op::Quadratic, {378, -145.5}, {349, -117}},
+    {Op::Quadratic, {407, -223}, {407, -174}},
+    {Op::Close},
+};
+
+inline constexpr Command kBoldDigit9[] = {
+    {Op::Move, {554, -494}},
+    {Op::Quadratic, {533, -386.5}, {554, -438}},
+    {Op::Quadratic, {459, -251}, {512, -335}},
+    {Op::Line, {301, -1}},
+    {Op::Line, {144, -1}},
+    {Op::Line, {287, -221}},
+    {Op::Quadratic, {324, -275}, {304, -248}},
+    {Op::Quadratic, {270, -268}, {300, -268}},
+    {Op::Quadratic, {149, -297.5}, {202, -268}},
+    {Op::Quadratic, {66.5, -380}, {96, -327}},
+    {Op::Quadratic, {37, -501}, {37, -433}},
+    {Op::Quadratic, {72, -628}, {37, -572}},
+    {Op::Quadratic, {166.5, -715}, {107, -684}},
+    {Op::Quadratic, {296, -746}, {226, -746}},
+    {Op::Quadratic, {427, -714.5}, {368, -746}},
+    {Op::Quadratic, {520, -626}, {486, -683}},
+    {Op::Quadratic, {554, -494}, {554, -569}},
+    {Op::Close},
+    {Op::Move, {403, -503}},
+    {Op::Quadratic, {373.5, -585}, {403, -554}},
+    {Op::Quadratic, {297, -616}, {344, -616}},
+    {Op::Quadratic, {221, -584.5}, {250, -616}},
+    {Op::Quadratic, {192, -503}, {192, -553}},
+    {Op::Quadratic, {221, -421.5}, {192, -453}},
+    {Op::Quadratic, {297, -390}, {250, -390}},
+    {Op::Quadratic, {374, -421.5}, {345, -390}},
+    {Op::Quadratic, {403, -503}, {403, -453}},
+    {Op::Close},
+};
+
+inline constexpr std::span<const Command> kPaths[3][10] = {
+    {kLightDigit0, kLightDigit1, kLightDigit2, kLightDigit3, kLightDigit4, kLightDigit5, kLightDigit6, kLightDigit7, kLightDigit8, kLightDigit9},
+    {kMediumDigit0, kMediumDigit1, kMediumDigit2, kMediumDigit3, kMediumDigit4, kMediumDigit5, kMediumDigit6, kMediumDigit7, kMediumDigit8, kMediumDigit9},
+    {kBoldDigit0, kBoldDigit1, kBoldDigit2, kBoldDigit3, kBoldDigit4, kBoldDigit5, kBoldDigit6, kBoldDigit7, kBoldDigit8, kBoldDigit9},
 };
 
 } // namespace ld::clock_digits

@@ -420,13 +420,15 @@ PlateStyle DefaultClockPlate()
 {
     PlateStyle plate;
     plate.enabled = true;
-    plate.iconScale = 0.0f;
-    plate.opacity = 0.82f;
+    plate.custom = true;
+    plate.iconScale = 1.04f;
+    plate.opacity = 1.0f;
     plate.customBottom = true;
-    plate.top = L"#2B3B54";
-    plate.bottom = L"#182233";
-    plate.strokeColor.clear();
-    plate.strokeOpacity = 0.34f;
+    plate.top = L"#9D9D9D";
+    plate.bottom = L"#303030";
+    plate.gradientStyle = 1;
+    plate.strokeColor = L"#FFFFFF";
+    plate.strokeOpacity = 0.36f;
     return plate;
 }
 
@@ -449,7 +451,8 @@ std::unique_ptr<DockItem> App::CreateBuiltInDockItem(DockItemKind kind)
         item->id = L"__lightdock_search";
         item->name = UiText(L"搜索");
         item->iconSource = CreateSystemDockGlyph(
-            icons_.Factory(), SystemDockGlyph::Search);
+            icons_.Factory(), SystemDockGlyph::Search,
+            config_.settings.searchGlyphColor);
         break;
 
     case DockItemKind::DownloadsWidget:
@@ -462,15 +465,12 @@ std::unique_ptr<DockItem> App::CreateBuiltInDockItem(DockItemKind kind)
     case DockItemKind::TrashWidget:
         item->id = L"__lightdock_trash";
         item->name = UiText(L"回收站");
-        if (!trashEmptyIcon_)
+        if (!trashEmptyIcon_ || !trashFullIcon_)
         {
-            item->iconSource = icons_.LoadRecycleBinIcon(false, 256);
+            ReloadTrashIcons();
         }
-        else
-        {
-            item->iconSource = (trashItemCount_ > 0 && trashFullIcon_)
-                ? trashFullIcon_ : trashEmptyIcon_;
-        }
+        item->iconSource = (trashItemCount_ > 0 && trashFullIcon_)
+            ? trashFullIcon_ : trashEmptyIcon_;
         break;
 
     case DockItemKind::SystemTray:
@@ -596,14 +596,8 @@ void App::RefreshClock()
 
 void App::OnTrashChanged()
 {
-    // Coalesce bursts even while a scan is in flight, without starving
-    // updates during a long sequence of deletions.
-    const auto now = std::chrono::steady_clock::now();
-    if (trashBurstDeadline_ == std::chrono::steady_clock::time_point{})
-    {
-        trashBurstDeadline_ = now + std::chrono::seconds(4);
-    }
-    nextTrashQuery_ = (std::min)(now + std::chrono::milliseconds(750), trashBurstDeadline_);
+    trashBurstDeadline_ = {};
+    RefreshTrash(true);
 }
 
 void App::RefreshDownloadStack()
@@ -661,15 +655,52 @@ void App::RefreshDownloadStack()
     });
 }
 
-void App::RefreshTrash(bool force)
+void App::ReloadTrashIcons()
 {
+    const std::wstring cacheDir = GetIconCacheDir();
+    trashEmptyIcon_.Reset();
+    trashFullIcon_.Reset();
+
+    if (!config_.settings.trashEmptyIconFile.empty())
+    {
+        trashEmptyIcon_ = icons_.LoadFromCache(
+            cacheDir + L"\\" + config_.settings.trashEmptyIconFile);
+    }
     if (!trashEmptyIcon_)
     {
-        trashEmptyIcon_ = icons_.LoadRecycleBinIcon(false, 256);
+        trashEmptyIcon_ = CreateSystemDockGlyph(
+            icons_.Factory(), SystemDockGlyph::TrashEmpty);
+    }
+
+    if (!config_.settings.trashFullIconFile.empty())
+    {
+        trashFullIcon_ = icons_.LoadFromCache(
+            cacheDir + L"\\" + config_.settings.trashFullIconFile);
     }
     if (!trashFullIcon_)
     {
-        trashFullIcon_ = icons_.LoadRecycleBinIcon(true, 256);
+        trashFullIcon_ = CreateSystemDockGlyph(
+            icons_.Factory(), SystemDockGlyph::TrashFull);
+    }
+
+    for (auto& item : items_)
+    {
+        if (item->kind == DockItemKind::TrashWidget)
+        {
+            item->iconSource = (trashItemCount_ > 0 && trashFullIcon_)
+                ? trashFullIcon_ : trashEmptyIcon_;
+            item->icon.Reset();
+            item->iconBitmapScale = 0.0f;
+            item->iconCornerFraction = -1.0f;
+        }
+    }
+}
+
+void App::RefreshTrash(bool force)
+{
+    if (!trashEmptyIcon_ || !trashFullIcon_)
+    {
+        ReloadTrashIcons();
     }
 
     // A shell scan can take seconds on large bins. Never wait for it on
@@ -710,7 +741,7 @@ void App::RefreshTrash(bool force)
             }
             return {info.i64NumItems, info.i64Size};
         });
-        nextTrashQuery_ = now + std::chrono::seconds(5);
+        nextTrashQuery_ = now + std::chrono::seconds(10);
         trashBurstDeadline_ = {};
     }
 
@@ -789,7 +820,7 @@ void App::EmptyTrash()
         return;
     }
 
-    if (!QueueUserWorkItem(EmptyTrashWorker, nullptr, WT_EXECUTELONGFUNCTION))
+    if (!QueueUserWorkItem(EmptyTrashWorker, window_.Handle(), WT_EXECUTELONGFUNCTION))
     {
         SHEmptyRecycleBinW(window_.Handle(), nullptr, 0);
         OnTrashChanged();
@@ -3628,7 +3659,7 @@ void App::Render()
         // Centre the line in the visible empty gap, even when the two
         // neighbouring icons have different animated magnification.
         const float dividerX = (left.x + left.width + right.x) * 0.5f;
-        const float inset = metrics_.paddingY * 0.7f;
+        const float inset = metrics_.paddingY * 0.7f + 2.0f * dpiScale_;
         renderer_.DrawDivider(
             dividerX,
             geometry_.panelY + inset,
@@ -3691,13 +3722,15 @@ void App::Render()
         const PlateStyle& own = item->plate;
 
         const bool plateOn = own.enabled;
+        const bool useCustomPlate = own.custom;
 
-        // How much of the plate the icon itself occupies. A zero stored
-        // ratio means "follow the global default".
+        // How much of the plate the icon itself occupies. Non-custom icons
+        // always follow the global icon background default.
         const float iconFill = plateOn
-            ? ClampF(own.iconScale > 0.0f ? own.iconScale : backdrop.iconScale,
+            ? ClampF((useCustomPlate && own.iconScale > 0.0f)
+                         ? own.iconScale : backdrop.iconScale,
                      0.4f, 1.5f)
-            : (item->kind == DockItemKind::TrashWidget ? 0.85f : 1.0f);
+            : (item->kind == DockItemKind::FileExplorer ? 0.78f : 1.0f);
 
         // Clip against the plate, independent of the artwork's fill ratio.
         // The artwork itself stays unmasked so shrinking it does not shrink
@@ -3735,11 +3768,17 @@ void App::Render()
                 faceTop + faceSize);
 
             const float plateOpacity = ClampF(
-                own.opacity >= 0.0f ? own.opacity : backdrop.opacity,
+                config_.settings.clockAnalog
+                    ? config_.settings.analogClockColors.opacity
+                    : (own.opacity >= 0.0f ? own.opacity : backdrop.opacity),
                 0.0f, 1.0f);
-            const float rimOpacity = own.strokeOpacity >= 0.0f
-                ? own.strokeOpacity
-                : backdrop.strokeOpacity;
+            const float rimOpacity = ClampF(
+                config_.settings.clockAnalog
+                    ? config_.settings.analogClockColors.borderOpacity
+                    : (own.strokeOpacity >= 0.0f
+                           ? own.strokeOpacity
+                           : backdrop.strokeOpacity),
+                0.0f, 1.0f);
 
             D2D1_COLOR_F top{};
             D2D1_COLOR_F middle{};
@@ -3753,8 +3792,6 @@ void App::Render()
 
             if (config_.settings.clockAnalog)
             {
-                // Analog clock always uses its own dedicated palette; auto-color
-                // does not apply to it.
                 const AnalogClockColors& ac = config_.settings.analogClockColors;
                 top = ColorFOf(ac.top);
                 bottomColor = ac.customBottom
@@ -3763,20 +3800,6 @@ void App::Render()
                 rimColor = ColorFOf(ac.border);
                 analogInk = ColorFOf(ac.ink);
                 analogSecondHand = ColorFOf(ac.secondHand);
-            }
-            else if (config_.settings.clockAutoColor)
-            {
-                const ClockTimeTheme theme = EvaluateClockTheme(
-                    config_.settings.clockThemes, clockHour_, clockMinute_);
-                top = ColorFOf(theme.top);
-                useMiddle = theme.useMiddle;
-                middle = ColorFOf(theme.middle);
-                bottomColor = ColorFOf(theme.bottom);
-                gradStyle = 0;
-                rimColor = ColorFOf(theme.border);
-                effectiveDigital.hours = theme.text;
-                effectiveDigital.minutes = theme.text;
-                effectiveDigital.divider = theme.text;
             }
             else
             {
@@ -3803,7 +3826,8 @@ void App::Render()
             if (!config_.settings.clockAnalog)
             {
                 renderer_.DrawDigitalClock(faceRect, clockHour_, clockMinute_,
-                                           effectiveDigital, true);
+                                           effectiveDigital, true,
+                                           config_.settings.clockDigitWeight);
             }
             else
             {
@@ -3813,7 +3837,8 @@ void App::Render()
                     clockMinute_,
                     clockSecond_,
                     analogInk,
-                    analogSecondHand);
+                    analogSecondHand,
+                    config_.settings.analogClockColors.showSecondHand);
             }
             if (clipped)
             {
@@ -3972,18 +3997,26 @@ void App::Render()
             bottom);
 
         const float plateOpacity = ClampF(
-            own.opacity >= 0.0f ? own.opacity : backdrop.opacity,
+            (useCustomPlate && own.opacity >= 0.0f) ? own.opacity : backdrop.opacity,
             0.0f, 1.0f);
 
-        // The plate is always a vertical blend: from the icon's colour, or
-        // from an automatically darkened offset unless the user pinned a
-        // second colour.
-        const D2D1_COLOR_F top = PlateColor(own.top, kDefaultPlateTop);
-        const D2D1_COLOR_F bottomColor = own.customBottom
-            ? PlateColor(own.bottom, DerivedPlateBottom(top))
+        // Non-custom icons inherit colors, gradient and border from global
+        // settings (`backdrop`); custom icons use their own overrides.
+        const D2D1_COLOR_F top = useCustomPlate
+            ? PlateColor(own.top, kDefaultPlateTop)
+            : PlateColor(backdrop.top, kDefaultPlateTop);
+        const bool useSecondStop = useCustomPlate
+            ? own.customBottom : backdrop.customBottom;
+        const D2D1_COLOR_F bottomColor = useSecondStop
+            ? PlateColor(useCustomPlate ? own.bottom : backdrop.bottom,
+                         DerivedPlateBottom(top))
             : DerivedPlateBottom(top);
+        const int gradStyle = useCustomPlate
+            ? own.gradientStyle : backdrop.gradientStyle;
 
-        if (plateOn)
+        const bool drawBackdrop = plateOn
+            && !(item->iconIsFullBleed && !useCustomPlate && iconFill >= 0.98f);
+        if (drawBackdrop)
         {
             renderer_.DrawIconBackdrop(
                 plate,
@@ -3992,14 +4025,17 @@ void App::Render()
                 true,
                 top,
                 bottomColor,
-                own.gradientStyle);
+                gradStyle);
         }
 
         const float iconSize = size * iconFill;
         const float iconTop = plate.top + (size - iconSize) * 0.5f;
-        if (!renderer_.PushRoundedClip(D2D1::RoundedRect(
-            plate, baseRadius * visualScale,
-            baseRadius * visualScale)))
+        const bool skipRoundedClip = !plateOn
+            && item->kind == DockItemKind::FileExplorer;
+        if (!skipRoundedClip
+            && !renderer_.PushRoundedClip(D2D1::RoundedRect(
+                plate, baseRadius * visualScale,
+                baseRadius * visualScale)))
         {
             continue;
         }
@@ -4008,30 +4044,37 @@ void App::Render()
                         iconTop,
                         item->centerX + iconSize * 0.5f,
                         iconTop + iconSize));
-        renderer_.PopClip();
+        if (!skipRoundedClip)
+        {
+            renderer_.PopClip();
+        }
 
-        // The rim belongs to the rounded plate. Turning the plate off
-        // hides the rim too; users should not have to zero a separate opacity
-        // control just to get a plain icon.
+        // Crisp, uniform hairline contour around the clipped tile so dark
+        // full-bleed icons stay cleanly separated from a dark Dock panel.
         if (plateOn)
         {
-            renderer_.DrawPlateRim(plate,
-                                   baseRadius * visualScale,
-                                   item->plate.strokeOpacity >= 0.0f
-                                       ? item->plate.strokeOpacity
-                                       : backdrop.strokeOpacity,
-                                   config_.settings.backdrop.strokeWidth
-                                       * dockScale_ * visualScale,
-                                   [&]()
-                                   {
-                                       float r = 1.0f, g = 1.0f, b = 1.0f, a = 1.0f;
-                                       if (ParseHexColor(item->plate.strokeColor,
-                                                         r, g, b, a))
+            const float rimOpacity = (useCustomPlate && item->plate.strokeOpacity >= 0.0f)
+                ? item->plate.strokeOpacity
+                : backdrop.strokeOpacity;
+            if (rimOpacity > 0.001f && backdrop.strokeWidth > 0.01f)
+            {
+                const std::wstring& rimHex = (useCustomPlate && !item->plate.strokeColor.empty())
+                    ? item->plate.strokeColor
+                    : backdrop.strokeColor;
+                renderer_.DrawPlateRim(plate,
+                                       baseRadius * visualScale,
+                                       rimOpacity,
+                                       backdrop.strokeWidth * dockScale_ * visualScale,
+                                       [&]()
                                        {
-                                           return D2D1::ColorF(r, g, b, a);
-                                       }
-                                       return D2D1::ColorF(1, 1, 1, 1);
-                                   }());
+                                           float r = 1.0f, g = 1.0f, b = 1.0f, a = 1.0f;
+                                           if (ParseHexColor(rimHex, r, g, b, a))
+                                           {
+                                               return D2D1::ColorF(r, g, b, a);
+                                           }
+                                           return D2D1::ColorF(1, 1, 1, 1);
+                                       }());
+            }
         }
 
         if (item->attentionBadgePresence > 0.005f)

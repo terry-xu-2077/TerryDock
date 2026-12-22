@@ -22,8 +22,7 @@ namespace ld
 {
 
 inline constexpr wchar_t kExternalDragPreviewId[] = L"__external_drag_preview__";
-inline constexpr D2D1_COLOR_F kDefaultPlateTop{
-    0xBA / 255.0f, 0xBA / 255.0f, 0xBA / 255.0f, 1.0f};
+inline constexpr D2D1_COLOR_F kDefaultPlateTop{1.0f, 1.0f, 1.0f, 1.0f};
 inline constexpr float kNameBubbleVisualBaseline = 1.25f;
 inline constexpr float kBubbleGap = 12.0f;
 
@@ -35,6 +34,8 @@ enum class SystemDockGlyph
     Collection,
     SystemTray,
     Settings,
+    TrashEmpty,
+    TrashFull,
 };
 
 template<class List>
@@ -113,8 +114,10 @@ PlateStyle DefaultCollectionPlate();
 ClockTimeTheme EvaluateClockTheme(const std::array<ClockTimeTheme, 6>& themes,
                                   int hour, int minute);
 D2D1_COLOR_F ColorFOf(COLORREF color, float alpha = 1.0f);
-ComPtr<IWICBitmap> CreateSystemDockGlyph(IWICImagingFactory* wic,
-                                         SystemDockGlyph glyph);
+ComPtr<IWICBitmap> CreateSystemDockGlyph(
+    IWICImagingFactory* wic,
+    SystemDockGlyph glyph,
+    COLORREF tint = RGB(0x6A, 0x6A, 0x6A));
 
 void SendWinKeyCombo(WORD vk);
 std::wstring SystemToolPath(const wchar_t* name);

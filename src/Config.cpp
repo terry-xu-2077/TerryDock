@@ -173,6 +173,11 @@ DockConfig Config::Load()
 
     if (const auto* v = root.Find("clockWide"))
         config.settings.clockWide = v->AsBool(false);
+    if (const json::Value* v = root.Find("clockDigitWeight"))
+    {
+        config.settings.clockDigitWeight = std::clamp(
+            static_cast<int>(v->AsInt(config.settings.clockDigitWeight)), 0, 2);
+    }
     if (const json::Value* v = root.Find("clockAutoColor"))
     {
         config.settings.clockAutoColor = v->AsBool(config.settings.clockAutoColor);
@@ -210,6 +215,13 @@ DockConfig Config::Load()
                 color = ColorRefOf(Utf8ToWide(value->AsString()), color);
             }
         }
+        if (const json::Value* v = colors->Find("dividerOpacity"))
+        {
+            config.settings.digitalClockColors.dividerOpacity = ClampF(
+                static_cast<float>(v->AsDouble(
+                    config.settings.digitalClockColors.dividerOpacity)),
+                0.0f, 1.0f);
+        }
     }
     if (const json::Value* ac = root.Find("analogClockColors"))
     {
@@ -228,6 +240,25 @@ DockConfig Config::Load()
             dst.secondHand = ColorRefOf(Utf8ToWide(v->AsString()), dst.secondHand);
         if (const json::Value* v = ac->Find("border"))
             dst.border = ColorRefOf(Utf8ToWide(v->AsString()), dst.border);
+        if (const json::Value* v = ac->Find("opacity"))
+            dst.opacity = ClampF(static_cast<float>(v->AsDouble(dst.opacity)), 0.0f, 1.0f);
+        if (const json::Value* v = ac->Find("borderOpacity"))
+            dst.borderOpacity = ClampF(static_cast<float>(v->AsDouble(dst.borderOpacity)), 0.0f, 1.0f);
+        if (const json::Value* v = ac->Find("showSecondHand"))
+            dst.showSecondHand = v->AsBool(dst.showSecondHand);
+    }
+    if (const json::Value* v = root.Find("searchGlyphColor"))
+    {
+        config.settings.searchGlyphColor = ColorRefOf(
+            Utf8ToWide(v->AsString()), config.settings.searchGlyphColor);
+    }
+    if (const json::Value* v = root.Find("trashEmptyIconFile"))
+    {
+        config.settings.trashEmptyIconFile = Utf8ToWide(v->AsString());
+    }
+    if (const json::Value* v = root.Find("trashFullIconFile"))
+    {
+        config.settings.trashFullIconFile = Utf8ToWide(v->AsString());
     }
 
     if (const json::Value* v = root.Find("magnification"))
@@ -367,8 +398,32 @@ DockConfig Config::Load()
             }
         }
 
-        // Legacy "gradient" / "top" / "bottom" keys are intentionally not
-        // read: the global layer no longer owns plate colours.
+        if (const json::Value* v = backdrop->Find("top"))
+        {
+            config.settings.backdrop.top = Utf8ToWide(v->AsString());
+        }
+
+        if (const json::Value* v = backdrop->Find("customBottom"))
+        {
+            config.settings.backdrop.customBottom =
+                v->AsBool(config.settings.backdrop.customBottom);
+        }
+
+        if (const json::Value* v = backdrop->Find("gradientStyle"))
+        {
+            config.settings.backdrop.gradientStyle = std::clamp(
+                v->AsInt(config.settings.backdrop.gradientStyle), 0, 5);
+        }
+
+        if (const json::Value* v = backdrop->Find("bottom"))
+        {
+            config.settings.backdrop.bottom = Utf8ToWide(v->AsString());
+        }
+
+        if (const json::Value* v = backdrop->Find("strokeColor"))
+        {
+            config.settings.backdrop.strokeColor = Utf8ToWide(v->AsString());
+        }
     }
 
     if (const json::Value* v = root.Find("panelMode"))
@@ -542,6 +597,11 @@ DockConfig Config::Load()
                     ? plate->Find("enabled")->AsBool(item.plate.enabled)
                     : plateEnabledDefault;
 
+                if (const json::Value* v = plate->Find("custom"))
+                {
+                    item.plate.custom = v->AsBool(false);
+                }
+
                 item.plate.iconScale = readFloat("iconScale",
                                                  item.plate.iconScale);
 
@@ -588,6 +648,29 @@ DockConfig Config::Load()
                     item.plate.strokeOpacity = ClampF(
                         static_cast<float>(plate->Find("strokeOpacity")->AsDouble(
                             item.plate.strokeOpacity)), 0.0f, 1.0f);
+                }
+
+                // Legacy migration: infer whether this icon had custom styling
+                // when upgrading from configs saved before "custom" existed.
+                if (!plate->Find("custom"))
+                {
+                    const bool defaultTop =
+                        item.plate.top.empty()
+                        || EqualsIgnoreCase(item.plate.top, L"#BABABA")
+                        || EqualsIgnoreCase(item.plate.top, L"#FFFFFF");
+                    const bool defaultBot =
+                        !item.plate.customBottom
+                        || EqualsIgnoreCase(item.plate.bottom, L"#676E76")
+                        || EqualsIgnoreCase(item.plate.bottom, L"#EBEBEB");
+                    const bool hasCustomLook =
+                        item.plate.iconScale > 0.0f
+                        || item.plate.opacity >= 0.0f
+                        || item.plate.gradientStyle != 0
+                        || !item.plate.strokeColor.empty()
+                        || item.plate.strokeOpacity >= 0.0f
+                        || !defaultTop
+                        || !defaultBot;
+                    item.plate.custom = hasCustomLook;
                 }
             }
 
@@ -701,6 +784,7 @@ bool Config::Save(const DockConfig& config)
     root.Set("clockAnalog",
              json::Value(config.settings.clockAnalog));
     root.Set("clockWide", json::Value(config.settings.clockWide));
+    root.Set("clockDigitWeight", json::Value(config.settings.clockDigitWeight));
     root.Set("clockAutoColor", json::Value(config.settings.clockAutoColor));
     json::Value themes(json::Value::Type::Array);
     for (const auto& t : config.settings.clockThemes)
@@ -722,6 +806,9 @@ bool Config::Save(const DockConfig& config)
         const auto color = config.settings.digitalClockColors.*field;
         clockColors.Set(key, json::Value(WideToUtf8(HexOf(color))));
     }
+    clockColors.Set("dividerOpacity",
+                    json::Value(static_cast<double>(
+                        config.settings.digitalClockColors.dividerOpacity)));
     root.Set("digitalClockColors", std::move(clockColors));
     {
         const auto& ac = config.settings.analogClockColors;
@@ -733,7 +820,22 @@ bool Config::Save(const DockConfig& config)
         obj.Set("ink", json::Value(WideToUtf8(HexOf(ac.ink))));
         obj.Set("secondHand", json::Value(WideToUtf8(HexOf(ac.secondHand))));
         obj.Set("border", json::Value(WideToUtf8(HexOf(ac.border))));
+        obj.Set("opacity", json::Value(static_cast<double>(ac.opacity)));
+        obj.Set("borderOpacity", json::Value(static_cast<double>(ac.borderOpacity)));
+        obj.Set("showSecondHand", json::Value(ac.showSecondHand));
         root.Set("analogClockColors", std::move(obj));
+    }
+    root.Set("searchGlyphColor",
+             json::Value(WideToUtf8(HexOf(config.settings.searchGlyphColor))));
+    if (!config.settings.trashEmptyIconFile.empty())
+    {
+        root.Set("trashEmptyIconFile",
+                 json::Value(WideToUtf8(config.settings.trashEmptyIconFile)));
+    }
+    if (!config.settings.trashFullIconFile.empty())
+    {
+        root.Set("trashFullIconFile",
+                 json::Value(WideToUtf8(config.settings.trashFullIconFile)));
     }
     root.Set("magnification",
              json::Value(static_cast<double>(config.settings.magnification)));
@@ -782,6 +884,18 @@ bool Config::Save(const DockConfig& config)
                  json::Value(static_cast<double>(config.settings.backdrop.strokeOpacity)));
     backdrop.Set("iconScale",
                  json::Value(static_cast<double>(config.settings.backdrop.iconScale)));
+    backdrop.Set("top", json::Value(WideToUtf8(config.settings.backdrop.top)));
+    backdrop.Set("customBottom",
+                 json::Value(config.settings.backdrop.customBottom));
+    backdrop.Set("gradientStyle",
+                 json::Value(config.settings.backdrop.gradientStyle));
+    backdrop.Set("bottom",
+                 json::Value(WideToUtf8(config.settings.backdrop.bottom)));
+    if (!config.settings.backdrop.strokeColor.empty())
+    {
+        backdrop.Set("strokeColor",
+                     json::Value(WideToUtf8(config.settings.backdrop.strokeColor)));
+    }
     root.Set("iconBackdrop", std::move(backdrop));
 
     const char* panelMode = "fixed";
@@ -860,6 +974,7 @@ bool Config::Save(const DockConfig& config)
         {
             json::Value plate(json::Value::Type::Object);
             plate.Set("enabled", json::Value(item.plate.enabled));
+            plate.Set("custom", json::Value(item.plate.custom));
             plate.Set("iconScale",
                       json::Value(static_cast<double>(item.plate.iconScale)));
             if (item.plate.opacity >= 0.0f)

@@ -18,8 +18,13 @@ namespace ld
 /// optionally override their global defaults per icon.
 struct PlateStyle
 {
-    /// Whether this icon draws its rounded plate at all.
+    /// Whether this icon draws its rounded background at all.
     bool enabled = true;
+
+    /// Whether this icon overrides the global icon background style.
+    /// When false, colors, gradient, scale, opacity and border follow
+    /// `DockSettings::backdrop`.
+    bool custom = false;
 
     /// Icon-to-plate ratio; 0 follows the global backdrop default.
     float iconScale = 0.0f;
@@ -32,10 +37,10 @@ struct PlateStyle
     bool customBottom = true;
 
     /// "#RGB", "#RRGGBB" or "#RRGGBBAA".
-    std::wstring top = L"#BABABA";
+    std::wstring top = L"#FFFFFF";
 
     /// Only used while `customBottom` is true.
-    std::wstring bottom = L"#676E76";
+    std::wstring bottom = L"#BECAD6";
 
     /// 0 = vertical, 1 = horizontal, 2 = diagonal, 3 = radial bottom glow,
     /// 4 = radial center glow, 5 = solid.
@@ -127,36 +132,48 @@ enum class DockEdge
 struct IconBackdrop
 {
     /// Corner radius in design pixels (scaled by DPI like everything else).
-    float cornerRadius = 12.0f;
+    float cornerRadius = 14.0f;
 
     float opacity = 1.0f;
-    float strokeWidth = 1.5f;
-    float strokeOpacity = 0.45f;
+    float strokeWidth = 2.0f;
+    float strokeOpacity = 0.50f;
 
     /// How much of the plate the icon itself occupies by default. Below 1.0
     /// the plate shows as a border around the icon.
     float iconScale = 1.0f;
+
+    /// Global default icon background colours & gradient, inherited by every
+    /// icon whose `PlateStyle::custom` is false.
+    std::wstring top = L"#FFFFFF";
+    bool customBottom = true;
+    int gradientStyle = 0;
+    std::wstring bottom = L"#BECAD6";
+    std::wstring strokeColor = L"#FFFFFF";
 };
 
 struct DigitalClockColors
 {
-    COLORREF background = RGB(29, 29, 29);
-    COLORREF glow = RGB(73, 116, 161);
-    COLORREF border = RGB(65, 102, 165);
-    COLORREF divider = RGB(65, 102, 165);
-    COLORREF hours = RGB(255, 255, 255);
-    COLORREF minutes = RGB(255, 255, 255);
+    COLORREF background = RGB(0x1D, 0x1D, 0x1D);
+    COLORREF glow = RGB(0x1B, 0x32, 0x81);
+    COLORREF border = RGB(0x42, 0x42, 0x42);
+    COLORREF divider = RGB(0xFF, 0xFF, 0xFF);
+    float dividerOpacity = 0.70f;
+    COLORREF hours = RGB(0x5B, 0x5B, 0x5B);
+    COLORREF minutes = RGB(0x42, 0x42, 0x42);
 };
 
 struct AnalogClockColors
 {
-    COLORREF top = RGB(0xFA, 0xFB, 0xFD);
+    COLORREF top = RGB(0xFC, 0xFC, 0xFC);
     bool customBottom = true;
-    int gradientStyle = 0;
-    COLORREF bottom = RGB(0xE8, 0xEC, 0xF2);
-    COLORREF ink = RGB(0x22, 0x26, 0x2E);
+    int gradientStyle = 3;
+    COLORREF bottom = RGB(0xBC, 0xC1, 0xCB);
+    COLORREF ink = RGB(0x3D, 0x3D, 0x3D);
     COLORREF secondHand = RGB(0xF2, 0x87, 0x29);
     COLORREF border = RGB(0xFF, 0xFF, 0xFF);
+    float opacity = 1.0f;
+    float borderOpacity = 0.35f;
+    bool showSecondHand = false;
 };
 
 struct ClockTimeTheme
@@ -198,14 +215,14 @@ struct DockSettings
 {
     int   iconSize = 50;
     static constexpr int iconSpacing = 14;
-    float overallScale = 0.89f;
+    float overallScale = 0.80f;
     /// When enabled, the dock overlays the desktop instead of reserving
     /// its bottom strip. Fullscreen apps hide the dock regardless.
     bool autoHide = false;
-    int autoHideDelayMs = 250;
-    int autoHideAnimationMs = 60;
+    int autoHideDelayMs = 531;
+    int autoHideAnimationMs = 381;
     bool notifyAttention = true;
-    bool blockBottomTaskbar = false;
+    bool blockBottomTaskbar = true;
     bool trayCornerHotzone = true;
     bool dockAppsInitialized = false;
     bool trashAppInitialized = false;
@@ -214,27 +231,31 @@ struct DockSettings
     int downloadDisplay = 2; // System icon, latest file, stack.
     bool trayAppInitialized = false;
     bool builtInPlatesInitialized = false;
-    bool clockAnalog = false;
+    bool clockAnalog = true;
     bool clockWide = false;
-    bool clockAutoColor = true;
+    int clockDigitWeight = 1; // 0 = light, 1 = regular, 2 = bold
+    bool clockAutoColor = false; // Reserved for future reuse with DefaultClockThemes / EvaluateClockTheme.
     std::array<ClockTimeTheme, 6> clockThemes = DefaultClockThemes();
     DigitalClockColors digitalClockColors;
     AnalogClockColors analogClockColors;
-    float magnification = 1.6f;
+    COLORREF searchGlyphColor = RGB(0x6A, 0x6A, 0x6A);
+    std::wstring trashEmptyIconFile;
+    std::wstring trashFullIconFile;
+    float magnification = 1.8f;
     float tooltipOpacity = 0.95f;
-    float tooltipFadeSeconds = 0.05f;
+    float tooltipFadeSeconds = 0.126f;
     float tooltipScale = 1.0f;
     bool englishLanguage = false;
     float tooltipCornerRadius = 10.0f;
 
     IconBackdrop backdrop;
 
-    PanelMode panelMode = PanelMode::Fixed;
+    PanelMode panelMode = PanelMode::Static;
     DockEdge dockEdge = DockEdge::Bottom;
 
     bool frostedGlass = true;
-    float backgroundOpacity = 0.39f;
-    float cornerRadius = 18.0f;
+    float backgroundOpacity = 0.12f;
+    float cornerRadius = 20.0f;
     float borderOpacity = 0.45f;
     float shadowOpacity = 0.30f;
 

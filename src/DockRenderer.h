@@ -130,11 +130,13 @@ public:
     /// Draws clock faces upright on every dock edge.
     void DrawDigitalClock(const D2D1_RECT_F& iconLogicalRect, int hour, int minute,
                           const DigitalClockColors& colors,
-                          bool hasPlate = false);
+                          bool hasPlate = false,
+                          int digitWeight = 1);
     void DrawAnalogClock(const D2D1_RECT_F& iconLogicalRect,
                          int hour, int minute, int second,
                          const D2D1_COLOR_F& inkColor,
-                         const D2D1_COLOR_F& secondHandColor);
+                         const D2D1_COLOR_F& secondHandColor,
+                         bool showSecondHand = true);
 
     /// Draws a 2x2 four-tile collection grid (rounded mini-icons + subtle
     /// placeholders for empty slots) in upright physical screen coordinates.
@@ -211,7 +213,7 @@ private:
         D2D1_RECT_F bounds{};
     };
     void CreateClockDigits();
-    std::array<ClockDigit, 10> clockDigits_;
+    std::array<std::array<ClockDigit, 10>, 3> clockDigits_;
     ComPtr<ID2D1RadialGradientBrush> clockFaceBrush_;
     COLORREF clockBackground_ = 0;
     COLORREF clockGlow_ = 0;

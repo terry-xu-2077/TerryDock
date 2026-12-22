@@ -934,6 +934,11 @@ LRESULT DockWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
     {
     case kTrashChanged:
     {
+        if (wParam == 0 && lParam == 0)
+        {
+            if (host_) host_->OnTrashChanged();
+            return 0;
+        }
         PIDLIST_ABSOLUTE* items = nullptr;
         LONG events = 0;
         HANDLE lock = SHChangeNotification_Lock(

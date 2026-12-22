@@ -106,6 +106,75 @@ ComPtr<IWICBitmap> ApplyRoundedMask(IWICImagingFactory* wic,
     return destination;
 }
 
+/// Returns true when the clipped icon artwork is already a full-bleed square or
+/// rounded-square tile (e.g. Adobe Ps/Pr, WeChat, TR) so drawing a light backing
+/// plate behind it would only cause edge/corner fringe bleed.
+bool DetectFullBleedTile(IWICBitmap* source, const WICRect& bounds)
+{
+    if (!source || bounds.Width < 16 || bounds.Height < 16)
+    {
+        return false;
+    }
+
+    const float minSide = static_cast<float>((std::min)(bounds.Width, bounds.Height));
+    const float maxSide = static_cast<float>((std::max)(bounds.Width, bounds.Height));
+    if (minSide / maxSide < 0.88f)
+    {
+        return false;
+    }
+
+    ComPtr<IWICBitmapLock> lock;
+    WICRect rc = bounds;
+    if (FAILED(source->Lock(&rc, WICBitmapLockRead, lock.AddressOf())))
+    {
+        return false;
+    }
+
+    unsigned int stride = 0;
+    unsigned char* data = nullptr;
+    unsigned int dataSize = 0;
+    if (FAILED(lock->GetStride(&stride))
+        || FAILED(lock->GetDataPointer(&dataSize, &data))
+        || !data)
+    {
+        return false;
+    }
+
+    auto alphaAt = [&](int x, int y) -> unsigned char
+    {
+        x = std::clamp(x, 0, bounds.Width - 1);
+        y = std::clamp(y, 0, bounds.Height - 1);
+        return data[static_cast<size_t>(y) * stride + static_cast<size_t>(x) * 4 + 3];
+    };
+
+    const int inset = (std::max)(2, static_cast<int>(minSide * 0.05f));
+    const int midX = bounds.Width / 2;
+    const int midY = bounds.Height / 2;
+    if (alphaAt(midX, inset) < 220
+        || alphaAt(midX, bounds.Height - 1 - inset) < 220
+        || alphaAt(inset, midY) < 220
+        || alphaAt(bounds.Width - 1 - inset, midY) < 220)
+    {
+        return false;
+    }
+
+    int opaqueCount = 0;
+    const int total = bounds.Width * bounds.Height;
+    for (int y = 0; y < bounds.Height; ++y)
+    {
+        const unsigned char* row = data + static_cast<size_t>(y) * stride;
+        for (int x = 0; x < bounds.Width; ++x)
+        {
+            if (row[static_cast<size_t>(x) * 4 + 3] >= 210)
+            {
+                ++opaqueCount;
+            }
+        }
+    }
+
+    return static_cast<float>(opaqueCount) / static_cast<float>(total) >= 0.85f;
+}
+
 } // namespace
 
 bool DockItem::EnsureIconBitmap(ID2D1RenderTarget* target,
@@ -124,9 +193,11 @@ bool DockItem::EnsureIconBitmap(ID2D1RenderTarget* target,
         icon.Reset();
         iconArtworkSource = iconSource;
         iconArtworkClip.Reset();
+        iconIsFullBleed = false;
         if (kind == DockItemKind::Pinned || kind == DockItemKind::RunningTransient)
         {
             WICRect bounds = GetIconContentBounds(iconSource.Get());
+            iconIsFullBleed = DetectFullBleedTile(iconSource.Get(), bounds);
             ComPtr<IWICBitmapClipper> clipper;
             if (bounds.Width > 0 && bounds.Height > 0
                 && SUCCEEDED(wic->CreateBitmapClipper(clipper.AddressOf()))

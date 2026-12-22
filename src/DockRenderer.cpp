@@ -440,9 +440,10 @@ void DockRenderer::EnsureBrushes()
         }
     }
 
-    // The running dots must read against the panel: dark on a light panel,
-    // near white on a dark one.
-    const bool lightPanel = panelLuminance_ > 0.6f;
+    // The running dots and dividers must read against the panel: only switch to
+    // dark ink when the panel is both light-coloured AND sufficiently opaque
+    // (a 12% white frosted glass panel over a dark wallpaper still reads dark).
+    const bool lightPanel = panelLuminance_ > 0.6f && lastBackgroundOpacity_ >= 0.45f;
 
     constexpr float kIndicatorOpacity = 0.80f;
     rt_->CreateSolidColorBrush(
@@ -909,23 +910,129 @@ void DockRenderer::DrawDivider(float x, float top, float bottom)
 void DockRenderer::DrawDownloadStack(ID2D1Bitmap* const* images, int count,
                                      const D2D1_RECT_F& bounds)
 {
-    if (!rt_ || count < 1) return;
+    if (!rt_ || !d2d_ || count < 1) return;
     const DockTransform transform(edge_, logicalWidth_, logicalHeight_);
     const auto face = transform.ToPhysical(bounds);
     const float size = face.right - face.left;
     const float cx = (face.left + face.right) * 0.5f;
     const float cy = (face.top + face.bottom) * 0.5f;
+
+    auto makeDocGeometry = [&](float left, float top, float right, float bottom,
+                               float r, float fold) -> ComPtr<ID2D1PathGeometry>
+    {
+        ComPtr<ID2D1PathGeometry> geo;
+        ComPtr<ID2D1GeometrySink> sink;
+        if (FAILED(d2d_->CreatePathGeometry(geo.AddressOf()))
+            || FAILED(geo->Open(sink.AddressOf())))
+        {
+            return {};
+        }
+        sink->BeginFigure(D2D1::Point2F(left + r, top), D2D1_FIGURE_BEGIN_FILLED);
+        sink->AddLine(D2D1::Point2F(right - fold, top));
+        sink->AddLine(D2D1::Point2F(right, top + fold));
+        sink->AddLine(D2D1::Point2F(right, bottom - r));
+        sink->AddArc(D2D1::ArcSegment(D2D1::Point2F(right - r, bottom),
+            D2D1::SizeF(r, r), 0.0f, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+        sink->AddLine(D2D1::Point2F(left + r, bottom));
+        sink->AddArc(D2D1::ArcSegment(D2D1::Point2F(left, bottom - r),
+            D2D1::SizeF(r, r), 0.0f, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+        sink->AddLine(D2D1::Point2F(left, top + r));
+        sink->AddArc(D2D1::ArcSegment(D2D1::Point2F(left + r, top),
+            D2D1::SizeF(r, r), 0.0f, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+        sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+        if (FAILED(sink->Close())) return {};
+        return geo;
+    };
+
+    auto makeFoldGeometry = [&](float right, float top, float fold, float fr) -> ComPtr<ID2D1PathGeometry>
+    {
+        ComPtr<ID2D1PathGeometry> geo;
+        ComPtr<ID2D1GeometrySink> sink;
+        if (FAILED(d2d_->CreatePathGeometry(geo.AddressOf()))
+            || FAILED(geo->Open(sink.AddressOf())))
+        {
+            return {};
+        }
+        sink->BeginFigure(D2D1::Point2F(right - fold, top), D2D1_FIGURE_BEGIN_FILLED);
+        sink->AddLine(D2D1::Point2F(right, top + fold));
+        sink->AddLine(D2D1::Point2F(right - fold + fr, top + fold));
+        sink->AddArc(D2D1::ArcSegment(D2D1::Point2F(right - fold, top + fold - fr),
+            D2D1::SizeF(fr, fr), 0.0f, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+        sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+        if (FAILED(sink->Close())) return {};
+        return geo;
+    };
+
     for (int i = count - 1; i >= 0; --i)
     {
         const float layer = count > 1 ? float(i) / (count - 1) : 0.f;
         const float half = size * (count > 1 ? 0.42f - layer * 0.055f : 0.48f);
-        const float y = cy + (count > 1 ? size * (0.082f - 0.175f * layer) : 0.f);
-        const float angle = i == 0 ? 0.f : (i == 1 ? -8.f : 9.f);
-        rt_->SetTransform(D2D1::Matrix3x2F::Rotation(angle, D2D1::Point2F(cx, y)));
+        const float x = cx;
+        const float y = cy + (count > 1 ? size * (0.095f - 0.165f * layer) : 0.f);
+        const float angle = i == 0 ? 0.f : (i == 1 ? -5.5f : 6.0f);
+        rt_->SetTransform(D2D1::Matrix3x2F::Rotation(angle, D2D1::Point2F(x, y)));
+
+        if (count > 1 && badgeBrush_)
+        {
+            const float hx = half * 0.80f;
+            const float hy = half * 0.98f;
+            const float left = x - hx;
+            const float top = y - hy;
+            const float right = x + hx;
+            const float bottom = y + hy;
+            const float r = (std::max)(3.0f, half * 0.17f);
+            const float fold = half * 0.40f;
+
+            // Multi-pass soft drop shadow separates stacked sheets cleanly.
+            const float shY = (std::max)(1.6f, size * 0.034f);
+            if (auto shGeo = makeDocGeometry(
+                    left - shY * 0.35f, top + shY * 0.45f,
+                    right + shY * 0.35f, bottom + shY * 1.15f, r, fold))
+            {
+                badgeBrush_->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f, i == 0 ? 0.34f : 0.22f));
+                rt_->FillGeometry(shGeo.Get(), badgeBrush_.Get());
+            }
+            if (auto shGeo2 = makeDocGeometry(
+                    left - shY * 0.8f, top + shY * 0.7f,
+                    right + shY * 0.8f, bottom + shY * 1.7f, r + 1.0f, fold))
+            {
+                badgeBrush_->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f, i == 0 ? 0.14f : 0.09f));
+                rt_->FillGeometry(shGeo2.Get(), badgeBrush_.Get());
+            }
+
+            // Document paper sheet fill & delicate border.
+            if (auto docGeo = makeDocGeometry(left, top, right, bottom, r, fold))
+            {
+                const float shade = i == 0 ? 0.97f : (i == 1 ? 0.88f : 0.80f);
+                badgeBrush_->SetColor(D2D1::ColorF(shade, shade, shade * 1.01f, 0.98f));
+                rt_->FillGeometry(docGeo.Get(), badgeBrush_.Get());
+
+                badgeBrush_->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f, i == 0 ? 0.14f : 0.18f));
+                rt_->DrawGeometry(docGeo.Get(), badgeBrush_.Get(), (std::max)(0.9f, size * 0.018f));
+            }
+
+            // Folded top-right dog-ear corner.
+            if (auto foldGeo = makeFoldGeometry(right, top, fold, (std::max)(1.8f, fold * 0.22f)))
+            {
+                const float fShade = i == 0 ? 0.82f : (i == 1 ? 0.74f : 0.68f);
+                badgeBrush_->SetColor(D2D1::ColorF(fShade, fShade, fShade * 1.02f, 0.98f));
+                rt_->FillGeometry(foldGeo.Get(), badgeBrush_.Get());
+            }
+        }
+
         const auto pixels = images[i]->GetPixelSize();
-        const float scale = half / (std::max)(pixels.width, pixels.height);
-        const float w = pixels.width * scale, h = pixels.height * scale;
-        rt_->DrawBitmap(images[i], D2D1::RectF(cx - w, y - h, cx + w, y + h), 1.f,
+        const float iconHalf = count > 1 ? half * 0.56f : half;
+        const float scale = iconHalf
+            / (std::max)(1u, (std::max)(pixels.width, pixels.height));
+        const float w = pixels.width * scale;
+        const float h = pixels.height * scale;
+        const float iconY = count > 1 ? (y + half * 0.10f) : y;
+        const float imgOpacity = (count > 1)
+            ? (i == 0 ? 1.0f : (i == 1 ? 0.86f : 0.74f))
+            : 1.0f;
+        rt_->DrawBitmap(images[i],
+                        D2D1::RectF(x - w, iconY - h, x + w, iconY + h),
+                        imgOpacity,
                         D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
     }
     rt_->SetTransform(transform.Matrix());
@@ -1004,40 +1111,43 @@ void DockRenderer::CreateClockDigits()
 {
     using clock_digits::Op;
     static_assert(std::size(clock_digits::kPaths) == std::tuple_size_v<decltype(clockDigits_)>);
-    for (size_t i = 0; i < clockDigits_.size(); ++i)
+    for (size_t w = 0; w < clockDigits_.size(); ++w)
     {
-        ComPtr<ID2D1PathGeometry> outline;
-        ComPtr<ID2D1GeometrySink> sink;
-        if (FAILED(d2d_->CreatePathGeometry(outline.AddressOf()))
-            || FAILED(outline->Open(sink.AddressOf())))
+        for (size_t i = 0; i < clockDigits_[w].size(); ++i)
         {
-            continue;
-        }
-
-        sink->SetFillMode(D2D1_FILL_MODE_WINDING);
-        for (const auto& command : clock_digits::kPaths[i])
-        {
-            switch (command.op)
+            ComPtr<ID2D1PathGeometry> outline;
+            ComPtr<ID2D1GeometrySink> sink;
+            if (FAILED(d2d_->CreatePathGeometry(outline.AddressOf()))
+                || FAILED(outline->Open(sink.AddressOf())))
             {
-            case Op::Move:
-                sink->BeginFigure(command.end, D2D1_FIGURE_BEGIN_FILLED);
-                break;
-            case Op::Line:
-                sink->AddLine(command.end);
-                break;
-            case Op::Quadratic:
-                sink->AddQuadraticBezier(D2D1::QuadraticBezierSegment(command.control, command.end));
-                break;
-            case Op::Close:
-                sink->EndFigure(D2D1_FIGURE_END_CLOSED);
-                break;
+                continue;
             }
-        }
 
-        if (SUCCEEDED(sink->Close())
-            && SUCCEEDED(outline->GetBounds(nullptr, &clockDigits_[i].bounds)))
-        {
-            clockDigits_[i].outline = std::move(outline);
+            sink->SetFillMode(D2D1_FILL_MODE_WINDING);
+            for (const auto& command : clock_digits::kPaths[w][i])
+            {
+                switch (command.op)
+                {
+                case Op::Move:
+                    sink->BeginFigure(command.end, D2D1_FIGURE_BEGIN_FILLED);
+                    break;
+                case Op::Line:
+                    sink->AddLine(command.end);
+                    break;
+                case Op::Quadratic:
+                    sink->AddQuadraticBezier(D2D1::QuadraticBezierSegment(command.control, command.end));
+                    break;
+                case Op::Close:
+                    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                    break;
+                }
+            }
+
+            if (SUCCEEDED(sink->Close())
+                && SUCCEEDED(outline->GetBounds(nullptr, &clockDigits_[w][i].bounds)))
+            {
+                clockDigits_[w][i].outline = std::move(outline);
+            }
         }
     }
 }
@@ -1045,7 +1155,8 @@ void DockRenderer::CreateClockDigits()
 void DockRenderer::DrawDigitalClock(const D2D1_RECT_F& iconLogicalRect,
                                     int hour, int minute,
                                     const DigitalClockColors& colors,
-                                    bool hasPlate)
+                                    bool hasPlate,
+                                    int digitWeight)
 {
     if (!rt_ || !badgeBrush_)
     {
@@ -1112,27 +1223,36 @@ void DockRenderer::DrawDigitalClock(const D2D1_RECT_F& iconLogicalRect,
 
     const float divider = size * 0.022f;
     const float dividerHalfWidth = size * 0.343f;
-    badgeBrush_->SetColor(ClockColor(colors.divider));
+    D2D1_COLOR_F dividerCol = ClockColor(colors.divider);
+    dividerCol.a = ClampF(colors.dividerOpacity, 0.0f, 1.0f);
     const bool wide = face.right - face.left > size * 1.5f;
-    if (wide)
+    if (dividerCol.a > 0.001f)
     {
-        for (float dy : {-0.12f, 0.12f})
-            rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy + dy * size),
-                size * 0.046f, size * 0.046f), badgeBrush_.Get());
+        badgeBrush_->SetColor(dividerCol);
+        if (wide)
+        {
+            for (float dy : {-0.12f, 0.12f})
+                rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy + dy * size),
+                    size * 0.046f, size * 0.046f), badgeBrush_.Get());
+        }
+        else
+        {
+            rt_->FillRoundedRectangle(
+                D2D1::RoundedRect(D2D1::RectF(cx - dividerHalfWidth, cy - divider,
+                                              cx + dividerHalfWidth, cy + divider),
+                                  divider, divider),
+                badgeBrush_.Get());
+        }
     }
-    else
-    rt_->FillRoundedRectangle(
-        D2D1::RoundedRect(D2D1::RectF(cx - dividerHalfWidth, cy - divider,
-                                      cx + dividerHalfWidth, cy + divider),
-                          divider, divider),
-        badgeBrush_.Get());
 
+    const size_t weightIndex = static_cast<size_t>(std::clamp(digitWeight, 0, 2));
     auto drawRow = [&](float x, int value, float centerY, COLORREF color)
     {
         badgeBrush_->SetColor(ClockColor(color));
         for (int column = 0; column < 2; ++column)
         {
-            const ClockDigit& digit = clockDigits_[column == 0 ? value / 10 : value % 10];
+            const ClockDigit& digit =
+                clockDigits_[weightIndex][column == 0 ? value / 10 : value % 10];
             if (!digit.outline)
             {
                 continue;
@@ -1147,10 +1267,6 @@ void DockRenderer::DrawDigitalClock(const D2D1_RECT_F& iconLogicalRect,
                 centerX - scaleX * (bounds.left + bounds.right) * 0.5f,
                 centerY - scaleY * (bounds.top + bounds.bottom) * 0.5f));
             rt_->FillGeometry(digit.outline.Get(), badgeBrush_.Get());
-            const float avgScale = (std::max)(0.01f, (scaleX + scaleY) * 0.5f);
-            const float boldStroke = (size * (wide ? 0.011f : 0.009f)) / avgScale;
-            rt_->DrawGeometry(digit.outline.Get(), badgeBrush_.Get(),
-                              boldStroke, clockRoundStrokeStyle_.Get());
         }
     };
     const float dx = wide ? (face.right - face.left) * 0.25f : 0.0f;
@@ -1163,7 +1279,8 @@ void DockRenderer::DrawDigitalClock(const D2D1_RECT_F& iconLogicalRect,
 void DockRenderer::DrawAnalogClock(const D2D1_RECT_F& iconLogicalRect,
                                    int hour, int minute, int second,
                                    const D2D1_COLOR_F& inkColor,
-                                   const D2D1_COLOR_F& secondHandColor)
+                                   const D2D1_COLOR_F& secondHandColor,
+                                   bool showSecondHand)
 {
     if (!rt_ || !badgeBrush_)
     {
@@ -1254,7 +1371,7 @@ void DockRenderer::DrawAnalogClock(const D2D1_RECT_F& iconLogicalRect,
 
         auto drawDigitAt = [&](int digitIndex, float x, float y)
         {
-            const ClockDigit& d = clockDigits_[digitIndex];
+            const ClockDigit& d = clockDigits_[2][digitIndex];
             if (!d.outline) return;
             const auto& b = d.bounds;
             const float bh = (std::max)(1.0f, b.bottom - b.top);
@@ -1264,9 +1381,6 @@ void DockRenderer::DrawAnalogClock(const D2D1_RECT_F& iconLogicalRect,
                 x - scale * (b.left + b.right) * 0.5f,
                 y - scale * (b.top + b.bottom) * 0.5f));
             rt_->FillGeometry(d.outline.Get(), badgeBrush_.Get());
-            const float boldStroke = (size * 0.007f) / (std::max)(0.01f, scale);
-            rt_->DrawGeometry(d.outline.Get(), badgeBrush_.Get(),
-                              boldStroke, handStyle);
         };
 
         const float numOffset = size * 0.355f;
@@ -1307,25 +1421,33 @@ void DockRenderer::DrawAnalogClock(const D2D1_RECT_F& iconLogicalRect,
         D2D1::Point2F(cx + minCos * (size * 0.34f), cy + minSin * (size * 0.34f)),
         badgeBrush_.Get(), (std::max)(1.6f, size * 0.031f), handStyle);
 
-    // Second hand: crisp thin needle with counterweight tail.
-    const float secAngle = (static_cast<float>(safeSecond) / 60.0f) * 2.0f * kPi - kPi * 0.5f;
-    const float secCos = std::cos(secAngle);
-    const float secSin = std::sin(secAngle);
-    D2D1_COLOR_F secCol = secondHandColor;
-    secCol.a = 0.98f;
-    badgeBrush_->SetColor(secCol);
-    rt_->DrawLine(
-        D2D1::Point2F(cx - secCos * (size * 0.08f), cy - secSin * (size * 0.08f)),
-        D2D1::Point2F(cx + secCos * (size * 0.38f), cy + secSin * (size * 0.38f)),
-        badgeBrush_.Get(), (std::max)(1.0f, size * 0.015f), handStyle);
-
-    // Center hub + second-hand ring + pin dot.
-    badgeBrush_->SetColor(hourInk);
+    // Second hand: crisp thin needle with counterweight tail (optional).
     const float hubR = (std::max)(2.2f, size * 0.034f);
-    rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), hubR, hubR), badgeBrush_.Get());
-    badgeBrush_->SetColor(secCol);
-    const float innerHubR = hubR * 0.62f;
-    rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), innerHubR, innerHubR), badgeBrush_.Get());
+    if (showSecondHand)
+    {
+        const float secAngle = (static_cast<float>(safeSecond) / 60.0f) * 2.0f * kPi - kPi * 0.5f;
+        const float secCos = std::cos(secAngle);
+        const float secSin = std::sin(secAngle);
+        D2D1_COLOR_F secCol = secondHandColor;
+        secCol.a = 0.98f;
+        badgeBrush_->SetColor(secCol);
+        rt_->DrawLine(
+            D2D1::Point2F(cx - secCos * (size * 0.08f), cy - secSin * (size * 0.08f)),
+            D2D1::Point2F(cx + secCos * (size * 0.38f), cy + secSin * (size * 0.38f)),
+            badgeBrush_.Get(), (std::max)(1.0f, size * 0.015f), handStyle);
+
+        // Center hub + second-hand ring + pin dot.
+        badgeBrush_->SetColor(hourInk);
+        rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), hubR, hubR), badgeBrush_.Get());
+        badgeBrush_->SetColor(secCol);
+        const float innerHubR = hubR * 0.62f;
+        rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), innerHubR, innerHubR), badgeBrush_.Get());
+    }
+    else
+    {
+        badgeBrush_->SetColor(hourInk);
+        rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), hubR, hubR), badgeBrush_.Get());
+    }
     badgeBrush_->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.95f));
     const float pinR = hubR * 0.28f;
     rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), pinR, pinR), badgeBrush_.Get());

@@ -656,7 +656,9 @@ void App::LoadSettingsModel(const DockSettings& s)
         : s.dockEdge == DockEdge::Left ? 2
         : s.dockEdge == DockEdge::Right ? 3 : 0;
     m.overallScale = Percent(s.overallScale);
-    m.downloadDisplay = s.downloadDisplay;
+    m.monitorIndex = monitors_.empty()
+        ? 0 : std::clamp(monitorIndex_, 0, static_cast<int>(monitors_.size()) - 1);
+    m.languageIndex = s.englishLanguage ? 1 : 0;
 
     m.magnify = static_cast<int>(std::lround(s.magnification * 10.0f));
     m.autoHide = s.autoHide;
@@ -676,7 +678,13 @@ void App::LoadSettingsModel(const DockSettings& s)
     m.plateCorner = static_cast<int>(std::lround(s.backdrop.cornerRadius));
     m.plateScale = Percent(s.backdrop.iconScale);
     m.plateOpacity = Percent(s.backdrop.opacity);
+    m.plateTopColor = ColorRefOf(s.backdrop.top, RGB(0xBA, 0xBA, 0xBA));
+    m.plateCustomBottom = s.backdrop.customBottom;
+    m.plateGradientStyle = std::clamp(s.backdrop.gradientStyle, 0, 5);
+    m.plateBottomColor = ColorRefOf(s.backdrop.bottom, RGB(0x67, 0x6E, 0x76));
+
     m.strokeWidth = static_cast<int>(std::lround(s.backdrop.strokeWidth * 10.0f));
+    m.strokeColor = ColorRefOf(s.backdrop.strokeColor, RGB(255, 255, 255));
     m.strokeOpacity = Percent(s.backdrop.strokeOpacity);
 
     m.tooltipOpacity = Percent(s.tooltipOpacity);
@@ -701,7 +709,33 @@ void App::PreviewSettings()
     s.iconSize = 50;
 
     s.overallScale = static_cast<float>(m.overallScale) / 100.0f;
-    s.downloadDisplay = m.downloadDisplay;
+    if (m.monitorIndex >= 0
+        && static_cast<size_t>(m.monitorIndex) < monitors_.size()
+        && m.monitorIndex != monitorIndex_)
+    {
+        monitorIndex_ = m.monitorIndex;
+        s.monitor = monitors_[static_cast<size_t>(m.monitorIndex)].device;
+    }
+    const bool newEnglish = (m.languageIndex == 1);
+    if (s.englishLanguage != newEnglish)
+    {
+        s.englishLanguage = newEnglish;
+        for (auto& item : items_)
+        {
+            if (item->kind == DockItemKind::StartButton)
+                item->name = UiText(L"开始");
+            else if (item->kind == DockItemKind::SearchButton)
+                item->name = UiText(L"搜索");
+            else if (item->kind == DockItemKind::SystemSettings)
+                item->name = UiText(L"系统设置");
+            else if (item->kind == DockItemKind::FileExplorer)
+                item->name = UiText(L"文件浏览器");
+        }
+        clockDay_ = -1;
+        RefreshClock();
+        RefreshTrash(true);
+    }
+
     s.autoHide = m.autoHide;
     s.autoHideDelayMs = m.autoHideDelay;
     s.autoHideAnimationMs = m.autoHideSpeed;
@@ -726,7 +760,12 @@ void App::PreviewSettings()
     backdrop.cornerRadius = static_cast<float>(m.plateCorner);
     backdrop.iconScale = static_cast<float>(m.plateScale) / 100.0f;
     backdrop.opacity = static_cast<float>(m.plateOpacity) / 100.0f;
+    backdrop.top = HexOf(m.plateTopColor);
+    backdrop.customBottom = m.plateCustomBottom;
+    backdrop.gradientStyle = std::clamp(m.plateGradientStyle, 0, 5);
+    backdrop.bottom = HexOf(m.plateBottomColor);
     backdrop.strokeWidth = static_cast<float>(m.strokeWidth) / 10.0f;
+    backdrop.strokeColor = HexOf(m.strokeColor);
     backdrop.strokeOpacity = static_cast<float>(m.strokeOpacity) / 100.0f;
 
     // The first colour is the solid panel colour even when the gradient
@@ -965,6 +1004,7 @@ void App::ShowDownloadsSettings()
 
 bool App::ShowSettings(int initialPage)
 {
+    RefreshMonitors();
     EnsureEmojiLibraryLoaded();
     ReloadCustomIconLibrary();
 
@@ -976,79 +1016,152 @@ bool App::ShowSettings(int initialPage)
     ui::Form& form = *settings_.form;
     SettingsEditor& m = settings_;
 
-    // --- General ---------------------------------------------------------
+    // --- 1. General ----------------------------------------------------------
     form.AddPage(UiText(L"通用"), 0xE713, D2D1::ColorF(0x8E8E93));
     form.AddSection(L"Dock");
     form.AddChoice(UiText(L"停靠位置"), &m.edge,
                    {UiText(L"底部"), UiText(L"顶部"),
                     UiText(L"左侧（竖排）"), UiText(L"右侧（竖排）")});
-    form.AddChoice(UiText(L"背景栏模式"), &m.mode,
-                   {UiText(L"固定宽度（进入时展开）"),
-                    UiText(L"弹性跟随图标"),
-                    UiText(L"无动画（名称气泡正常）")});
     form.AddSlider(UiText(L"整体大小"), &m.overallScale, 50, 150, FormatPercent);
-    form.AddChoice(UiText(L"下载图标"), &m.downloadDisplay,
-                   {UiText(L"系统图标"), UiText(L"最新文件"), UiText(L"文件堆栈")});
-
+    form.AddChoice(UiText(L"悬停放大"), &m.mode,
+                   {UiText(L"经典放大"),
+                    UiText(L"弹性跟随"),
+                    UiText(L"关闭")});
     form.AddSlider(UiText(L"放大倍率"), &m.magnify, 10, 25, [](int value)
     {
         wchar_t text[16];
         swprintf(text, 16, L"%.1f×", static_cast<double>(value) / 10.0);
         return std::wstring(text);
-    });
+    }).visible = [this]() { return settings_.mode != 2; };
+
+    form.AddSection(UiText(L"行为与系统"));
+    form.AddSwitch(UiText(L"自动隐藏 Dock"), &m.autoHide,
+                   UiText(L"移开鼠标时收起，不占屏幕空间"));
+    {
+        auto& ahDisc = form.AddDisclosure(
+            UiText(L"自动隐藏细节"), &m.autoHideDetailsExpanded);
+        ahDisc.visible = [this]() { return settings_.autoHide; };
+        auto ahExpanded = [this]()
+        {
+            return settings_.autoHide && settings_.autoHideDetailsExpanded;
+        };
+        auto& delayCtrl = form.AddSlider(UiText(L"收回延迟"), &m.autoHideDelay,
+                                         0, 5000, FormatMillis, 50);
+        delayCtrl.indent = 1;
+        delayCtrl.visible = ahExpanded;
+        auto& speedCtrl = form.AddSlider(UiText(L"动画时长"), &m.autoHideSpeed,
+                                         0, 1000, FormatMillis, 10);
+        speedCtrl.indent = 1;
+        speedCtrl.visible = ahExpanded;
+    }
     form.AddSwitch(UiText(L"消息提醒"), &m.notifyAttention,
-                   UiText(L"有新消息时图标弹跳 2 下并显示未读红点"));
-    form.AddSwitch(UiText(L"阻止底部任务栏浮现"), &m.blockBottomTaskbar,
+                   UiText(L"有新消息时图标弹跳并显示未读红点"));
+    form.AddSwitch(UiText(L"隐藏系统任务栏"), &m.blockBottomTaskbar,
                    UiText(L"隐藏当前屏幕底部的 Windows 任务栏，退出后自动恢复"));
     form.AddSwitch(UiText(L"右下角呼出托盘"), &m.trayCornerHotzone,
-                   UiText(L"阻止底部任务栏时，鼠标移至屏幕右下角自动临时显示托盘"))
-        .enabled = [this]() { return settings_.blockBottomTaskbar; };
+                   UiText(L"鼠标移至屏幕右下角自动临时显示托盘"))
+        .visible = [this]() { return settings_.blockBottomTaskbar; };
 
-    form.AddSection(UiText(L"自动隐藏"));
-    form.AddSwitch(UiText(L"自动隐藏/覆盖模式"), &m.autoHide,
-                   UiText(L"不占用停靠边的屏幕空间"));
-    form.AddSlider(UiText(L"收回延迟"), &m.autoHideDelay, 0, 5000,
-                   FormatMillis, 50);
-    form.AddSlider(UiText(L"动画时长"), &m.autoHideSpeed, 0, 1000,
-                   FormatMillis, 10);
+    form.AddSection(UiText(L"显示与语言"));
+    if (!monitors_.empty())
+    {
+        std::vector<std::wstring> monitorLabels;
+        monitorLabels.reserve(monitors_.size());
+        for (size_t i = 0; i < monitors_.size(); ++i)
+        {
+            std::wstring label = std::wstring(UiText(L"显示器 "))
+                + std::to_wstring(i + 1);
+            if (monitors_[i].primary)
+            {
+                label += UiText(L"（主显示器）");
+            }
+            monitorLabels.push_back(std::move(label));
+        }
+        form.AddChoice(UiText(L"所在显示器"), &m.monitorIndex,
+                       std::move(monitorLabels));
+    }
+    form.AddChoice(UiText(L"界面语言"), &m.languageIndex,
+                   {L"简体中文", L"English"});
 
-    // --- Dock background ---------------------------------------------------
-    form.AddPage(UiText(L"背景栏"), 0xE790, D2D1::ColorF(0x0A84FF));
-    form.AddSection(UiText(L"外观"));
+    // --- 2. Appearance (Dock background + Default icon background + Details) -
+    form.AddPage(UiText(L"外观"), 0xE790, D2D1::ColorF(0x0A84FF));
+    form.AddSection(UiText(L"停靠栏背景"));
     form.AddSwitch(UiText(L"毛玻璃"), &m.frostedGlass);
+    form.AddColor(UiText(L"背景颜色"), &m.topColor,
+                  [this]() { return HexOf(settings_.topColor); });
+    form.AddSwitch(UiText(L"启用渐变"), &m.gradient);
+    form.AddColor(UiText(L"渐变底部颜色"), &m.bottomColor,
+                  [this]() { return HexOf(settings_.bottomColor); })
+        .visible = [this]() { return settings_.gradient; };
     form.AddSlider(UiText(L"不透明度"), &m.backgroundOpacity, 10, 100,
                    FormatPercent);
     form.AddSlider(UiText(L"圆角"), &m.dockCorner, 0, 48, FormatPixels);
 
-    form.AddSection(UiText(L"颜色"),
-                    UiText(L"关闭渐变时，背景栏使用单一颜色。"));
-    form.AddColor(UiText(L"背景颜色"), &m.topColor,
-                  [this]() { return HexOf(settings_.topColor); });
-    form.AddSwitch(UiText(L"渐变"), &m.gradient);
-    form.AddColor(UiText(L"渐变底部颜色"), &m.bottomColor, [this]()
-    {
-        return settings_.gradient ? HexOf(settings_.bottomColor)
-                                  : std::wstring(UiText(L"渐变关闭"));
-    }).enabled = [this]() { return settings_.gradient; };
-
-    // --- Icons -------------------------------------------------------------
-    form.AddPage(UiText(L"图标"), 0xE71D, D2D1::ColorF(0xAF52DE));
-    form.AddSection(UiText(L"底板"),
-        UiText(L"这些是全部图标的默认值；可在图标右键菜单的“图标配置…”中单独调整。"));
-    form.AddSlider(UiText(L"圆角半径"), &m.plateCorner, 0, 28, FormatPixels);
-    form.AddSlider(UiText(L"图标比例"), &m.plateScale, 50, 150, FormatPercent);
+    form.AddSection(
+        UiText(L"图标背景"),
+        UiText(L"未单独自定义的图标默认使用此样式；可在图标右键“图标配置…”中覆盖。"));
+    form.AddSlider(UiText(L"圆角"), &m.plateCorner, 0, 28, FormatPixels);
+    form.AddSlider(UiText(L"图标缩放"), &m.plateScale, 50, 150, FormatPercent);
+    form.AddChoice(UiText(L"渐变样式"), &m.plateGradientStyle,
+                   {UiText(L"垂直渐变"), UiText(L"水平渐变"), UiText(L"对角渐变"),
+                    UiText(L"底部光晕"), UiText(L"中心光晕"), UiText(L"纯色")});
+    form.AddColor(UiText(L"顶部颜色"), &m.plateTopColor,
+                  [this]() { return HexOf(settings_.plateTopColor); });
+    form.AddSwitch(UiText(L"自定义第二颜色"), &m.plateCustomBottom)
+        .visible = [this]() { return settings_.plateGradientStyle != 5; };
+    form.AddColor(UiText(L"底部颜色"), &m.plateBottomColor,
+                  [this]() { return HexOf(settings_.plateBottomColor); })
+        .visible = [this]()
+        {
+            return settings_.plateGradientStyle != 5 && settings_.plateCustomBottom;
+        };
     form.AddSlider(UiText(L"不透明度"), &m.plateOpacity, 0, 100, FormatPercent);
 
-    form.AddSection(UiText(L"内描边"));
-    form.AddSlider(UiText(L"粗细"), &m.strokeWidth, 0, 40, [](int value)
+    form.AddSection(UiText(L"细节调整"));
     {
-        wchar_t text[16];
-        swprintf(text, 16, L"%.1f px", static_cast<double>(value) / 10.0);
-        return std::wstring(text);
-    });
-    form.AddSlider(UiText(L"不透明度"), &m.strokeOpacity, 0, 100, FormatPercent);
+        form.AddDisclosure(UiText(L"图标轮廓"), &m.borderDetailsExpanded);
+        auto borderExp = [this]() { return settings_.borderDetailsExpanded; };
+        auto& swCtrl = form.AddSlider(UiText(L"轮廓粗细"), &m.strokeWidth, 0, 40,
+            [](int value)
+            {
+                wchar_t text[16];
+                swprintf(text, 16, L"%.1f px", static_cast<double>(value) / 10.0);
+                return std::wstring(text);
+            });
+        swCtrl.indent = 1;
+        swCtrl.visible = borderExp;
+        auto& scCtrl = form.AddColor(
+            UiText(L"轮廓颜色"), &m.strokeColor,
+            [this]() { return HexOf(settings_.strokeColor); });
+        scCtrl.indent = 1;
+        scCtrl.visible = borderExp;
+        auto& soCtrl = form.AddSlider(UiText(L"轮廓不透明度"), &m.strokeOpacity,
+                                      0, 100, FormatPercent);
+        soCtrl.indent = 1;
+        soCtrl.visible = borderExp;
+    }
+    {
+        form.AddDisclosure(UiText(L"悬停标签"), &m.tooltipDetailsExpanded);
+        auto tipExp = [this]() { return settings_.tooltipDetailsExpanded; };
+        auto& tsCtrl = form.AddSlider(UiText(L"标签大小"), &m.tooltipScale,
+                                      50, 188, FormatPercent);
+        tsCtrl.indent = 1;
+        tsCtrl.visible = tipExp;
+        auto& toCtrl = form.AddSlider(UiText(L"不透明度"), &m.tooltipOpacity,
+                                      10, 100, FormatPercent);
+        toCtrl.indent = 1;
+        toCtrl.visible = tipExp;
+        auto& tcCtrl = form.AddSlider(UiText(L"圆角"), &m.tooltipCorner,
+                                      0, 40, FormatPixels);
+        tcCtrl.indent = 1;
+        tcCtrl.visible = tipExp;
+        auto& tfCtrl = form.AddSlider(UiText(L"淡入淡出时长"), &m.tooltipFade,
+                                      50, 1000, FormatMillis, 10);
+        tfCtrl.indent = 1;
+        tfCtrl.visible = tipExp;
+    }
 
-    // --- Icon Library ------------------------------------------------------
+    // --- 3. Icon Library -----------------------------------------------------
     form.AddPage(UiText(L"图标库"), 0xE8B9, D2D1::ColorF(0xFF9500));
     form.AddSection(
         UiText(L"自定义图标"),
@@ -1133,17 +1246,7 @@ bool App::ShowSettings(int initialPage)
         }
     };
 
-    // --- Tooltips ----------------------------------------------------------
-    form.AddPage(UiText(L"名称气泡"), 0xE8BD, D2D1::ColorF(0x34C759));
-    form.AddSection(UiText(L"外观"), UiText(L"运行应用预览沿用这些设置"));
-    form.AddSlider(UiText(L"不透明度"), &m.tooltipOpacity, 10, 100,
-                   FormatPercent);
-    form.AddSlider(UiText(L"比例"), &m.tooltipScale, 50, 188, FormatPercent);
-    form.AddSlider(UiText(L"圆角"), &m.tooltipCorner, 0, 40, FormatPixels);
-    form.AddSlider(UiText(L"淡入淡出时长"), &m.tooltipFade, 50, 1000,
-                   FormatMillis, 10);
-
-    // --- About -------------------------------------------------------------
+    // --- 4. About ------------------------------------------------------------
     form.AddPage(UiText(L"关于"), 0xE946, D2D1::ColorF(0x8E8E93));
     form.AddSection();
     form.AddHeader([this]() { return AppIconBitmap(); },
@@ -1171,13 +1274,22 @@ bool App::ShowSettings(int initialPage)
     auto restore = [this]()
     {
         config_.settings = settings_.original;
+        RefreshMonitors();
         UpdateBottomTaskbarBlocking();
         RebuildMetrics();
         Render();
         WakeAnimation();
     };
 
-    form.onChange = [this](ui::Form::Control&) { PreviewSettings(); };
+    form.onChange = [this](ui::Form::Control& control)
+    {
+        PreviewSettings();
+        if (control.kind == ui::Form::Kind::Switch
+            || control.kind == ui::Form::Kind::Choice)
+        {
+            settings_.form->Refresh();
+        }
+    };
     form.onClose = [this, restore]()
     {
         if (!settings_.saved)
@@ -1205,6 +1317,8 @@ bool App::ShowSettings(int initialPage)
         {
             // Defaults for everything except language and display.
             DockSettings defaults;
+            defaults.englishLanguage = config_.settings.englishLanguage;
+            defaults.monitor = config_.settings.monitor;
             LoadSettingsModel(defaults);
             settings_.topColor = RGB(255, 255, 255);
             settings_.bottomColor = RGB(235, 235, 235);
@@ -1277,34 +1391,67 @@ void App::PreviewPlate()
 
     if (m.item->kind == DockItemKind::ClockWidget)
     {
+        const bool prevEffectiveWide =
+            !config_.settings.clockAnalog && config_.settings.clockWide;
         config_.settings.clockAnalog = (m.clockStyle == 1);
-        if (config_.settings.clockWide != (m.clockStyle == 2))
+        config_.settings.clockWide = m.clockWide;
+        const bool nextEffectiveWide =
+            !config_.settings.clockAnalog && config_.settings.clockWide;
+        if (prevEffectiveWide != nextEffectiveWide)
         {
-            config_.settings.clockWide = m.clockStyle == 2;
             UpdateSurfaceAndGeometry();
         }
+        config_.settings.clockDigitWeight = std::clamp(m.clockDigitWeight, 0, 2);
         config_.settings.clockAutoColor = (m.clockColorMode == 0);
         for (size_t s = 0; s < 6; ++s)
         {
             m.clockThemes[s].startMinute = std::clamp(m.clockThemeQuarterHours[s], 0, 95) * 15;
         }
         config_.settings.clockThemes = m.clockThemes;
+        m.digitalClockColors.dividerOpacity = static_cast<float>(m.dividerOpacity) / 100.0f;
         config_.settings.digitalClockColors = m.digitalClockColors;
+        m.analogClockColors.opacity = static_cast<float>(m.analogOpacity) / 100.0f;
+        m.analogClockColors.borderOpacity = static_cast<float>(m.analogBorderOpacity) / 100.0f;
         config_.settings.analogClockColors = m.analogClockColors;
+    }
+    if (m.item->kind == DockItemKind::SearchButton)
+    {
+        config_.settings.searchGlyphColor = m.searchGlyphColor;
+        const bool hasCustomFileIcon =
+            (!m.item->iconFile.empty() && !m.resetDefaultIcon)
+            || !m.pendingIconPath.empty()
+            || (m.pendingIcon && !m.resetDefaultIcon);
+        if (!hasCustomFileIcon)
+        {
+            ComPtr<IWICBitmap> tinted = CreateSystemDockGlyph(
+                icons_.Factory(), SystemDockGlyph::Search, m.searchGlyphColor);
+            m.item->iconSource = tinted;
+            if (m.resetDefaultIcon)
+            {
+                m.pendingIcon = tinted;
+            }
+            m.item->icon.Reset();
+        }
     }
 
     PlateStyle& plate = m.item->plate;
+    const bool isClockItem = m.item->kind == DockItemKind::ClockWidget;
+    const bool isCollectionItem = m.item->kind == DockItemKind::Collection;
     plate.enabled = m.plateEnabled;
+    plate.custom = (isClockItem || isCollectionItem) ? true : m.plateCustom;
     plate.iconScale = static_cast<float>(m.iconScale) / 100.0f;
-    plate.opacity = m.customOpacity
+    plate.opacity = (isClockItem || isCollectionItem || m.plateCustom)
         ? static_cast<float>(m.opacity) / 100.0f : -1.0f;
     plate.customBottom = m.customBottom;
     plate.gradientStyle = m.gradientStyle;
     plate.top = HexOf(m.topColor);
     plate.bottom = HexOf(m.bottomColor);
-    plate.strokeColor = m.customStroke ? HexOf(m.strokeColor) : std::wstring();
-    plate.strokeOpacity = m.customStrokeOpacity
-        ? static_cast<float>(m.strokeOpacity) / 100.0f : -1.0f;
+    plate.strokeColor = isCollectionItem
+        ? (m.customStroke ? HexOf(m.strokeColor) : std::wstring())
+        : ((isClockItem || m.plateCustom) ? HexOf(m.strokeColor) : std::wstring());
+    plate.strokeOpacity = (isClockItem || isCollectionItem)
+        ? (m.customStrokeOpacity ? static_cast<float>(m.strokeOpacity) / 100.0f : -1.0f)
+        : (m.plateCustom ? static_cast<float>(m.strokeOpacity) / 100.0f : -1.0f);
     if (m.item->kind == DockItemKind::Collection)
     {
         if (!plate.customBottom)
@@ -1345,10 +1492,18 @@ bool App::EditItem(size_t index, int initialPage)
     m.originalIconSource = item.iconSource;
     m.originalClockAnalog = config_.settings.clockAnalog;
     m.originalClockWide = config_.settings.clockWide;
+    m.originalClockDigitWeight = std::clamp(config_.settings.clockDigitWeight, 0, 2);
     m.originalClockAutoColor = config_.settings.clockAutoColor;
     m.originalClockThemes = config_.settings.clockThemes;
     m.originalDigitalClockColors = config_.settings.digitalClockColors;
     m.originalAnalogClockColors = config_.settings.analogClockColors;
+    m.originalSearchGlyphColor = config_.settings.searchGlyphColor;
+    m.originalTrashEmptyIcon = trashEmptyIcon_;
+    m.originalTrashFullIcon = trashFullIcon_;
+    m.trashEmptyIconLabel = config_.settings.trashEmptyIconFile.empty()
+        ? std::wstring(UiText(L"使用默认图标")) : config_.settings.trashEmptyIconFile;
+    m.trashFullIconLabel = config_.settings.trashFullIconFile.empty()
+        ? std::wstring(UiText(L"使用默认图标")) : config_.settings.trashFullIconFile;
 
     m.name = item.name;
     m.path = item.targetPath;
@@ -1357,7 +1512,9 @@ bool App::EditItem(size_t index, int initialPage)
         ? (item.iconFile.empty() ? std::wstring(UiText(L"使用默认图标"))
                                  : item.iconFile)
         : item.iconFile;
-    m.clockStyle = m.originalClockAnalog ? 1 : (m.originalClockWide ? 2 : 0);
+    m.clockStyle = m.originalClockAnalog ? 1 : 0;
+    m.clockWide = m.originalClockWide;
+    m.clockDigitWeight = m.originalClockDigitWeight;
     m.clockColorMode = m.originalClockAutoColor ? 0 : 1;
     m.clockThemes = m.originalClockThemes;
     for (size_t s = 0; s < 6; ++s)
@@ -1367,27 +1524,38 @@ bool App::EditItem(size_t index, int initialPage)
     }
     m.clockThemeExpanded = {};
     m.digitalClockColors = m.originalDigitalClockColors;
+    m.dividerOpacity = Percent(m.originalDigitalClockColors.dividerOpacity);
     m.analogClockColors = m.originalAnalogClockColors;
+    m.analogOpacity = Percent(m.originalAnalogClockColors.opacity);
+    m.analogBorderOpacity = Percent(m.originalAnalogClockColors.borderOpacity);
+    m.searchGlyphColor = m.originalSearchGlyphColor;
 
     const PlateStyle& own = item.plate;
     const IconBackdrop& global = config_.settings.backdrop;
     m.plateEnabled = isClock ? true : own.enabled;
-    m.iconScale = Percent(own.iconScale > 0.0f
+    m.plateCustom = (isClock || isCollection) ? true : own.custom;
+    m.borderExpanded = false;
+    m.iconScale = Percent((m.plateCustom && own.iconScale > 0.0f)
         ? own.iconScale
         : ((isClock || isCollection) ? 1.0f : global.iconScale));
     m.customOpacity = isClock ? true : (own.opacity >= 0.0f);
-    m.opacity = Percent(own.opacity >= 0.0f ? own.opacity : global.opacity);
-    m.topColor = ColorRefOf(own.top, RGB(59, 66, 82));
-    m.customBottom = own.customBottom;
-    m.gradientStyle = own.gradientStyle;
-    m.bottomColor = own.customBottom
-        ? ColorRefOf(own.bottom, DerivedColor(m.topColor))
+    m.opacity = Percent((m.plateCustom && own.opacity >= 0.0f) ? own.opacity : global.opacity);
+    m.topColor = m.plateCustom
+        ? ColorRefOf(own.top, ColorRefOf(global.top, RGB(0xBA, 0xBA, 0xBA)))
+        : ColorRefOf(global.top, RGB(0xBA, 0xBA, 0xBA));
+    m.customBottom = m.plateCustom ? own.customBottom : global.customBottom;
+    m.gradientStyle = m.plateCustom ? own.gradientStyle : global.gradientStyle;
+    m.bottomColor = m.customBottom
+        ? ColorRefOf(m.plateCustom ? own.bottom : global.bottom, DerivedColor(m.topColor))
         : DerivedColor(m.topColor);
     m.customStroke = !own.strokeColor.empty();
-    m.strokeColor = ColorRefOf(own.strokeColor, RGB(255, 255, 255));
+    m.strokeColor = ColorRefOf(
+        (m.plateCustom && !own.strokeColor.empty()) ? own.strokeColor : global.strokeColor,
+        RGB(255, 255, 255));
     m.customStrokeOpacity = isClock ? true : (own.strokeOpacity >= 0.0f);
-    m.strokeOpacity = Percent(own.strokeOpacity >= 0.0f ? own.strokeOpacity
-                                                        : global.strokeOpacity);
+    m.strokeOpacity = Percent((m.plateCustom && own.strokeOpacity >= 0.0f)
+                                  ? own.strokeOpacity
+                                  : global.strokeOpacity);
     if (isCollection)
     {
         m.originalColors = item.collectionColors;
@@ -1408,6 +1576,8 @@ bool App::EditItem(size_t index, int initialPage)
     ui::Form::Control* nameControl = nullptr;
     ui::Form::Control* pathControl = nullptr;
     ui::Form::Control* iconControl = nullptr;
+    ui::Form::Control* trashEmptyIconControl = nullptr;
+    ui::Form::Control* trashFullIconControl = nullptr;
 
     auto addIconPicker = [&](ui::Form& targetForm)
     {
@@ -1845,14 +2015,11 @@ bool App::EditItem(size_t index, int initialPage)
     // --- Appearance page -----------------------------------------------------
     auto analogStyle = [this]() { return editor_.clockStyle == 1; };
     auto digitalStyle = [this]() { return editor_.clockStyle != 1; };
-    auto autoClockColor = [this]() { return editor_.clockStyle != 1 && editor_.clockColorMode == 0; };
-    auto fixedClockColor = [this]() { return editor_.clockStyle != 1 && editor_.clockColorMode == 1; };
     auto plateOn = [this]()
     {
         return editor_.plateEnabled;
     };
     ui::Form::Control* clockStyleChoice = nullptr;
-    ui::Form::Control* clockColorModeChoice = nullptr;
 
     form.AddPage(UiText(L"图标外观"));
     if (isClock)
@@ -1860,7 +2027,17 @@ bool App::EditItem(size_t index, int initialPage)
         form.AddSection(UiText(L"时钟显示"));
         clockStyleChoice = &form.AddChoice(
             UiText(L"显示样式"), &m.clockStyle,
-            {UiText(L"数字显示"), UiText(L"表盘显示"), UiText(L"双格数字")});
+            {UiText(L"数字显示"), UiText(L"表盘显示")});
+        auto& clockWideSwitch = form.AddSwitch(
+            UiText(L"双格显示"), &m.clockWide);
+        clockWideSwitch.visible = digitalStyle;
+        auto& clockWeightChoice = form.AddChoice(
+            UiText(L"数字粗细"), &m.clockDigitWeight,
+            {UiText(L"细"), UiText(L"标准"), UiText(L"粗")});
+        clockWeightChoice.visible = digitalStyle;
+        auto& showSecSwitch = form.AddSwitch(
+            UiText(L"显示秒针"), &m.analogClockColors.showSecondHand);
+        showSecSwitch.visible = analogStyle;
         form.AddSlider(UiText(L"图标比例"), &m.iconScale, 50, 150, FormatPercent);
 
         form.AddSection(UiText(L"数字时钟配色"));
@@ -1868,13 +2045,14 @@ bool App::EditItem(size_t index, int initialPage)
         {
             auto& ctrl = form.AddColor(UiText(label), &color, [&color]() { return HexOf(color); });
             ctrl.visible = digitalStyle;
-            ctrl.enabled = fixedClockColor;
         };
         addClockColor(L"分隔线", m.digitalClockColors.divider);
+        form.AddSlider(UiText(L"分隔线透明度"), &m.dividerOpacity, 0, 100, FormatPercent)
+            .visible = digitalStyle;
         addClockColor(L"小时数字", m.digitalClockColors.hours);
         addClockColor(L"分钟数字", m.digitalClockColors.minutes);
 
-        form.AddPage(UiText(L"表盘底板"));
+        form.AddPage(UiText(L"时钟背景"));
     }
     else if (isBuiltIn)
     {
@@ -1892,10 +2070,86 @@ bool App::EditItem(size_t index, int initialPage)
             [headerSubtitle]() { return headerSubtitle; },
             48.0f);
 
-        if (allowCustomIconFile)
+        if (item.kind == DockItemKind::TrashWidget)
+        {
+            form.AddSection(UiText(L"图标"));
+            auto addTrashStatePicker = [&](const wchar_t* label,
+                                           std::wstring& textField,
+                                           ui::Form::Control*& ctrlOut,
+                                           bool isFullState)
+            {
+                auto applyChosen = [this, &ctrlOut, isFullState](
+                    ComPtr<IWICBitmap> icon, const std::wstring& displayLabel)
+                {
+                    if (!icon) return;
+                    if (isFullState)
+                    {
+                        editor_.pendingTrashFullIcon = icon;
+                        editor_.resetTrashFullIcon = false;
+                        trashFullIcon_ = icon;
+                    }
+                    else
+                    {
+                        editor_.pendingTrashEmptyIcon = icon;
+                        editor_.resetTrashEmptyIcon = false;
+                        trashEmptyIcon_ = icon;
+                    }
+                    if (editor_.item)
+                    {
+                        editor_.item->iconSource = (trashItemCount_ > 0 && trashFullIcon_)
+                            ? trashFullIcon_ : trashEmptyIcon_;
+                        editor_.item->icon.Reset();
+                    }
+                    if (ctrlOut)
+                    {
+                        editor_.form->SetText(*ctrlOut, displayLabel);
+                    }
+                    Render();
+                };
+
+                ctrlOut = &form.AddEdit(UiText(label), &textField, UiText(L"浏览…"),
+                    [this, applyChosen]()
+                    {
+                        const COMDLG_FILTERSPEC filters[] =
+                        {
+                            {L"图片或 ICO (*.png; *.ico; *.jpg; *.jpeg; *.bmp; *.webp; *.gif)",
+                             L"*.png;*.ico;*.jpg;*.jpeg;*.bmp;*.webp;*.gif"},
+                            {L"所有文件 (*.*)", L"*.*"},
+                        };
+                        const std::wstring path = PickFile(UiText(L"选择图标"), filters,
+                                                           ARRAYSIZE(filters));
+                        if (path.empty()) return;
+                        ComPtr<IWICBitmap> icon = icons_.LoadImageFile(path, 256);
+                        if (!icon) icon = icons_.Inspect(path, 256).icon;
+                        applyChosen(std::move(icon), path);
+                    });
+                ctrlOut->secondaryButtonText = UiText(L"从图标库选择");
+                ctrlOut->onSecondaryButton = [this, applyChosen]()
+                {
+                    ComPtr<IWICBitmap> picked;
+                    std::wstring pickedLabel;
+                    if (ShowIconLibraryPicker(editor_.form->Handle(), picked, pickedLabel) && picked)
+                    {
+                        applyChosen(std::move(picked),
+                                    std::wstring(UiText(L"图标库：")) + pickedLabel);
+                    }
+                };
+            };
+            addTrashStatePicker(L"空回收站图标", m.trashEmptyIconLabel,
+                                trashEmptyIconControl, false);
+            addTrashStatePicker(L"满回收站图标", m.trashFullIconLabel,
+                                trashFullIconControl, true);
+        }
+        else if (allowCustomIconFile)
         {
             form.AddSection(UiText(L"图标"));
             addIconPicker(form);
+            if (item.kind == DockItemKind::SearchButton)
+            {
+                form.AddColor(
+                    UiText(L"放大镜颜色"), &m.searchGlyphColor,
+                    [this]() { return HexOf(editor_.searchGlyphColor); });
+            }
         }
     }
 
@@ -1918,8 +2172,14 @@ bool App::EditItem(size_t index, int initialPage)
     else if (isClock)
     {
         form.AddSection(UiText(L"透明度"));
-        form.AddSlider(UiText(L"底板透明度"), &m.opacity, 0, 100, FormatPercent);
-        form.AddSlider(UiText(L"边框透明度"), &m.strokeOpacity, 0, 100, FormatPercent);
+        form.AddSlider(UiText(L"背景透明度"), &m.opacity, 0, 100, FormatPercent)
+            .visible = digitalStyle;
+        form.AddSlider(UiText(L"边框透明度"), &m.strokeOpacity, 0, 100, FormatPercent)
+            .visible = digitalStyle;
+        form.AddSlider(UiText(L"背景透明度"), &m.analogOpacity, 0, 100, FormatPercent)
+            .visible = analogStyle;
+        form.AddSlider(UiText(L"边框透明度"), &m.analogBorderOpacity, 0, 100, FormatPercent)
+            .visible = analogStyle;
 
         // Dedicated analog clock palette (independent from auto-color).
         form.AddSection(UiText(L"表盘配色"));
@@ -1935,21 +2195,19 @@ bool App::EditItem(size_t index, int initialPage)
         acTop.visible = analogStyle;
 
         auto& acCustomBot = form.AddSwitch(
-            UiText(L"自定义第二颜色（渐变）"), &m.analogClockColors.customBottom);
-        acCustomBot.visible = analogStyle;
-        acCustomBot.enabled = [this]() { return editor_.analogClockColors.gradientStyle != 5; };
+            UiText(L"自定义第二颜色"), &m.analogClockColors.customBottom);
+        acCustomBot.visible = [this]()
+        {
+            return editor_.clockStyle == 1 && editor_.analogClockColors.gradientStyle != 5;
+        };
 
         auto& acBot = form.AddColor(
-            UiText(L"底部颜色"), &m.analogClockColors.bottom, [this]()
-            {
-                return editor_.analogClockColors.customBottom
-                    ? HexOf(editor_.analogClockColors.bottom)
-                    : HexOf(DerivedColor(editor_.analogClockColors.top)) + UiText(L"（自动）");
-            });
-        acBot.visible = analogStyle;
-        acBot.enabled = [this]()
+            UiText(L"底部颜色"), &m.analogClockColors.bottom,
+            [this]() { return HexOf(editor_.analogClockColors.bottom); });
+        acBot.visible = [this]()
         {
-            return editor_.analogClockColors.gradientStyle != 5
+            return editor_.clockStyle == 1
+                && editor_.analogClockColors.gradientStyle != 5
                 && editor_.analogClockColors.customBottom;
         };
 
@@ -1961,207 +2219,103 @@ bool App::EditItem(size_t index, int initialPage)
         auto& acSec = form.AddColor(
             UiText(L"秒针颜色"), &m.analogClockColors.secondHand,
             [this]() { return HexOf(editor_.analogClockColors.secondHand); });
-        acSec.visible = analogStyle;
+        acSec.visible = [this]()
+        {
+            return editor_.clockStyle == 1 && editor_.analogClockColors.showSecondHand;
+        };
 
         auto& acBorder = form.AddColor(
             UiText(L"边框颜色"), &m.analogClockColors.border,
             [this]() { return HexOf(editor_.analogClockColors.border); });
         acBorder.visible = analogStyle;
 
-        // Digital / wide-digital color mode (auto vs fixed).
-        form.AddSection(UiText(L"配色模式"));
-        clockColorModeChoice = &form.AddChoice(
-            UiText(L"配色模式"), &m.clockColorMode,
-            {UiText(L"自动变色"), UiText(L"固定配色")});
-        clockColorModeChoice->visible = digitalStyle;
-
-        // Single macOS grouped card with disclosure chevron rows (all collapsed by default).
-        form.AddSection(UiText(L"时段配色"));
-        static constexpr const wchar_t* kSlotNames[6] = {
-            L"早晨",
-            L"上午",
-            L"中午",
-            L"下午",
-            L"傍晚",
-            L"午夜",
-        };
-        auto formatQuarterTime = [](int q) -> std::wstring
-        {
-            const int mins = std::clamp(q, 0, 95) * 15;
-            wchar_t buf[16]{};
-            std::swprintf(buf, ARRAYSIZE(buf), L"%02d:%02d", mins / 60, mins % 60);
-            return buf;
-        };
-        for (size_t s = 0; s < 6; ++s)
-        {
-            auto& discCtrl = form.AddDisclosure(
-                UiText(kSlotNames[s]), &m.clockThemeExpanded[s],
-                [this, s](D2D1_COLOR_F& top, bool& useMid,
-                          D2D1_COLOR_F& mid, D2D1_COLOR_F& bot)
-                {
-                    const auto& th = editor_.clockThemes[s];
-                    top = ColorFOf(th.top);
-                    useMid = th.useMiddle;
-                    mid = ColorFOf(th.middle);
-                    bot = ColorFOf(th.bottom);
-                });
-            discCtrl.dynamicLabel = [this, s, formatQuarterTime]() -> std::wstring
-            {
-                return std::wstring(UiText(kSlotNames[s])) + L" ("
-                    + formatQuarterTime(editor_.clockThemeQuarterHours[s]) + L")";
-            };
-            discCtrl.visible = autoClockColor;
-
-            auto slotOpen = [this, s]()
-            {
-                return editor_.clockStyle != 1 && editor_.clockColorMode == 0
-                    && editor_.clockThemeExpanded[s];
-            };
-
-            auto& timeCtrl = form.AddSlider(
-                UiText(L"时间节点"), &m.clockThemeQuarterHours[s], 0, 95,
-                formatQuarterTime);
-            timeCtrl.visible = slotOpen;
-            timeCtrl.indent = 1;
-
-            auto& topCtrl = form.AddColor(
-                UiText(L"顶部颜色 (0%)"), &m.clockThemes[s].top,
-                [this, s]() { return HexOf(editor_.clockThemes[s].top); });
-            topCtrl.visible = slotOpen;
-            topCtrl.indent = 1;
-
-            auto& useMidCtrl = form.AddSwitch(
-                UiText(L"启用中间色 (50%)"), &m.clockThemes[s].useMiddle);
-            useMidCtrl.visible = slotOpen;
-            useMidCtrl.indent = 1;
-
-            auto& midCtrl = form.AddColor(
-                UiText(L"中间色 (50%)"), &m.clockThemes[s].middle,
-                [this, s]() { return HexOf(editor_.clockThemes[s].middle); });
-            midCtrl.visible = slotOpen;
-            midCtrl.indent = 1;
-            midCtrl.enabled = [this, s]() { return editor_.clockThemes[s].useMiddle; };
-
-            auto& botCtrl = form.AddColor(
-                UiText(L"底部颜色 (100%)"), &m.clockThemes[s].bottom,
-                [this, s]() { return HexOf(editor_.clockThemes[s].bottom); });
-            botCtrl.visible = slotOpen;
-            botCtrl.indent = 1;
-
-            auto& txtCtrl = form.AddColor(
-                UiText(L"文字颜色"), &m.clockThemes[s].text,
-                [this, s]() { return HexOf(editor_.clockThemes[s].text); });
-            txtCtrl.visible = slotOpen;
-            txtCtrl.indent = 1;
-
-            auto& borderCtrl = form.AddColor(
-                UiText(L"边框颜色"), &m.clockThemes[s].border,
-                [this, s]() { return HexOf(editor_.clockThemes[s].border); });
-            borderCtrl.visible = slotOpen;
-            borderCtrl.indent = 1;
-        }
-
-        // Fixed color mode sections.
+        // Digital / wide-digital background & border colors.
         form.AddSection(UiText(L"颜色"));
         auto& gradCtrl = form.AddChoice(
             UiText(L"渐变样式"), &m.gradientStyle,
             {UiText(L"垂直渐变"), UiText(L"水平渐变"), UiText(L"对角渐变"),
              UiText(L"底部光晕"), UiText(L"中心光晕"), UiText(L"纯色")});
-        gradCtrl.visible = fixedClockColor;
+        gradCtrl.visible = digitalStyle;
 
         auto& fixTopCtrl = form.AddColor(
             UiText(L"顶部颜色"), &m.topColor,
             [this]() { return HexOf(editor_.topColor); });
-        fixTopCtrl.visible = fixedClockColor;
+        fixTopCtrl.visible = digitalStyle;
 
         auto& fixCustomBotCtrl = form.AddSwitch(
-            UiText(L"自定义第二颜色（渐变）"), &m.customBottom);
-        fixCustomBotCtrl.visible = fixedClockColor;
-        fixCustomBotCtrl.enabled = [this]() { return editor_.gradientStyle != 5; };
-
-        auto& fixBotCtrl = form.AddColor(
-            UiText(L"底部颜色"), &m.bottomColor, [this]()
-            {
-                return editor_.customBottom
-                    ? HexOf(editor_.bottomColor)
-                    : HexOf(DerivedColor(editor_.topColor)) + UiText(L"（自动）");
-            });
-        fixBotCtrl.visible = fixedClockColor;
-        fixBotCtrl.enabled = [this]()
+            UiText(L"自定义第二颜色"), &m.customBottom);
+        fixCustomBotCtrl.visible = [this]()
         {
-            return editor_.gradientStyle != 5 && editor_.customBottom;
+            return editor_.clockStyle != 1 && editor_.gradientStyle != 5;
         };
 
-        form.AddSection(UiText(L"内描边"));
-        auto& fixCustomStroke = form.AddSwitch(
-            UiText(L"自定义描边颜色"), &m.customStroke);
-        fixCustomStroke.visible = fixedClockColor;
+        auto& fixBotCtrl = form.AddColor(
+            UiText(L"底部颜色"), &m.bottomColor,
+            [this]() { return HexOf(editor_.bottomColor); });
+        fixBotCtrl.visible = [this]()
+        {
+            return editor_.clockStyle != 1
+                && editor_.gradientStyle != 5
+                && editor_.customBottom;
+        };
 
         auto& fixStrokeColor = form.AddColor(
-            UiText(L"描边颜色"), &m.strokeColor, [this]()
-            {
-                return editor_.customStroke
-                    ? HexOf(editor_.strokeColor)
-                    : std::wstring(L"#FFFFFF") + UiText(L"（默认）");
-            });
-        fixStrokeColor.visible = fixedClockColor;
-        fixStrokeColor.enabled = [this]() { return editor_.customStroke; };
+            UiText(L"边框颜色"), &m.strokeColor,
+            [this]() { return HexOf(editor_.strokeColor); });
+        fixStrokeColor.visible = digitalStyle;
     }
     else
     {
-        form.AddSection(UiText(L"底板"));
-        form.AddSwitch(UiText(L"启用圆角底板"), &m.plateEnabled);
-        form.AddSlider(UiText(L"图标比例"), &m.iconScale, 50, 150, FormatPercent)
-            .enabled = plateOn;
-        form.AddSwitch(UiText(L"自定义透明度"), &m.customOpacity).enabled = plateOn;
-        form.AddSlider(UiText(L"透明度"), &m.opacity, 0, 100, FormatPercent)
-            .enabled = [this, plateOn]()
-            {
-                return plateOn() && editor_.customOpacity;
-            };
+        auto customPlateOn = [this, plateOn]()
+        {
+            return plateOn() && editor_.plateCustom;
+        };
 
-        form.AddSection(UiText(L"颜色"));
+        form.AddSection(UiText(L"图标背景"));
+        form.AddSwitch(UiText(L"显示图标背景"), &m.plateEnabled);
+        form.AddSwitch(
+            UiText(L"单独自定义样式"), &m.plateCustom,
+            UiText(L"关闭时使用“Dock 设置 → 外观”中的默认图标背景"))
+            .visible = plateOn;
+
+        form.AddSlider(UiText(L"图标缩放"), &m.iconScale, 50, 150, FormatPercent)
+            .visible = customPlateOn;
         form.AddChoice(UiText(L"渐变样式"), &m.gradientStyle,
                        {UiText(L"垂直渐变"), UiText(L"水平渐变"), UiText(L"对角渐变"),
                         UiText(L"底部光晕"), UiText(L"中心光晕"), UiText(L"纯色")})
-            .enabled = plateOn;
+            .visible = customPlateOn;
         form.AddColor(UiText(L"顶部颜色"), &m.topColor,
                       [this]() { return HexOf(editor_.topColor); })
-            .enabled = plateOn;
-        form.AddSwitch(UiText(L"自定义第二颜色（渐变）"), &m.customBottom)
-            .enabled = [this, plateOn]()
+            .visible = customPlateOn;
+        form.AddSwitch(UiText(L"自定义第二颜色"), &m.customBottom)
+            .visible = [this, customPlateOn]()
             {
-                return plateOn() && editor_.gradientStyle != 5;
+                return customPlateOn() && editor_.gradientStyle != 5;
             };
-        form.AddColor(UiText(L"底部颜色"), &m.bottomColor, [this]()
-        {
-            return editor_.customBottom
-                ? HexOf(editor_.bottomColor)
-                : HexOf(DerivedColor(editor_.topColor)) + UiText(L"（自动）");
-        }).enabled = [this, plateOn]()
-        {
-            return plateOn() && editor_.gradientStyle != 5 && editor_.customBottom;
-        };
+        form.AddColor(UiText(L"底部颜色"), &m.bottomColor,
+                      [this]() { return HexOf(editor_.bottomColor); })
+            .visible = [this, customPlateOn]()
+            {
+                return customPlateOn() && editor_.gradientStyle != 5 && editor_.customBottom;
+            };
+        form.AddSlider(UiText(L"不透明度"), &m.opacity, 0, 100, FormatPercent)
+            .visible = customPlateOn;
 
-        form.AddSection(UiText(L"内描边"));
-        form.AddSwitch(UiText(L"自定义描边颜色"), &m.customStroke).enabled = plateOn;
-        form.AddColor(UiText(L"描边颜色"), &m.strokeColor, [this]()
+        auto& borderDisc = form.AddDisclosure(UiText(L"图标轮廓"), &m.borderExpanded);
+        borderDisc.visible = customPlateOn;
+        auto borderVis = [this, customPlateOn]()
         {
-            return editor_.customStroke
-                ? HexOf(editor_.strokeColor)
-                : std::wstring(L"#FFFFFF") + UiText(L"（默认）");
-        }).enabled = [this, plateOn]()
-        {
-            return plateOn() && editor_.customStroke;
+            return customPlateOn() && editor_.borderExpanded;
         };
-        form.AddSwitch(UiText(L"自定义描边透明度"), &m.customStrokeOpacity)
-            .enabled = plateOn;
-        form.AddSlider(UiText(L"描边不透明度"), &m.strokeOpacity, 0, 100,
-                       FormatPercent)
-            .enabled = [this, plateOn]()
-            {
-                return plateOn() && editor_.customStrokeOpacity;
-            };
+        auto& borderCol = form.AddColor(
+            UiText(L"轮廓颜色"), &m.strokeColor,
+            [this]() { return HexOf(editor_.strokeColor); });
+        borderCol.indent = 1;
+        borderCol.visible = borderVis;
+        auto& borderOp = form.AddSlider(
+            UiText(L"轮廓不透明度"), &m.strokeOpacity, 0, 100, FormatPercent);
+        borderOp.indent = 1;
+        borderOp.visible = borderVis;
     }
 
     form.AddButton(kButtonRestore, UiText(L"恢复默认值"),
@@ -2182,10 +2336,20 @@ bool App::EditItem(size_t index, int initialPage)
                     config_.settings.clockWide = editor_.originalClockWide;
                     UpdateSurfaceAndGeometry();
                 }
+                config_.settings.clockDigitWeight = editor_.originalClockDigitWeight;
                 config_.settings.clockAutoColor = editor_.originalClockAutoColor;
                 config_.settings.clockThemes = editor_.originalClockThemes;
                 config_.settings.digitalClockColors = editor_.originalDigitalClockColors;
                 config_.settings.analogClockColors = editor_.originalAnalogClockColors;
+            }
+            if (editor_.item->kind == DockItemKind::SearchButton)
+            {
+                config_.settings.searchGlyphColor = editor_.originalSearchGlyphColor;
+            }
+            if (editor_.item->kind == DockItemKind::TrashWidget)
+            {
+                trashEmptyIcon_ = editor_.originalTrashEmptyIcon;
+                trashFullIcon_ = editor_.originalTrashFullIcon;
             }
             editor_.item->plate = editor_.originalPlate;
             if (editor_.item->kind == DockItemKind::Collection)
@@ -2197,10 +2361,10 @@ bool App::EditItem(size_t index, int initialPage)
     };
 
     form.onChange = [this, isCollection, isClock, colTypeChoice,
-                     clockStyleChoice, clockColorModeChoice, pathControl,
+                     clockStyleChoice, pathControl,
                      &colMode, &loadColFolderPreview](ui::Form::Control& control)
     {
-        if (isClock && (&control == clockColorModeChoice || &control == clockStyleChoice))
+        if (isClock && &control == clockStyleChoice)
         {
             PreviewPlate();
             editor_.form->Refresh();
@@ -2225,6 +2389,11 @@ bool App::EditItem(size_t index, int initialPage)
                     editor_.menuColor = editor_.topColor;
             }
             PreviewPlate();
+            if (control.kind == ui::Form::Kind::Switch
+                || control.kind == ui::Form::Kind::Choice)
+            {
+                editor_.form->Refresh();
+            }
         }
         else if (isCollection && &control == pathControl && colMode == 1)
         {
@@ -2241,8 +2410,9 @@ bool App::EditItem(size_t index, int initialPage)
         editor_.closed = true;
     };
     form.onButton = [this, restorePlate, isBuiltIn, isCollection, isClock,
-                     allowCustomIconFile, &iconControl, &colMode,
-                     &draftColEntries](int id)
+                     allowCustomIconFile, &iconControl,
+                     &trashEmptyIconControl, &trashFullIconControl,
+                     &colMode, &draftColEntries](int id)
     {
         switch (id)
         {
@@ -2256,7 +2426,9 @@ bool App::EditItem(size_t index, int initialPage)
             const IconBackdrop& backdrop = config_.settings.backdrop;
             if (isClock)
             {
-                editor_.clockStyle = 0;
+                editor_.clockStyle = DockSettings{}.clockAnalog ? 1 : 0;
+                editor_.clockWide = DockSettings{}.clockWide;
+                editor_.clockDigitWeight = DockSettings{}.clockDigitWeight;
                 editor_.clockColorMode = 0;
                 editor_.clockThemes = DefaultClockThemes();
                 for (size_t s = 0; s < 6; ++s)
@@ -2266,19 +2438,22 @@ bool App::EditItem(size_t index, int initialPage)
                 }
                 editor_.clockThemeExpanded = {};
                 editor_.digitalClockColors = DigitalClockColors{};
+                editor_.dividerOpacity = Percent(editor_.digitalClockColors.dividerOpacity);
                 editor_.analogClockColors = AnalogClockColors{};
+                editor_.analogOpacity = Percent(editor_.analogClockColors.opacity);
+                editor_.analogBorderOpacity = Percent(editor_.analogClockColors.borderOpacity);
                 editor_.plateEnabled = true;
-                editor_.iconScale = 100;
+                editor_.iconScale = 104;
                 editor_.customOpacity = true;
                 editor_.opacity = 100;
                 editor_.customBottom = true;
-                editor_.gradientStyle = 0;
-                editor_.topColor = RGB(0x2B, 0x3B, 0x54);
-                editor_.bottomColor = RGB(0x18, 0x22, 0x33);
-                editor_.customStroke = false;
-                editor_.strokeColor = RGB(255, 255, 255);
+                editor_.gradientStyle = 1;
+                editor_.topColor = RGB(0x9D, 0x9D, 0x9D);
+                editor_.bottomColor = RGB(0x30, 0x30, 0x30);
+                editor_.customStroke = true;
+                editor_.strokeColor = RGB(0xFF, 0xFF, 0xFF);
                 editor_.customStrokeOpacity = true;
-                editor_.strokeOpacity = 35;
+                editor_.strokeOpacity = 36;
             }
             else if (isCollection)
             {
@@ -2300,21 +2475,51 @@ bool App::EditItem(size_t index, int initialPage)
             else if (isBuiltIn)
             {
                 editor_.plateEnabled = false;
+                editor_.plateCustom = false;
+                editor_.borderExpanded = false;
                 editor_.iconScale = Percent(backdrop.iconScale);
                 editor_.customOpacity = false;
                 editor_.opacity = Percent(backdrop.opacity);
-                editor_.customBottom = true;
-                editor_.gradientStyle = 0;
+                editor_.customBottom = backdrop.customBottom;
+                editor_.gradientStyle = backdrop.gradientStyle;
                 editor_.customStroke = false;
                 editor_.customStrokeOpacity = false;
                 editor_.strokeOpacity = Percent(backdrop.strokeOpacity);
-                editor_.topColor = RGB(0xBA, 0xBA, 0xBA);
-                editor_.bottomColor = RGB(0x67, 0x6E, 0x76);
-                editor_.strokeColor = RGB(255, 255, 255);
+                editor_.topColor = ColorRefOf(backdrop.top, RGB(0xBA, 0xBA, 0xBA));
+                editor_.bottomColor = ColorRefOf(backdrop.bottom, RGB(0x67, 0x6E, 0x76));
+                editor_.strokeColor = ColorRefOf(backdrop.strokeColor, RGB(255, 255, 255));
 
-                if (allowCustomIconFile && editor_.item)
+                if (editor_.item && editor_.item->kind == DockItemKind::TrashWidget)
+                {
+                    editor_.resetTrashEmptyIcon = true;
+                    editor_.resetTrashFullIcon = true;
+                    editor_.pendingTrashEmptyIcon.Reset();
+                    editor_.pendingTrashFullIcon.Reset();
+                    trashEmptyIcon_ = CreateSystemDockGlyph(
+                        icons_.Factory(), SystemDockGlyph::TrashEmpty);
+                    trashFullIcon_ = CreateSystemDockGlyph(
+                        icons_.Factory(), SystemDockGlyph::TrashFull);
+                    editor_.item->iconSource = (trashItemCount_ > 0 && trashFullIcon_)
+                        ? trashFullIcon_ : trashEmptyIcon_;
+                    editor_.item->icon.Reset();
+                    if (trashEmptyIconControl)
+                    {
+                        editor_.form->SetText(*trashEmptyIconControl,
+                                              UiText(L"使用默认图标"));
+                    }
+                    if (trashFullIconControl)
+                    {
+                        editor_.form->SetText(*trashFullIconControl,
+                                              UiText(L"使用默认图标"));
+                    }
+                }
+                else if (allowCustomIconFile && editor_.item)
                 {
                     editor_.resetDefaultIcon = true;
+                    if (editor_.item->kind == DockItemKind::SearchButton)
+                    {
+                        editor_.searchGlyphColor = DockSettings{}.searchGlyphColor;
+                    }
                     if (editor_.item->kind == DockItemKind::FileExplorer)
                     {
                         editor_.pendingIcon = icons_.Inspect(
@@ -2330,7 +2535,8 @@ bool App::EditItem(size_t index, int initialPage)
                                        ? SystemDockGlyph::SystemTray
                                        : (editor_.item->kind == DockItemKind::SystemSettings
                                               ? SystemDockGlyph::Settings
-                                              : SystemDockGlyph::Search)));
+                                              : SystemDockGlyph::Search)),
+                            editor_.searchGlyphColor);
                     }
                     editor_.pendingIconPath.clear();
                     editor_.item->iconSource = editor_.pendingIcon;
@@ -2345,17 +2551,19 @@ bool App::EditItem(size_t index, int initialPage)
             else
             {
                 editor_.plateEnabled = true;
+                editor_.plateCustom = false;
+                editor_.borderExpanded = false;
                 editor_.iconScale = Percent(backdrop.iconScale);
                 editor_.customOpacity = false;
                 editor_.opacity = Percent(backdrop.opacity);
-                editor_.customBottom = true;
-                editor_.gradientStyle = 0;
+                editor_.customBottom = backdrop.customBottom;
+                editor_.gradientStyle = backdrop.gradientStyle;
                 editor_.customStroke = false;
                 editor_.customStrokeOpacity = false;
                 editor_.strokeOpacity = Percent(backdrop.strokeOpacity);
-                editor_.topColor = RGB(0xBA, 0xBA, 0xBA);
-                editor_.bottomColor = RGB(0x67, 0x6E, 0x76);
-                editor_.strokeColor = RGB(255, 255, 255);
+                editor_.topColor = ColorRefOf(backdrop.top, RGB(0xBA, 0xBA, 0xBA));
+                editor_.bottomColor = ColorRefOf(backdrop.bottom, RGB(0x67, 0x6E, 0x76));
+                editor_.strokeColor = ColorRefOf(backdrop.strokeColor, RGB(255, 255, 255));
             }
             editor_.form->Refresh();
             PreviewPlate();
@@ -2485,7 +2693,45 @@ bool App::EditItem(size_t index, int initialPage)
 
             if (isBuiltIn)
             {
-                if (allowCustomIconFile)
+                if (target.kind == DockItemKind::TrashWidget)
+                {
+                    const std::wstring cacheDir = GetIconCacheDir();
+                    if (editor_.resetTrashEmptyIcon)
+                    {
+                        if (!config_.settings.trashEmptyIconFile.empty())
+                        {
+                            DeleteFileIfExists(cacheDir + L"\\"
+                                               + config_.settings.trashEmptyIconFile);
+                            config_.settings.trashEmptyIconFile.clear();
+                        }
+                    }
+                    else if (editor_.pendingTrashEmptyIcon)
+                    {
+                        config_.settings.trashEmptyIconFile = L"__lightdock_trash_empty.png";
+                        icons_.SaveToCache(
+                            editor_.pendingTrashEmptyIcon.Get(),
+                            cacheDir + L"\\" + config_.settings.trashEmptyIconFile);
+                    }
+
+                    if (editor_.resetTrashFullIcon)
+                    {
+                        if (!config_.settings.trashFullIconFile.empty())
+                        {
+                            DeleteFileIfExists(cacheDir + L"\\"
+                                               + config_.settings.trashFullIconFile);
+                            config_.settings.trashFullIconFile.clear();
+                        }
+                    }
+                    else if (editor_.pendingTrashFullIcon)
+                    {
+                        config_.settings.trashFullIconFile = L"__lightdock_trash_full.png";
+                        icons_.SaveToCache(
+                            editor_.pendingTrashFullIcon.Get(),
+                            cacheDir + L"\\" + config_.settings.trashFullIconFile);
+                    }
+                    ReloadTrashIcons();
+                }
+                else if (allowCustomIconFile)
                 {
                     if (editor_.resetDefaultIcon)
                     {

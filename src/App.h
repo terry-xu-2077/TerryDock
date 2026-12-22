@@ -127,8 +127,8 @@ private:
     };
 
     /// Settings window page indices.
-    static constexpr int kSettingsIconLibraryPage = 3;
-    static constexpr int kSettingsAboutPage = 5;
+    static constexpr int kSettingsIconLibraryPage = 2;
+    static constexpr int kSettingsAboutPage = 3;
 
     /// One entry per attached display.
     struct MonitorTarget
@@ -171,6 +171,7 @@ private:
     bool HasBuiltInDockItem(DockItemKind kind) const;
     void ToggleBuiltInDockApp(DockItemKind kind);
     void RefreshClock();
+    void ReloadTrashIcons();
     void RefreshTrash(bool force = false);
     void RefreshDownloadStack();
     void EmptyTrash();
@@ -307,8 +308,10 @@ private:
         ComPtr<IWICBitmap> originalIconSource;
         bool originalClockAnalog = false;
         bool originalClockWide = false;
+        int originalClockDigitWeight = 1;
         DigitalClockColors originalDigitalClockColors;
         AnalogClockColors originalAnalogClockColors;
+        COLORREF originalSearchGlyphColor = RGB(0xEE, 0xF0, 0xF3);
         bool originalClockAutoColor = true;
         std::array<ClockTimeTheme, 6> originalClockThemes = DefaultClockThemes();
 
@@ -316,19 +319,36 @@ private:
         ComPtr<IWICBitmap> pendingIcon;
         bool resetDefaultIcon = false;
 
+        ComPtr<IWICBitmap> originalTrashEmptyIcon;
+        ComPtr<IWICBitmap> originalTrashFullIcon;
+        std::wstring trashEmptyIconLabel;
+        std::wstring trashFullIconLabel;
+        ComPtr<IWICBitmap> pendingTrashEmptyIcon;
+        ComPtr<IWICBitmap> pendingTrashFullIcon;
+        bool resetTrashEmptyIcon = false;
+        bool resetTrashFullIcon = false;
+
         std::wstring name;
         std::wstring path;
         std::wstring arguments;
         std::wstring iconLabel;
 
-        int clockStyle = 0;
+        int clockStyle = 0; // 0 = digital, 1 = analog
+        bool clockWide = false;
+        int clockDigitWeight = 1;
         int clockColorMode = 0; // 0 = auto, 1 = fixed
         std::array<ClockTimeTheme, 6> clockThemes = DefaultClockThemes();
         std::array<int, 6> clockThemeQuarterHours{};
         std::array<bool, 6> clockThemeExpanded{};
         DigitalClockColors digitalClockColors;
+        int dividerOpacity = 100;
         AnalogClockColors analogClockColors;
+        int analogOpacity = 100;
+        int analogBorderOpacity = 35;
+        COLORREF searchGlyphColor = RGB(0xEE, 0xF0, 0xF3);
         bool plateEnabled = true;
+        bool plateCustom = false;
+        bool borderExpanded = false;
         int iconScale = 80;
         bool customOpacity = false;
         int opacity = 100;
@@ -364,10 +384,12 @@ private:
         int mode = 0;
         int edge = 0;
         int overallScale = 89;
-        int downloadDisplay = 2;
+        int monitorIndex = 0;
+        int languageIndex = 0;
 
         int magnify = 16;
         bool autoHide = false;
+        bool autoHideDetailsExpanded = false;
         int autoHideDelay = 250;
         int autoHideSpeed = 60;
         bool notifyAttention = true;
@@ -384,9 +406,17 @@ private:
         int plateCorner = 12;
         int plateScale = 80;
         int plateOpacity = 100;
-        int strokeWidth = 15;
-        int strokeOpacity = 45;
+        COLORREF plateTopColor = RGB(0xBA, 0xBA, 0xBA);
+        bool plateCustomBottom = true;
+        int plateGradientStyle = 0;
+        COLORREF plateBottomColor = RGB(0x67, 0x6E, 0x76);
 
+        bool borderDetailsExpanded = false;
+        int strokeWidth = 10;
+        COLORREF strokeColor = RGB(255, 255, 255);
+        int strokeOpacity = 22;
+
+        bool tooltipDetailsExpanded = false;
         int tooltipOpacity = 95;
         int tooltipFade = 50;
         int tooltipScale = 100;
