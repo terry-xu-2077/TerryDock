@@ -388,6 +388,7 @@ bool App::Initialize(HINSTANCE instance)
     PollProcesses();
 
     window_.AddTrayIcon(MakeTrayIcon(GetSystemMetrics(SM_CXSMICON)), L"LightDock");
+    trayService_.Initialize(instance_, icons_.Factory(), &icons_);
 
     // Give Explorer time to clean up stale reservations from older updaters
     // before validating our AppBar against the actual desktop work area.
@@ -400,6 +401,7 @@ bool App::Initialize(HINSTANCE instance)
 
 void App::Shutdown()
 {
+    trayService_.Shutdown();
     RestoreBottomTaskbar();
     window_.RemoveTrayIcon();
 
@@ -436,7 +438,8 @@ std::unique_ptr<DockItem> App::CreateBuiltInDockItem(DockItemKind kind)
 {
     auto item = std::make_unique<DockItem>();
     item->kind = kind;
-    item->plate.enabled = false;
+    item->plate.enabled = (kind != DockItemKind::DownloadsWidget
+                           && kind != DockItemKind::TrashWidget);
 
     switch (kind)
     {
@@ -475,9 +478,10 @@ std::unique_ptr<DockItem> App::CreateBuiltInDockItem(DockItemKind kind)
 
     case DockItemKind::SystemTray:
         item->id = L"__lightdock_tray";
-        item->name = UiText(L"系统托盘");
+        item->name = UiText(L"控制中心");
         item->iconSource = CreateSystemDockGlyph(
-            icons_.Factory(), SystemDockGlyph::SystemTray);
+            icons_.Factory(), SystemDockGlyph::SystemTray,
+            config_.settings.controlCenterGlyphColor);
         break;
 
     case DockItemKind::SystemSettings:
@@ -997,7 +1001,7 @@ void App::LoadItems()
         }
         if (entry.id == L"__lightdock_tray")
         {
-            migratedPackagedPins = true;
+            addBuiltInFromEntry(DockItemKind::SystemTray, entry);
             continue;
         }
         if (entry.isCollection)
@@ -1488,7 +1492,7 @@ void App::LaunchApplication(size_t index, bool forceNewInstance)
 
     if (item.kind == DockItemKind::SystemTray)
     {
-        ToggleSystemTrayPeek();
+        ToggleCustomTrayPopup(static_cast<int>(index));
         return;
     }
 
@@ -2845,6 +2849,29 @@ void App::ToggleSystemTrayPeek()
     {
         BeginSystemTrayPeek(true);
     }
+}
+
+void App::ToggleCustomTrayPopup(int itemIndex)
+{
+    POINT anchor{};
+    if (itemIndex >= 0 && static_cast<size_t>(itemIndex) < items_.size())
+    {
+        const RECT rc = ItemScreenRect(*items_[static_cast<size_t>(itemIndex)]);
+        anchor.x = (rc.left + rc.right) / 2;
+        anchor.y = (config_.settings.dockEdge == DockEdge::Top) ? rc.bottom : rc.top;
+    }
+    else
+    {
+        GetCursorPos(&anchor);
+    }
+
+    trayService_.TogglePopup(
+        window_.Handle(),
+        anchor,
+        CurrentWorkArea(),
+        config_.settings.englishLanguage,
+        []() { SendWinKeyCombo('A'); },
+        []() { SendWinKeyCombo('N'); });
 }
 
 void App::UpdateSystemTrayPeek()

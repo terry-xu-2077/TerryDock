@@ -39,10 +39,10 @@ const wchar_t* App::UiText(const wchar_t* chinese) const
         {L"清空回收站", L"Empty Recycle Bin"},
         {L"存储清理…", L"Storage cleanup..."},
         {L"回收站属性…", L"Recycle Bin properties..."},
-        {L"系统托盘", L"System tray"},
+        {L"控制中心", L"Control Center"},
         {L"系统设置", L"System Settings"},
-        {L"呼出系统托盘", L"Show system tray"},
-        {L"隐藏系统托盘", L"Hide system tray"},
+        {L"打开控制中心", L"Open Control Center"},
+        {L"关闭控制中心", L"Close Control Center"},
         {L"快捷设置（网络/音量/蓝牙）", L"Quick settings (Network/Volume/Bluetooth)"},
         {L"通知中心", L"Notification Center"},
         {L"系统托盘设置…", L"System tray settings..."},
@@ -396,7 +396,7 @@ const wchar_t* App::UiText(const wchar_t* chinese) const
         {L"轮廓粗细", L"Outline width"},
         {L"轮廓颜色", L"Outline color"},
         {L"轮廓不透明度", L"Outline opacity"},
-        {L"放大镜颜色", L"Magnifier color"},
+        {L"图形颜色", L"Glyph color"},
         {L"空回收站图标", L"Empty trash icon"},
         {L"满回收站图标", L"Full trash icon"},
         {L"边框粗细", L"Border width"},
@@ -589,15 +589,12 @@ void App::ShowContextMenu(int index, float x, float y)
         {
             menu.push_back(MenuItem::Command(
                 kMenuOpen,
-                UiText(trayPeekActive_ ? L"隐藏系统托盘" : L"呼出系统托盘")));
+                UiText(trayService_.IsPopupOpen() ? L"关闭控制中心" : L"打开控制中心")));
             menu.push_back(MenuItem::Command(
                 kMenuTrayQuickSettings,
                 UiText(L"快捷设置（网络/音量/蓝牙）")));
             menu.push_back(MenuItem::Command(
                 kMenuTrayNotifications, UiText(L"通知中心")));
-            menu.push_back(MenuItem::Separator());
-            menu.push_back(MenuItem::Command(
-                kMenuTraySettings, UiText(L"系统托盘设置…")));
             menu.push_back(MenuItem::Separator());
             menu.push_back(MenuItem::Command(kMenuEdit, UiText(L"图标配置…")));
             menu.push_back(MenuItem::Separator());
@@ -684,6 +681,8 @@ void App::ShowContextMenu(int index, float x, float y)
                        DockItemKind::ClockWidget, SystemDockGlyph::Clock);
         addBuiltInMenu(kMenuToggleDockSettings, L"系统设置",
                        DockItemKind::SystemSettings, SystemDockGlyph::Settings);
+        addBuiltInMenu(kMenuToggleDockTray, L"控制中心",
+                       DockItemKind::SystemTray, SystemDockGlyph::SystemTray);
         {
             MenuItem explorerEntry = MenuItem::Command(
                 kMenuToggleDockExplorer, UiText(L"文件浏览器"), true,
@@ -723,15 +722,6 @@ void App::ShowContextMenu(int index, float x, float y)
         }
 
         menu.push_back(MenuItem::Separator());
-        {
-            MenuItem trayCmd = MenuItem::Command(
-                kMenuSystemTrayPeek,
-                UiText(trayPeekActive_ ? L"隐藏系统托盘" : L"系统托盘"));
-            ComPtr<IWICBitmap> trayBmp = CreateSystemDockGlyph(
-                icons_.Factory(), SystemDockGlyph::SystemTray);
-            trayCmd.icon = AsBitmapSource(trayBmp.Get());
-            menu.push_back(std::move(trayCmd));
-        }
         menu.push_back(MenuItem::Command(kMenuSettings, UiText(L"Dock 设置…")));
     }
 
@@ -989,8 +979,12 @@ void App::HandleMenuCommand(UINT id)
         ToggleBuiltInDockApp(DockItemKind::FileExplorer);
         break;
 
+    case kMenuToggleDockTray:
+        ToggleBuiltInDockApp(DockItemKind::SystemTray);
+        break;
+
     case kMenuSystemTrayPeek:
-        ToggleSystemTrayPeek();
+        ToggleCustomTrayPopup(-1);
         break;
 
     case kMenuTrayQuickSettings:

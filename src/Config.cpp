@@ -252,6 +252,11 @@ DockConfig Config::Load()
         config.settings.searchGlyphColor = ColorRefOf(
             Utf8ToWide(v->AsString()), config.settings.searchGlyphColor);
     }
+    if (const json::Value* v = root.Find("controlCenterGlyphColor"))
+    {
+        config.settings.controlCenterGlyphColor = ColorRefOf(
+            Utf8ToWide(v->AsString()), config.settings.controlCenterGlyphColor);
+    }
     if (const json::Value* v = root.Find("trashEmptyIconFile"))
     {
         config.settings.trashEmptyIconFile = Utf8ToWide(v->AsString());
@@ -679,6 +684,7 @@ DockConfig Config::Load()
                 || item.id == L"__lightdock_clock"
                 || item.id == L"__lightdock_downloads"
                 || item.id == L"__lightdock_trash"
+                || item.id == L"__lightdock_tray"
                 || item.id == L"__lightdock_settings"
                 || item.id == L"__lightdock_explorer";
             if (isBuiltIn)
@@ -827,6 +833,8 @@ bool Config::Save(const DockConfig& config)
     }
     root.Set("searchGlyphColor",
              json::Value(WideToUtf8(HexOf(config.settings.searchGlyphColor))));
+    root.Set("controlCenterGlyphColor",
+             json::Value(WideToUtf8(HexOf(config.settings.controlCenterGlyphColor))));
     if (!config.settings.trashEmptyIconFile.empty())
     {
         root.Set("trashEmptyIconFile",

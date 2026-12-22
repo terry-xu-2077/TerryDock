@@ -239,6 +239,7 @@ struct DockSettings
     DigitalClockColors digitalClockColors;
     AnalogClockColors analogClockColors;
     COLORREF searchGlyphColor = RGB(0x6A, 0x6A, 0x6A);
+    COLORREF controlCenterGlyphColor = RGB(0x2D, 0x35, 0x40);
     std::wstring trashEmptyIconFile;
     std::wstring trashFullIconFile;
     float magnification = 1.8f;

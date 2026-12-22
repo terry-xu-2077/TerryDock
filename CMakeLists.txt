@@ -51,6 +51,7 @@ set(LIGHTDOCK_SOURCES
     src/AppMenus.cpp
     src/AppSettingsUi.cpp
     src/DockWindow.cpp
+    src/TrayService.cpp
     src/WindowPreview.cpp
     src/DockRenderer.cpp
     src/DockLayout.cpp
@@ -76,6 +77,7 @@ set(LIGHTDOCK_HEADERS
     src/App.h
     src/AppInternal.h
     src/DockWindow.h
+    src/TrayService.h
     src/GlassLayer.h
     src/WindowPreview.h
     src/DockRenderer.h

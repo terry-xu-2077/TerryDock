@@ -726,6 +726,8 @@ void App::PreviewSettings()
                 item->name = UiText(L"搜索");
             else if (item->kind == DockItemKind::SystemSettings)
                 item->name = UiText(L"系统设置");
+            else if (item->kind == DockItemKind::SystemTray)
+                item->name = UiText(L"控制中心");
             else if (item->kind == DockItemKind::FileExplorer)
                 item->name = UiText(L"文件浏览器");
         }
@@ -1412,21 +1414,24 @@ void App::PreviewPlate()
     if (m.item->kind == DockItemKind::SearchButton)
     {
         config_.settings.searchGlyphColor = m.searchGlyphColor;
-        const bool hasCustomFileIcon =
-            (!m.item->iconFile.empty() && !m.resetDefaultIcon)
-            || !m.pendingIconPath.empty()
-            || (m.pendingIcon && !m.resetDefaultIcon);
-        if (!hasCustomFileIcon)
-        {
-            ComPtr<IWICBitmap> tinted = CreateSystemDockGlyph(
-                icons_.Factory(), SystemDockGlyph::Search, m.searchGlyphColor);
-            m.item->iconSource = tinted;
-            if (m.resetDefaultIcon)
-            {
-                m.pendingIcon = tinted;
-            }
-            m.item->icon.Reset();
-        }
+        ComPtr<IWICBitmap> tinted = CreateSystemDockGlyph(
+            icons_.Factory(), SystemDockGlyph::Search, m.searchGlyphColor);
+        m.item->iconSource = tinted;
+        m.item->icon.Reset();
+        m.item->iconFile.clear();
+        m.pendingIcon = tinted;
+        m.pendingIconPath.clear();
+    }
+    else if (m.item->kind == DockItemKind::SystemTray)
+    {
+        config_.settings.controlCenterGlyphColor = m.controlCenterGlyphColor;
+        ComPtr<IWICBitmap> tinted = CreateSystemDockGlyph(
+            icons_.Factory(), SystemDockGlyph::SystemTray, m.controlCenterGlyphColor);
+        m.item->iconSource = tinted;
+        m.item->icon.Reset();
+        m.item->iconFile.clear();
+        m.pendingIcon = tinted;
+        m.pendingIconPath.clear();
     }
 
     PlateStyle& plate = m.item->plate;
@@ -1493,6 +1498,7 @@ bool App::EditItem(size_t index, int initialPage)
     m.originalDigitalClockColors = config_.settings.digitalClockColors;
     m.originalAnalogClockColors = config_.settings.analogClockColors;
     m.originalSearchGlyphColor = config_.settings.searchGlyphColor;
+    m.originalControlCenterGlyphColor = config_.settings.controlCenterGlyphColor;
     m.originalTrashEmptyIcon = trashEmptyIcon_;
     m.originalTrashFullIcon = trashFullIcon_;
     m.trashEmptyIconLabel = config_.settings.trashEmptyIconFile.empty()
@@ -1524,6 +1530,7 @@ bool App::EditItem(size_t index, int initialPage)
     m.analogOpacity = Percent(m.originalAnalogClockColors.opacity);
     m.analogBorderOpacity = Percent(m.originalAnalogClockColors.borderOpacity);
     m.searchGlyphColor = m.originalSearchGlyphColor;
+    m.controlCenterGlyphColor = m.originalControlCenterGlyphColor;
 
     const PlateStyle& own = item.plate;
     const IconBackdrop& global = config_.settings.backdrop;
@@ -2138,12 +2145,21 @@ bool App::EditItem(size_t index, int initialPage)
         else if (allowCustomIconFile)
         {
             form.AddSection(UiText(L"图标"));
-            addIconPicker(form);
             if (item.kind == DockItemKind::SearchButton)
             {
                 form.AddColor(
-                    UiText(L"放大镜颜色"), &m.searchGlyphColor,
+                    UiText(L"图形颜色"), &m.searchGlyphColor,
                     [this]() { return HexOf(editor_.searchGlyphColor); });
+            }
+            else if (item.kind == DockItemKind::SystemTray)
+            {
+                form.AddColor(
+                    UiText(L"图形颜色"), &m.controlCenterGlyphColor,
+                    [this]() { return HexOf(editor_.controlCenterGlyphColor); });
+            }
+            else
+            {
+                addIconPicker(form);
             }
         }
     }
@@ -2341,6 +2357,10 @@ bool App::EditItem(size_t index, int initialPage)
             {
                 config_.settings.searchGlyphColor = editor_.originalSearchGlyphColor;
             }
+            if (editor_.item->kind == DockItemKind::SystemTray)
+            {
+                config_.settings.controlCenterGlyphColor = editor_.originalControlCenterGlyphColor;
+            }
             if (editor_.item->kind == DockItemKind::TrashWidget)
             {
                 trashEmptyIcon_ = editor_.originalTrashEmptyIcon;
@@ -2469,7 +2489,9 @@ bool App::EditItem(size_t index, int initialPage)
             }
             else if (isBuiltIn)
             {
-                editor_.plateEnabled = false;
+                editor_.plateEnabled = (editor_.item
+                    && editor_.item->kind != DockItemKind::DownloadsWidget
+                    && editor_.item->kind != DockItemKind::TrashWidget);
                 editor_.plateCustom = false;
                 editor_.borderExpanded = false;
                 editor_.iconScale = Percent(backdrop.iconScale);
@@ -2515,6 +2537,10 @@ bool App::EditItem(size_t index, int initialPage)
                     {
                         editor_.searchGlyphColor = DockSettings{}.searchGlyphColor;
                     }
+                    else if (editor_.item->kind == DockItemKind::SystemTray)
+                    {
+                        editor_.controlCenterGlyphColor = DockSettings{}.controlCenterGlyphColor;
+                    }
                     if (editor_.item->kind == DockItemKind::FileExplorer)
                     {
                         editor_.pendingIcon = icons_.Inspect(
@@ -2531,7 +2557,9 @@ bool App::EditItem(size_t index, int initialPage)
                                        : (editor_.item->kind == DockItemKind::SystemSettings
                                               ? SystemDockGlyph::Settings
                                               : SystemDockGlyph::Search)),
-                            editor_.searchGlyphColor);
+                            editor_.item->kind == DockItemKind::SystemTray
+                                ? editor_.controlCenterGlyphColor
+                                : editor_.searchGlyphColor);
                     }
                     editor_.pendingIconPath.clear();
                     editor_.item->iconSource = editor_.pendingIcon;

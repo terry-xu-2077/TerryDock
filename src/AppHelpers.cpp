@@ -164,6 +164,12 @@ bool IsBottomTaskbarWindow(HWND hwnd, HMONITOR targetMonitor)
 
     if (wcscmp(className, L"Shell_TrayWnd") == 0)
     {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        if (pid == GetCurrentProcessId())
+        {
+            return false;
+        }
         APPBARDATA abd{};
         abd.cbSize = sizeof(abd);
         abd.hWnd = hwnd;
@@ -1171,69 +1177,71 @@ ComPtr<IWICBitmap> CreateSystemDockGlyph(IWICImagingFactory* wic,
     }
     else if (glyph == SystemDockGlyph::SystemTray)
     {
-        // Minimal white rounded square frame with a centered white upward chevron.
-        constexpr BYTE r = 240;
-        constexpr BYTE g = 242;
-        constexpr BYTE b = 246;
-
+        // macOS Control Center icon: two stacked horizontal toggle switches
+        // (top: outlined capsule with filled knob on the left;
+        //  bottom: filled capsule with cut-out knob on the right).
         constexpr float cx = 128.0f;
-        constexpr float cy = 128.0f;
-        constexpr float halfSize = 78.0f;
-        constexpr float cornerR = 34.0f;
-        constexpr float strokeHalf = 7.5f;
+        constexpr float pillHalfW = 86.0f;
+        constexpr float pillR = 42.0f;
+        constexpr float segHalf = pillHalfW - pillR; // 44.0f
+        constexpr float cyTop = 76.0f;
+        constexpr float cyBot = 180.0f;
+        constexpr float strokeW = 14.0f;
+        constexpr float topKnobR = 23.0f;
+        constexpr float botHoleR = 27.5f;
 
-        for (int y = 36; y <= 220; ++y)
+        auto capsuleSdf = [&](float fx, float fy, float cy) -> float
         {
-            for (int x = 36; x <= 220; ++x)
+            const float dx = (std::max)(std::fabs(fx - cx) - segHalf, 0.0f);
+            const float dy = fy - cy;
+            return std::sqrt(dx * dx + dy * dy) - pillR;
+        };
+
+        const COLORREF resolved = (tint == CLR_INVALID) ? RGB(0x2D, 0x35, 0x40) : tint;
+        const float baseR = static_cast<float>(GetRValue(resolved));
+        const float baseG = static_cast<float>(GetGValue(resolved));
+        const float baseB = static_cast<float>(GetBValue(resolved));
+
+        for (int y = 24; y <= 232; ++y)
+        {
+            const float fy = static_cast<float>(y) + 0.5f;
+            // Subtle vertical highlight-to-shade around the chosen glyph color.
+            const float t = ClampF((fy - 34.0f) / 188.0f, 0.0f, 1.0f);
+            const float delta = (0.5f - t) * 22.0f;
+            const BYTE r = static_cast<BYTE>(std::lround(ClampF(baseR + delta, 0.0f, 255.0f)));
+            const BYTE g = static_cast<BYTE>(std::lround(ClampF(baseG + delta, 0.0f, 255.0f)));
+            const BYTE b = static_cast<BYTE>(std::lround(ClampF(baseB + delta, 0.0f, 255.0f)));
+
+            for (int x = 32; x <= 224; ++x)
             {
                 const float fx = static_cast<float>(x) + 0.5f;
-                const float fy = static_cast<float>(y) + 0.5f;
-                const float ax = std::fabs(fx - cx) - (halfSize - cornerR);
-                const float ay = std::fabs(fy - cy) - (halfSize - cornerR);
-                const float ox = (std::max)(ax, 0.0f);
-                const float oy = (std::max)(ay, 0.0f);
-                const float sdf = std::sqrt(ox * ox + oy * oy)
-                    + (std::min)((std::max)(ax, ay), 0.0f) - cornerR;
-                const float strokeDist = std::fabs(sdf) - strokeHalf;
-                if (strokeDist < 1.0f)
+
+                // Top toggle: outlined capsule + solid left knob.
+                const float dTopOuter = capsuleSdf(fx, fy, cyTop);
+                const float dTopInner = dTopOuter + strokeW;
+                const float aTopRing = ClampF(0.5f - dTopOuter, 0.0f, 1.0f)
+                    * ClampF(dTopInner + 0.5f, 0.0f, 1.0f);
+
+                const float kxTop = fx - (cx - segHalf);
+                const float kyTop = fy - cyTop;
+                const float dTopKnob = std::sqrt(kxTop * kxTop + kyTop * kyTop) - topKnobR;
+                const float aTopKnob = ClampF(0.5f - dTopKnob, 0.0f, 1.0f);
+
+                // Bottom toggle: solid filled capsule with circular cut-out on the right.
+                const float dBotOuter = capsuleSdf(fx, fy, cyBot);
+                const float kxBot = fx - (cx + segHalf);
+                const float kyBot = fy - cyBot;
+                const float dBotHole = std::sqrt(kxBot * kxBot + kyBot * kyBot) - botHoleR;
+                const float aBot = ClampF(0.5f - dBotOuter, 0.0f, 1.0f)
+                    * ClampF(dBotHole + 0.5f, 0.0f, 1.0f);
+
+                const float alpha = (std::max)((std::max)(aTopRing, aTopKnob), aBot);
+                if (alpha > 0.002f)
                 {
-                    writePixel(x, y, r, g, b,
-                               ClampF(1.0f - strokeDist, 0.0f, 1.0f));
+                    writePixel(x, y, r, g, b, alpha);
                 }
             }
         }
-
-        auto drawSegment = [&](float x0, float y0, float x1, float y1,
-                               float radius)
-        {
-            const float vx = x1 - x0;
-            const float vy = y1 - y0;
-            const float vv = (std::max)(1.0f, vx * vx + vy * vy);
-            const int minX = (std::max)(0, static_cast<int>(std::floor((std::min)(x0, x1) - radius - 2.0f)));
-            const int maxX = (std::min)(static_cast<int>(kSize) - 1, static_cast<int>(std::ceil((std::max)(x0, x1) + radius + 2.0f)));
-            const int minY = (std::max)(0, static_cast<int>(std::floor((std::min)(y0, y1) - radius - 2.0f)));
-            const int maxY = (std::min)(static_cast<int>(kSize) - 1, static_cast<int>(std::ceil((std::max)(y0, y1) + radius + 2.0f)));
-            for (int y = minY; y <= maxY; ++y)
-            {
-                for (int x = minX; x <= maxX; ++x)
-                {
-                    const float fx = static_cast<float>(x) + 0.5f;
-                    const float fy = static_cast<float>(y) + 0.5f;
-                    const float t = ClampF(((fx - x0) * vx + (fy - y0) * vy) / vv, 0.0f, 1.0f);
-                    const float dx = fx - (x0 + vx * t);
-                    const float dy = fy - (y0 + vy * t);
-                    const float dist = std::sqrt(dx * dx + dy * dy) - radius;
-                    if (dist < 1.0f)
-                    {
-                        writePixel(x, y, r, g, b, ClampF(1.0f - dist, 0.0f, 1.0f));
-                    }
-                }
-            }
-        };
-
-        // Optically centered upward chevron (^).
-        drawSegment(88.0f, 146.0f, 128.0f, 104.0f, 8.5f);
-        drawSegment(128.0f, 104.0f, 168.0f, 146.0f, 8.5f);
     }
     else if (glyph == SystemDockGlyph::Settings)
     {

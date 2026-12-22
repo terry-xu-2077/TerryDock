@@ -14,6 +14,7 @@
 #include "Launcher.h"
 #include "MacUi.h"
 #include "ProcessMonitor.h"
+#include "TrayService.h"
 
 #include <chrono>
 #include <future>
@@ -117,6 +118,7 @@ private:
         kMenuDesktop = 41,
         kMenuToggleDockSettings = 42,
         kMenuToggleDockExplorer = 43,
+        kMenuToggleDockTray = 44,
         kMenuRecentFolderBase = 200,
         kMenuAddRunningBase = 1000,
         kMenuCollectionRemoveEntryBase = 20000,
@@ -243,6 +245,7 @@ private:
     void BeginSystemTrayPeek(bool focusTray = true);
     void EndSystemTrayPeek();
     void ToggleSystemTrayPeek();
+    void ToggleCustomTrayPopup(int itemIndex = -1);
     void UpdateSystemTrayPeek();
 
     // --- loop --------------------------------------------------------------
@@ -312,6 +315,7 @@ private:
         DigitalClockColors originalDigitalClockColors;
         AnalogClockColors originalAnalogClockColors;
         COLORREF originalSearchGlyphColor = RGB(0xEE, 0xF0, 0xF3);
+        COLORREF originalControlCenterGlyphColor = RGB(0x2D, 0x35, 0x40);
         bool originalClockAutoColor = true;
         std::array<ClockTimeTheme, 6> originalClockThemes = DefaultClockThemes();
 
@@ -346,6 +350,7 @@ private:
         int analogOpacity = 100;
         int analogBorderOpacity = 35;
         COLORREF searchGlyphColor = RGB(0xEE, 0xF0, 0xF3);
+        COLORREF controlCenterGlyphColor = RGB(0x2D, 0x35, 0x40);
         bool plateEnabled = true;
         bool plateCustom = false;
         bool borderExpanded = false;
@@ -489,6 +494,7 @@ private:
     DockWindow window_;
     WindowPreview windowPreview_;
     Launcher launcher_;
+    TrayService trayService_;
 
     /// Opens (or closes, when already open) LightDock's own Start/Search
     /// popup next to the item at `index`.
