@@ -2553,7 +2553,8 @@ void TrayService::TogglePopup(HWND owner,
                               const RECT& workArea,
                               bool english,
                               std::function<void()> onQuickSettings,
-                              std::function<void()> onNotifications)
+                              std::function<void()> onNotifications,
+                              bool arrowAtBottom)
 {
     if (IsPopupOpen())
     {
@@ -2583,20 +2584,31 @@ void TrayService::TogglePopup(HWND owner,
     state->onQuickSettings = std::move(onQuickSettings);
     state->onNotifications = std::move(onNotifications);
     state->anchorScreenX = anchorScreen.x;
-    state->arrowAtBottom = true;
+    state->arrowAtBottom = arrowAtBottom;
     RebuildPopupLayout(*state);
 
-    const int gapFromIcon = static_cast<int>(std::lround(4.0f * state->dpi));
     const int margin = static_cast<int>(std::lround(8.0f * state->dpi));
     const int shadowPx = static_cast<int>(std::lround(state->shadowPad));
     int x = anchorScreen.x - state->width / 2;
-    // Tip of the bottom arrow sits right above anchorScreen.y by gapFromIcon.
-    int y = anchorScreen.y - (state->height - shadowPx) - gapFromIcon;
-    if (y + shadowPx < workArea.top + margin)
+    int y = 0;
+    if (state->arrowAtBottom)
     {
-        state->arrowAtBottom = false;
-        RebuildPopupLayout(*state);
-        y = anchorScreen.y + gapFromIcon - shadowPx;
+        // Place the bottom arrow tip at the exact bubble tip height (anchorScreen.y).
+        const int tipLocalY = static_cast<int>(std::lround(state->bodyRect.bottom + state->arrowH));
+        y = anchorScreen.y - tipLocalY;
+        if (y + shadowPx < workArea.top + margin)
+        {
+            state->arrowAtBottom = false;
+            RebuildPopupLayout(*state);
+            const int topTipLocalY = static_cast<int>(std::lround(state->bodyRect.top - state->arrowH));
+            y = anchorScreen.y - topTipLocalY;
+        }
+    }
+    else
+    {
+        // Place the top arrow tip at the exact bubble tip height (anchorScreen.y).
+        const int topTipLocalY = static_cast<int>(std::lround(state->bodyRect.top - state->arrowH));
+        y = anchorScreen.y - topTipLocalY;
     }
     const int minX = static_cast<int>(workArea.left) + margin - shadowPx;
     const int maxX = (std::max)(minX, static_cast<int>(workArea.right) - state->width - margin + shadowPx);

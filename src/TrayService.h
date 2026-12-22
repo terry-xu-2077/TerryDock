@@ -69,14 +69,15 @@ public:
                               RECT& outRect) const;
     void SetLastClickedIconRect(const TrayIconEntry& entry, const RECT& screenRect);
 
-    /// Opens (or toggles closed) the custom floating tray popup anchored at
-    /// `anchorScreen` inside `workArea`.
+    /// Opens (or toggles closed) the custom floating tray popup whose arrow tip
+    /// is anchored at `anchorScreen` inside `workArea`.
     void TogglePopup(HWND owner,
                      POINT anchorScreen,
                      const RECT& workArea,
                      bool english,
                      std::function<void()> onQuickSettings,
-                     std::function<void()> onNotifications);
+                     std::function<void()> onNotifications,
+                     bool arrowAtBottom = true);
 
     void ClosePopup();
     void OnPopupDestroyed(HWND hwnd);

@@ -2853,12 +2853,29 @@ void App::ToggleSystemTrayPeek()
 
 void App::ToggleCustomTrayPopup(int itemIndex)
 {
+    const DockEdge edge = config_.settings.dockEdge;
+    const bool arrowAtBottom = (edge != DockEdge::Top);
     POINT anchor{};
     if (itemIndex >= 0 && static_cast<size_t>(itemIndex) < items_.size())
     {
-        const RECT rc = ItemScreenRect(*items_[static_cast<size_t>(itemIndex)]);
-        anchor.x = (rc.left + rc.right) / 2;
-        anchor.y = (config_.settings.dockEdge == DockEdge::Top) ? rc.bottom : rc.top;
+        const DockItem& item = *items_[static_cast<size_t>(itemIndex)];
+        const bool vertical = edge == DockEdge::Left || edge == DockEdge::Right;
+        if (vertical)
+        {
+            const RECT rc = ItemScreenRect(item);
+            anchor.x = (rc.left + rc.right) / 2;
+            anchor.y = rc.top - static_cast<LONG>(std::lround(kBubbleGap * dockScale_));
+        }
+        else
+        {
+            const float y = edge == DockEdge::Top
+                ? item.baselineBottom + kBubbleGap * dockScale_
+                : item.baselineBottom - item.size - kBubbleGap * dockScale_;
+            const auto tip = dockTransform_.ToPhysical(item.centerX, y);
+            const RECT bounds = window_.GetBounds();
+            anchor.x = bounds.left + std::lround(tip.x);
+            anchor.y = bounds.top + std::lround(tip.y);
+        }
     }
     else
     {
@@ -2871,7 +2888,8 @@ void App::ToggleCustomTrayPopup(int itemIndex)
         CurrentWorkArea(),
         config_.settings.englishLanguage,
         []() { SendWinKeyCombo('A'); },
-        []() { SendWinKeyCombo('N'); });
+        []() { SendWinKeyCombo('N'); },
+        arrowAtBottom);
 }
 
 void App::UpdateSystemTrayPeek()
@@ -4341,6 +4359,7 @@ void App::Render()
     // The label is rendered in the same layered surface as the dock, so it
     // follows the icon's animated centre and size without a separate window.
     if (!collectionMenuOpen_ && !windowMenuVisible_ && !launcher_.Visible()
+        && !trayService_.IsPopupOpen()
         && tooltipOpacity_ > 0.003f && !tooltipItemId_.empty())
     {
         const auto tooltipItem = std::find_if(
