@@ -2335,10 +2335,7 @@ bool TrayService::Initialize(HINSTANCE instance,
     // honors HWND_TOPMOST Z-order placement ahead of Explorer's hidden Shell_TrayWnd.
     SetLayeredWindowAttributes(proxyHwnd_, 0, 0, LWA_ALPHA);
     ShowWindow(proxyHwnd_, SW_SHOWNOACTIVATE);
-    SetWindowPos(proxyHwnd_, HWND_NOTOPMOST, 0, 0, 0, 0,
-                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-    SetWindowPos(proxyHwnd_, HWND_TOPMOST, 0, 0, 0, 0,
-                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    EnsureProxyFirst();
 
     // Keep our proxy ahead of Explorer's Shell_TrayWnd even after Explorer
     // temporarily raises its taskbar (Start / Quick Settings / Notifications).
@@ -2347,6 +2344,51 @@ bool TrayService::Initialize(HINSTANCE instance,
     // Ask already-running tray apps to re-register their NotifyIcons.
     RefreshIcons();
     return true;
+}
+
+bool TrayService::EnsureProxyFirst()
+{
+    if (!proxyHwnd_ || !IsWindow(proxyHwnd_))
+    {
+        return false;
+    }
+    if (!realExplorerTray_ || !IsWindow(realExplorerTray_))
+    {
+        realExplorerTray_ = FindRealExplorerTray();
+    }
+
+    const bool explorerValid = realExplorerTray_ && IsWindow(realExplorerTray_);
+    const bool explorerHidden = explorerValid && !IsWindowVisible(realExplorerTray_);
+    const bool explorerTopmost = explorerValid
+        && ((GetWindowLongW(realExplorerTray_, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0);
+
+    if (FindWindowW(L"Shell_TrayWnd", nullptr) == proxyHwnd_
+        && (!explorerHidden || !explorerTopmost))
+    {
+        return true;
+    }
+
+    SetWindowPos(proxyHwnd_, HWND_TOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+
+    // On Windows 10, Explorer's hidden Shell_TrayWnd keeps WS_EX_TOPMOST and
+    // repeatedly reclaims Z-order ahead of our proxy whenever any window changes.
+    // Demote it with SWP_NOSENDCHANGING (bypassing Explorer's WM_WINDOWPOSCHANGING
+    // override) so FindWindowW(L"Shell_TrayWnd", nullptr) stays on proxyHwnd_.
+    if (explorerHidden)
+    {
+        SetWindowPos(realExplorerTray_, HWND_NOTOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
+        SetWindowPos(realExplorerTray_, HWND_BOTTOM, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
+    }
+    else if (explorerValid && FindWindowW(L"Shell_TrayWnd", nullptr) != proxyHwnd_)
+    {
+        SetWindowPos(realExplorerTray_, proxyHwnd_, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
+    }
+
+    return FindWindowW(L"Shell_TrayWnd", nullptr) == proxyHwnd_;
 }
 
 void TrayService::Shutdown()
@@ -2358,19 +2400,18 @@ void TrayService::Shutdown()
         DestroyWindow(proxyHwnd_);
         proxyHwnd_ = nullptr;
     }
+    if (realExplorerTray_ && IsWindow(realExplorerTray_))
+    {
+        SetWindowPos(realExplorerTray_, HWND_TOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    }
     entries_.clear();
 }
 
 void TrayService::RefreshIcons()
 {
     PruneDeadIcons();
-    if (proxyHwnd_)
-    {
-        SetWindowPos(proxyHwnd_, HWND_NOTOPMOST, 0, 0, 0, 0,
-                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-        SetWindowPos(proxyHwnd_, HWND_TOPMOST, 0, 0, 0, 0,
-                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-    }
+    EnsureProxyFirst();
     if (taskbarCreatedMsg_ != 0)
     {
         PostMessageW(HWND_BROADCAST, taskbarCreatedMsg_, 0, 0);
@@ -2468,7 +2509,26 @@ bool TrayService::SendClick(const TrayIconEntry& entry,
     {
         postEvent(WM_RBUTTONDOWN);
         postEvent(WM_RBUTTONUP);
-        postEvent(WM_CONTEXTMENU);
+        if (entry.uVersion == 0)
+        {
+            // Apps that registered NOTIFYICON_VERSION_4 before LightDock started
+            // may only re-send NIM_ADD on TaskbarCreated without NIM_SETVERSION.
+            // Sending WM_CONTEXTMENU in V4 format passes the click screen coords
+            // in wParam (instead of uID=0 -> top-left) while legacy V0 apps
+            // already handled WM_RBUTTONUP above.
+            const WPARAM wp = MAKEWPARAM(
+                static_cast<WORD>(screenPt.x), static_cast<WORD>(screenPt.y));
+            const LPARAM lp = MAKELPARAM(
+                static_cast<WORD>(WM_CONTEXTMENU), static_cast<WORD>(entry.uID));
+            if (PostMessageW(entry.hwnd, entry.uCallbackMessage, wp, lp))
+            {
+                anyOk = true;
+            }
+        }
+        else
+        {
+            postEvent(WM_CONTEXTMENU);
+        }
     }
     else if (kind == TrayClickKind::DoubleClick)
     {
@@ -2495,6 +2555,7 @@ bool TrayService::SendClick(const TrayIconEntry& entry,
 
 void TrayService::SetLastClickedIconRect(const TrayIconEntry& entry, const RECT& screenRect)
 {
+    EnsureProxyFirst();
     lastRectHwnd_ = entry.hwnd;
     lastRectUid_ = entry.uID;
     lastRectGuid_ = entry.guidItem;
@@ -2839,6 +2900,17 @@ LRESULT TrayService::HandleCopyData(WPARAM wParam, LPARAM lParam)
                     {
                         target->guidItem = guidItem;
                         target->hasGuid = true;
+                        if (target->uVersion == 0)
+                        {
+                            // NIF_GUID icons (e.g. Windows stobject.dll Safely Remove Hardware)
+                            // use NOTIFYICON_VERSION_4; preserve that even if TaskbarCreated
+                            // only re-sends NIM_ADD without NIM_SETVERSION.
+                            target->uVersion = NOTIFYICON_VERSION_4;
+                        }
+                    }
+                    if (target->uVersion == 0 && uVersion == NOTIFYICON_VERSION_4)
+                    {
+                        target->uVersion = NOTIFYICON_VERSION_4;
                     }
                     if (uFlags & NIF_MESSAGE)
                     {
@@ -2897,11 +2969,15 @@ LRESULT TrayService::HandleProxyMessage(UINT message, WPARAM wParam, LPARAM lPar
     {
         if (FindWindowW(L"Shell_TrayWnd", nullptr) != proxyHwnd_)
         {
-            SetWindowPos(proxyHwnd_, HWND_NOTOPMOST, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-            SetWindowPos(proxyHwnd_, HWND_TOPMOST, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-            RefreshIcons();
+            if (EnsureProxyFirst())
+            {
+                const ULONGLONG now = GetTickCount64();
+                if (now - lastReclaimRefreshTick_ >= 10000)
+                {
+                    lastReclaimRefreshTick_ = now;
+                    RefreshIcons();
+                }
+            }
         }
         return 0;
     }

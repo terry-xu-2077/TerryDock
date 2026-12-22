@@ -87,6 +87,7 @@ public:
 private:
     static LRESULT CALLBACK ProxyWndProc(HWND hwnd, UINT message,
                                          WPARAM wParam, LPARAM lParam);
+    bool EnsureProxyFirst();
     LRESULT HandleProxyMessage(UINT message, WPARAM wParam, LPARAM lParam);
     LRESULT HandleCopyData(WPARAM wParam, LPARAM lParam);
     ComPtr<IWICBitmap> DecodeHIcon(HICON hIcon, HWND ownerHwnd) const;
@@ -109,6 +110,7 @@ private:
     bool lastRectHasGuid_ = false;
     RECT lastRectScreen_{};
     ULONGLONG lastRectTick_ = 0;
+    ULONGLONG lastReclaimRefreshTick_ = 0;
 
     // Active custom popup window (if open).
     HWND popupHwnd_ = nullptr;

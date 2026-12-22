@@ -2684,6 +2684,8 @@ void App::RestoreBottomTaskbar()
         if (hwnd && IsWindow(hwnd))
         {
             ShowWindow(hwnd, SW_SHOWNA);
+            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
     }
     hiddenTaskbars_.clear();
