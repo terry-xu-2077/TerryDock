@@ -158,6 +158,10 @@ struct MenuOptions
     /// Minimum menu width in physical pixels.
     int minWidth = 0;
 
+    /// Maximum command label width in DIPs before wrapping onto multiple lines
+    /// (0 = single line, capped at the default menu width).
+    float maxTextWidth = 0.0f;
+
     /// Called on every loop iteration while the menu is open (lets the dock
     /// keep animating underneath).
     std::function<void()> idle;

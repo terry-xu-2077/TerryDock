@@ -385,6 +385,8 @@ const wchar_t* App::UiText(const wchar_t* chinese) const
         {L"自动隐藏 Dock", L"Auto-hide Dock"},
         {L"移开鼠标时收起，不占屏幕空间", L"Hide when pointer leaves without reserving screen space"},
         {L"自动隐藏细节", L"Auto-hide details"},
+        {L"提示条颜色", L"Indicator bar color"},
+        {L"提示条不透明度", L"Indicator bar opacity"},
         {L"有新消息时图标弹跳并显示未读红点", L"Bounce icon and show unread dot on new messages"},
         {L"隐藏系统任务栏", L"Hide Windows taskbar"},
         {L"鼠标移至屏幕右下角自动临时显示托盘", L"Show system tray when moving to bottom-right corner"},

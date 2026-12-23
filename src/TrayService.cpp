@@ -2161,11 +2161,14 @@ LRESULT CALLBACK TrayPopupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
                     : (msg == WM_LBUTTONDBLCLK ? TrayClickKind::DoubleClick
                                                : TrayClickKind::LeftClick);
 
-                // Keep Control Center open on RightClick (for app menu) and LeftClick
-                // (so apps that require double-click can receive WM_LBUTTONDBLCLK).
-                s->menuTargetPid = targetPid;
-                s->menuOpenedTick = GetTickCount64();
-                SetTimer(hwnd, kTimerMenuWatch, 120, nullptr);
+                if (kind == TrayClickKind::RightClick)
+                {
+                    // Keep Control Center open briefly on RightClick so the app's
+                    // context menu can anchor cleanly and dismiss us once closed.
+                    s->menuTargetPid = targetPid;
+                    s->menuOpenedTick = GetTickCount64();
+                    SetTimer(hwnd, kTimerMenuWatch, 120, nullptr);
+                }
 
                 DWORD err = 0;
                 const bool sent = svc ? svc->SendClick(chosen, kind, screenPt, &err) : false;
@@ -2176,8 +2179,9 @@ LRESULT CALLBACK TrayPopupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
                         : L"该应用以管理员运行，系统限制无法直接转发点击";
                     PaintTrayPopup(*s);
                 }
-                else if (msg == WM_LBUTTONDBLCLK && sent)
+                else if (kind != TrayClickKind::RightClick && sent)
                 {
+                    // Hide Control Center immediately after waking the app window.
                     s->closing = true;
                     DestroyWindow(hwnd);
                 }
@@ -2609,8 +2613,12 @@ bool TrayService::SendClick(const TrayIconEntry& entry,
     }
     else
     {
+        // Wake both single-click and classic double-click tray apps on one
+        // left-click: sending a single LBUTTONUP plus LBUTTONDBLCLK activates
+        // double-click-only apps without double-toggling single-click apps.
         postEvent(WM_LBUTTONDOWN);
         postEvent(WM_LBUTTONUP);
+        postEvent(WM_LBUTTONDBLCLK);
         if (entry.uVersion >= NOTIFYICON_VERSION_4)
         {
             postEvent(NIN_SELECT);

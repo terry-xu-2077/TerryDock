@@ -1132,6 +1132,7 @@ void App::OpenCollectionMenu(size_t index)
     const HMONITOR monitor = MonitorFromPoint(tip, MONITOR_DEFAULTTONEAREST);
     const float dpi = ui::MonitorDpi(monitor) / 96.0f;
     options.dockIconSize = metrics_.iconSize / dpi;
+    options.maxTextWidth = 190.0f;
     const unsigned int sourceSize = (std::max)(96u,
         static_cast<unsigned int>(std::ceil(metrics_.iconSize * 1.5f)));
     auto iconForEntry = [&](const CollectionEntry& entry) -> ComPtr<IWICBitmap>

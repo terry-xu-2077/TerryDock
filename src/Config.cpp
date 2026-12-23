@@ -118,6 +118,22 @@ DockConfig Config::Load()
             static_cast<int>(std::lround(60.0f / legacy)), 0, 1000);
     }
 
+    if (const json::Value* v = root.Find("hideIndicatorColor"))
+    {
+        const std::wstring color = Utf8ToWide(v->AsString());
+        if (!color.empty())
+        {
+            config.settings.hideIndicatorColor = color;
+        }
+    }
+
+    if (const json::Value* v = root.Find("hideIndicatorOpacity"))
+    {
+        config.settings.hideIndicatorOpacity = ClampF(
+            static_cast<float>(v->AsDouble(config.settings.hideIndicatorOpacity)),
+            0.0f, 1.0f);
+    }
+
     if (const json::Value* v = root.Find("notifyAttention"))
     {
         config.settings.notifyAttention = v->AsBool(config.settings.notifyAttention);
@@ -780,6 +796,10 @@ bool Config::Save(const DockConfig& config)
     root.Set("autoHideDelayMs", json::Value(config.settings.autoHideDelayMs));
     root.Set("autoHideAnimationMs",
              json::Value(config.settings.autoHideAnimationMs));
+    root.Set("hideIndicatorColor",
+             json::Value(WideToUtf8(config.settings.hideIndicatorColor)));
+    root.Set("hideIndicatorOpacity",
+             json::Value(static_cast<double>(config.settings.hideIndicatorOpacity)));
     root.Set("notifyAttention",
              json::Value(config.settings.notifyAttention));
     root.Set("blockBottomTaskbar",

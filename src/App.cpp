@@ -259,8 +259,10 @@ int App::Run(HINSTANCE instance)
         // previous frame so neither mouse traffic nor drawing time adds drift.
         const bool paced = animating_ || shellPopupPlacementPending_
             || cursorInDockBounds_;
+        const int idleMs = (config_.settings.autoHide && !fullscreenActive_)
+            ? 25 : kIdleIntervalMs;
         WaitForInputOrFrame(timer, paced ? nextFrame
-            : lastFrame_ + std::chrono::milliseconds(kIdleIntervalMs));
+            : lastFrame_ + std::chrono::milliseconds(idleMs));
 
         while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE))
         {
@@ -2376,11 +2378,33 @@ void App::CheckFullscreen()
                         visibleBounds, monitorInfo.rcMonitor,
                         kFullscreenTolerance);
 
-                    // A regular maximized desktop window is not fullscreen,
-                    // even on an auto-hidden taskbar setup where rcWork can
-                    // nearly equal rcMonitor.
-                    fullscreenCandidate =
-                        coversMonitor && !IsOrdinaryMaximizedWindow(root);
+                    if (coversMonitor)
+                    {
+                        if (config_.settings.autoHide)
+                        {
+                            // In auto-hide mode rcWork often equals rcMonitor,
+                            // so frameless desktop apps (e.g. DingTalk/Qt/
+                            // WeChat) that maximize by sizing to rcWork without
+                            // WS_MAXIMIZE/WS_CAPTION/WS_THICKFRAME are
+                            // geometrically identical to borderless fullscreen.
+                            // Since the dock is already hidden, only suppress
+                            // the indicator bar and edge-reveal for exclusive
+                            // D3D fullscreen apps.
+                            QUERY_USER_NOTIFICATION_STATE quns =
+                                QUNS_ACCEPTS_NOTIFICATIONS;
+                            fullscreenCandidate =
+                                SUCCEEDED(SHQueryUserNotificationState(&quns))
+                                && quns == QUNS_RUNNING_D3D_FULL_SCREEN;
+                        }
+                        else
+                        {
+                            // A regular maximized desktop window is not
+                            // fullscreen, even on an auto-hidden taskbar setup
+                            // where rcWork can nearly equal rcMonitor.
+                            fullscreenCandidate =
+                                !IsOrdinaryMaximizedWindow(root);
+                        }
+                    }
                 }
             }
         }
@@ -3805,23 +3829,29 @@ void App::Tick(double dt)
         }
 
         float red = 1.0f, green = 1.0f, blue = 1.0f, colorAlpha = 1.0f;
-        const std::wstring& edgeColor =
-            config_.settings.backgroundBottom.empty()
-                ? config_.settings.backgroundTop
-                : config_.settings.backgroundBottom;
-        ParseHexColor(edgeColor, red, green, blue, colorAlpha);
+        ParseHexColor(config_.settings.hideIndicatorColor,
+                      red, green, blue, colorAlpha);
         const COLORREF indicatorColor = RGB(
             static_cast<BYTE>(std::lround(ClampF(red, 0.0f, 1.0f) * 255.0f)),
             static_cast<BYTE>(std::lround(ClampF(green, 0.0f, 1.0f) * 255.0f)),
             static_cast<BYTE>(std::lround(ClampF(blue, 0.0f, 1.0f) * 255.0f)));
-        const BYTE indicatorOpacity = static_cast<BYTE>(std::lround(
-            255.0f * ClampF(config_.settings.backgroundOpacity, 0.0f, 1.0f)
-            * ClampF(colorAlpha, 0.0f, 1.0f)
-            * ClampF(hideIndicatorVisibility_.value, 0.0f, 1.0f)));
+        const float configuredOpacity =
+            ClampF(config_.settings.hideIndicatorOpacity, 0.0f, 1.0f);
+        const BYTE indicatorOpacity = configuredOpacity <= 0.001f
+            ? 0
+            : static_cast<BYTE>((std::max)(1L, std::lround(
+                  255.0f * configuredOpacity
+                  * ClampF(colorAlpha, 0.0f, 1.0f)
+                  * ClampF(hideIndicatorVisibility_.value, 0.0f, 1.0f))));
         window_.UpdateHideIndicator(
-            true, indicatorX, indicatorY, indicatorWidth,
+            indicatorOpacity > 0, indicatorX, indicatorY, indicatorWidth,
             actualIndicatorHeight,
             indicatorOpacity, indicatorColor);
+        if (indicatorOpacity > 0)
+        {
+            window_.EnsureHideIndicatorTopmost(
+                fullscreenVisibility_.value > 0.01f);
+        }
     }
     else
     {
@@ -4737,6 +4767,7 @@ void App::CheckPointer()
             SetFullscreenVisibilityTarget(0.0f);
         }
         else if (settingsWindowOpen_ || launcher_.Visible()
+            || collectionMenuOpen_ || trayService_.IsPopupOpen()
             || (config_.settings.autoHide && now < attentionPeekUntil_))
         {
             autoHideHidePending_ = false;
@@ -4749,47 +4780,127 @@ void App::CheckPointer()
                 ? monitors_[static_cast<size_t>(monitorIndex_)].rect
                 : RECT{0, 0, GetSystemMetrics(SM_CXSCREEN),
                        GetSystemMetrics(SM_CYSCREEN)};
-            const LONG revealBand = (std::max)(2L, static_cast<LONG>(
-                std::lround(4.0f * dockScale_)));
+            const LONG revealBand = (std::max)(6L, static_cast<LONG>(
+                std::lround(8.0f * dockScale_)));
+            const LONG revealSpanPad = (std::max)(24L, static_cast<LONG>(
+                std::lround(32.0f * dockScale_)));
             const RECT dockBounds = window_.GetBounds();
             const bool verticalDock = config_.settings.dockEdge == DockEdge::Left
                 || config_.settings.dockEdge == DockEdge::Right;
-            const LONG dockSpanStart = static_cast<LONG>(std::lround(
+            const float effectivePanelWidth = frame_.panelWidth > 0.0f
+                ? frame_.panelWidth
+                : geometry_.basePanelWidth;
+            LONG dockSpanStart = static_cast<LONG>(std::lround(
                 (verticalDock ? dockBounds.top : dockBounds.left)
                 + frame_.panelX));
-            const LONG dockSpanEnd = static_cast<LONG>(std::lround(
+            LONG dockSpanEnd = static_cast<LONG>(std::lround(
                 (verticalDock ? dockBounds.top : dockBounds.left)
-                + frame_.panelX + frame_.panelWidth));
-            const bool alongDock = verticalDock
-                ? cursor.y >= dockSpanStart && cursor.y < dockSpanEnd
-                : cursor.x >= dockSpanStart && cursor.x < dockSpanEnd;
-            bool atRevealEdge = false;
-            switch (config_.settings.dockEdge)
+                + frame_.panelX + effectivePanelWidth));
+            if (dockSpanEnd <= dockSpanStart)
             {
-            case DockEdge::Top:
-                atRevealEdge = alongDock
-                    && cursor.y >= monitorRect.top
-                    && cursor.y < monitorRect.top + revealBand;
-                break;
-            case DockEdge::Left:
-                atRevealEdge = alongDock
-                    && cursor.x >= monitorRect.left
-                    && cursor.x < monitorRect.left + revealBand;
-                break;
-            case DockEdge::Right:
-                atRevealEdge = alongDock
-                    && cursor.x < monitorRect.right
-                    && cursor.x >= monitorRect.right - revealBand;
-                break;
-            case DockEdge::Bottom:
-            default:
-                atRevealEdge = alongDock
-                    && cursor.y >= monitorRect.bottom - revealBand
-                    && cursor.y < monitorRect.bottom;
-                break;
+                const LONG axisCenter = verticalDock
+                    ? (monitorRect.top + monitorRect.bottom) / 2
+                    : (monitorRect.left + monitorRect.right) / 2;
+                const LONG halfSpan = (std::max)(
+                    120L, static_cast<LONG>(std::lround(effectivePanelWidth * 0.5f)));
+                dockSpanStart = axisCenter - halfSpan;
+                dockSpanEnd = axisCenter + halfSpan;
+            }
+            const bool alongDock = verticalDock
+                ? cursor.y >= dockSpanStart - revealSpanPad
+                    && cursor.y <= dockSpanEnd + revealSpanPad
+                : cursor.x >= dockSpanStart - revealSpanPad
+                    && cursor.x <= dockSpanEnd + revealSpanPad;
+            bool atRevealEdge = false;
+            RECT indicatorRect{};
+            if (window_.GetHideIndicatorBounds(indicatorRect))
+            {
+                const LONG pad = (std::max)(4L, static_cast<LONG>(
+                    std::lround(5.0f * dockScale_)));
+                RECT hitRect = indicatorRect;
+                InflateRect(&hitRect, pad, pad);
+                if (cursor.x >= hitRect.left && cursor.x <= hitRect.right
+                    && cursor.y >= hitRect.top && cursor.y <= hitRect.bottom)
+                {
+                    atRevealEdge = true;
+                }
+            }
+            if (!atRevealEdge)
+            {
+                switch (config_.settings.dockEdge)
+                {
+                case DockEdge::Top:
+                    atRevealEdge = alongDock
+                        && cursor.y >= monitorRect.top
+                        && cursor.y <= monitorRect.top + revealBand;
+                    break;
+                case DockEdge::Left:
+                    atRevealEdge = alongDock
+                        && cursor.x >= monitorRect.left
+                        && cursor.x <= monitorRect.left + revealBand;
+                    break;
+                case DockEdge::Right:
+                    atRevealEdge = alongDock
+                        && cursor.x <= monitorRect.right
+                        && cursor.x >= monitorRect.right - revealBand;
+                    break;
+                case DockEdge::Bottom:
+                default:
+                    atRevealEdge = alongDock
+                        && cursor.y >= monitorRect.bottom - revealBand
+                        && cursor.y <= monitorRect.bottom;
+                    break;
+                }
             }
 
-            if (inside || atRevealEdge)
+            // Once reveal has begun (or while the dock is visible), keep it
+            // open if the pointer is anywhere inside the revealed corridor
+            // between the screen edge and the panel top. This prevents moving
+            // off the 8 px screen edge toward the icons mid-animation—or
+            // pausing in the bottom gap—from cancelling the reveal.
+            bool inRevealedCorridor = false;
+            if (fullscreenVisibility_.target >= 0.5f
+                || fullscreenVisibility_.value > 0.01f)
+            {
+                const LONG corridorPad = (std::max)(8L, static_cast<LONG>(
+                    std::lround(metrics_.hitMargin)));
+                const LONG corridorDepth = (std::max)(
+                    revealBand,
+                    static_cast<LONG>(std::lround(
+                        kBottomGap * dockScale_ + geometry_.panelHeight
+                        + metrics_.hitMargin)));
+                const bool alongCorridor = verticalDock
+                    ? cursor.y >= dockSpanStart - corridorPad
+                        && cursor.y <= dockSpanEnd + corridorPad
+                    : cursor.x >= dockSpanStart - corridorPad
+                        && cursor.x <= dockSpanEnd + corridorPad;
+                switch (config_.settings.dockEdge)
+                {
+                case DockEdge::Top:
+                    inRevealedCorridor = alongCorridor
+                        && cursor.y >= monitorRect.top
+                        && cursor.y <= monitorRect.top + corridorDepth;
+                    break;
+                case DockEdge::Left:
+                    inRevealedCorridor = alongCorridor
+                        && cursor.x >= monitorRect.left
+                        && cursor.x <= monitorRect.left + corridorDepth;
+                    break;
+                case DockEdge::Right:
+                    inRevealedCorridor = alongCorridor
+                        && cursor.x <= monitorRect.right
+                        && cursor.x >= monitorRect.right - corridorDepth;
+                    break;
+                case DockEdge::Bottom:
+                default:
+                    inRevealedCorridor = alongCorridor
+                        && cursor.y >= monitorRect.bottom - corridorDepth
+                        && cursor.y <= monitorRect.bottom;
+                    break;
+                }
+            }
+
+            if (inside || atRevealEdge || inRevealedCorridor)
             {
                 autoHideHidePending_ = false;
                 SetFullscreenVisibilityTarget(1.0f);
@@ -4822,14 +4933,28 @@ void App::CheckPointer()
             WakeAnimation();
         }
 
-        // Explorer's own auto-hidden taskbar can raise itself after our reveal
-        // animation has already settled. While LightDock is intentionally
-        // visible in overlay mode, periodically reassert its topmost band so
-        // the system taskbar cannot cover it at the shared screen edge.
-        if (config_.settings.autoHide
-            && fullscreenVisibility_.target > 0.0f)
+        // Explorer's own auto-hidden taskbar or other topmost windows can raise
+        // themselves above LightDock or its hidden trigger bar. Reassert topmost
+        // both while revealed and while the trigger bar is shown.
+        if (config_.settings.autoHide)
         {
-            window_.EnsureTopmost();
+            if (fullscreenVisibility_.target > 0.0f)
+            {
+                window_.EnsureTopmost();
+            }
+            else
+            {
+                RECT indBounds{};
+                if (config_.settings.hideIndicatorOpacity > 0.001f
+                    && fullscreenVisibility_.value <= 0.01f
+                    && !settingsWindowOpen_ && !launcher_.Visible()
+                    && !window_.GetHideIndicatorBounds(indBounds))
+                {
+                    WakeAnimation();
+                }
+                window_.EnsureHideIndicatorTopmost(
+                    fullscreenVisibility_.value > 0.01f);
+            }
         }
     }
 

@@ -664,6 +664,8 @@ void App::LoadSettingsModel(const DockSettings& s)
     m.autoHide = s.autoHide;
     m.autoHideDelay = s.autoHideDelayMs;
     m.autoHideSpeed = s.autoHideAnimationMs;
+    m.hideIndicatorColor = ColorRefOf(s.hideIndicatorColor, RGB(255, 255, 255));
+    m.hideIndicatorOpacity = Percent(s.hideIndicatorOpacity);
     m.notifyAttention = s.notifyAttention;
     m.blockBottomTaskbar = s.blockBottomTaskbar;
     m.trayCornerHotzone = s.trayCornerHotzone;
@@ -753,6 +755,8 @@ void App::PreviewSettings()
     s.autoHide = m.autoHide;
     s.autoHideDelayMs = m.autoHideDelay;
     s.autoHideAnimationMs = m.autoHideSpeed;
+    s.hideIndicatorColor = HexOf(m.hideIndicatorColor);
+    s.hideIndicatorOpacity = static_cast<float>(m.hideIndicatorOpacity) / 100.0f;
     s.notifyAttention = m.notifyAttention;
     s.blockBottomTaskbar = m.blockBottomTaskbar;
     s.trayCornerHotzone = m.trayCornerHotzone;
@@ -1079,6 +1083,16 @@ bool App::ShowSettings(int initialPage)
                                          0, 1000, FormatMillis, 10);
         speedCtrl.indent = 1;
         speedCtrl.visible = ahExpanded;
+        auto& indColorCtrl = form.AddColor(
+            UiText(L"提示条颜色"), &m.hideIndicatorColor,
+            [this]() { return HexOf(settings_.hideIndicatorColor); });
+        indColorCtrl.indent = 1;
+        indColorCtrl.visible = ahExpanded;
+        auto& indOpacityCtrl = form.AddSlider(
+            UiText(L"提示条不透明度"), &m.hideIndicatorOpacity,
+            0, 100, FormatPercent);
+        indOpacityCtrl.indent = 1;
+        indOpacityCtrl.visible = ahExpanded;
     }
     form.AddSwitch(UiText(L"消息提醒"), &m.notifyAttention,
                    UiText(L"有新消息时图标弹跳并显示未读红点"));

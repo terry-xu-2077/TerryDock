@@ -419,6 +419,8 @@ private:
         bool autoHideDetailsExpanded = false;
         int autoHideDelay = 250;
         int autoHideSpeed = 60;
+        COLORREF hideIndicatorColor = RGB(255, 255, 255);
+        int hideIndicatorOpacity = 45;
         bool notifyAttention = true;
         bool blockBottomTaskbar = false;
         bool trayCornerHotzone = true;

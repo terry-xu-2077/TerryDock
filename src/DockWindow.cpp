@@ -618,10 +618,9 @@ void DockWindow::UpdateHideIndicator(bool visible, int x, int y,
         }
     }
 
-    // Insert immediately below the dock so the dock naturally covers the
-    // marker as it slides back into view. It remains click-through.
-    SetWindowPos(hideIndicator_, hwnd_, x, y, width, height,
-                 SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    // Push the premultiplied bitmap first, then atomically show and raise the
+    // indicator to the topmost band so it never appears underneath a maximized
+    // or newly-activated window.
     POINT destination{x, y};
     POINT source{0, 0};
     SIZE size{width, height};
@@ -632,12 +631,50 @@ void DockWindow::UpdateHideIndicator(bool visible, int x, int y,
     if (UpdateLayeredWindow(hideIndicator_, nullptr, &destination, &size,
                             hideIndicatorDC_, &source, 0, &blend, ULW_ALPHA))
     {
-        ShowWindow(hideIndicator_, SW_SHOWNOACTIVATE);
+        SetWindowPos(hideIndicator_, HWND_TOPMOST, x, y, width, height,
+                     SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
     }
     else
     {
         ShowWindow(hideIndicator_, SW_HIDE);
     }
+}
+
+void DockWindow::EnsureHideIndicatorTopmost(bool dockVisible)
+{
+    if (!hideIndicator_ || !IsWindow(hideIndicator_)
+        || !IsWindowVisible(hideIndicator_))
+    {
+        return;
+    }
+
+    if (dockVisible && hwnd_ && IsWindow(hwnd_))
+    {
+        SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+                     | SWP_NOOWNERZORDER);
+        SetWindowPos(hideIndicator_, hwnd_, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+                     | SWP_NOOWNERZORDER);
+    }
+    else
+    {
+        SetWindowPos(hideIndicator_, HWND_TOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+                     | SWP_NOOWNERZORDER);
+    }
+}
+
+bool DockWindow::GetHideIndicatorBounds(RECT& bounds) const
+{
+    if (!hideIndicator_ || !IsWindow(hideIndicator_)
+        || !IsWindowVisible(hideIndicator_))
+    {
+        return false;
+    }
+    return GetWindowRect(hideIndicator_, &bounds) != FALSE
+        && bounds.right > bounds.left
+        && bounds.bottom > bounds.top;
 }
 
 void GlassLayer::Reset()
@@ -795,6 +832,13 @@ void DockWindow::EnsureTopmost()
     SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0,
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
                  | SWP_NOOWNERZORDER);
+    if (hideIndicator_ && IsWindow(hideIndicator_)
+        && IsWindowVisible(hideIndicator_))
+    {
+        SetWindowPos(hideIndicator_, hwnd_, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+                     | SWP_NOOWNERZORDER);
+    }
 }
 
 RECT DockWindow::GetBounds() const

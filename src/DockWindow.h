@@ -86,6 +86,8 @@ public:
     void RemoveAppBarReservation();
     void UpdateHideIndicator(bool visible, int x, int y, int width, int height,
                              BYTE opacity, COLORREF color);
+    void EnsureHideIndicatorTopmost(bool dockVisible);
+    bool GetHideIndicatorBounds(RECT& bounds) const;
     RECT GetBounds() const;
 
     /// Only the rounded panel gets a backdrop. Keep the larger layered

@@ -221,6 +221,8 @@ struct DockSettings
     bool autoHide = false;
     int autoHideDelayMs = 531;
     int autoHideAnimationMs = 381;
+    std::wstring hideIndicatorColor = L"#FFFFFF";
+    float hideIndicatorOpacity = 0.45f;
     bool notifyAttention = true;
     bool blockBottomTaskbar = true;
     bool trayCornerHotzone = true;

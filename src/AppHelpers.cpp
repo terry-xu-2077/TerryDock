@@ -50,6 +50,15 @@ bool RectCovers(const RECT& outer, const RECT& inner, LONG tolerance)
 
 bool IsOrdinaryMaximizedWindow(HWND hwnd)
 {
+    // Respect exclusive D3D fullscreen (games/media players) even if the
+    // window also happens to carry WS_MAXIMIZE.
+    QUERY_USER_NOTIFICATION_STATE notificationState = QUNS_ACCEPTS_NOTIFICATIONS;
+    if (SUCCEEDED(SHQueryUserNotificationState(&notificationState))
+        && notificationState == QUNS_RUNNING_D3D_FULL_SCREEN)
+    {
+        return false;
+    }
+
     WINDOWPLACEMENT placement{};
     placement.length = sizeof(placement);
     const bool maximized =
@@ -57,17 +66,24 @@ bool IsOrdinaryMaximizedWindow(HWND hwnd)
         || (GetWindowPlacement(hwnd, &placement)
             && placement.showCmd == SW_SHOWMAXIMIZED);
 
-    if (!maximized)
+    if (maximized)
     {
-        return false;
+        // True fullscreen apps (F11 browsers, video players, borderless games)
+        // intentionally clear WS_MAXIMIZE and size to rcMonitor, because
+        // SW_SHOWMAXIMIZED constrains windows to rcWork. Any zoomed window
+        // (including borderless / custom-titlebar Electron, Chromium, Qt, or
+        // UWP apps that omit WS_CAPTION or WS_THICKFRAME) is maximized, not
+        // fullscreen.
+        return true;
     }
 
     const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
 
-    // Ordinary maximized desktop windows keep their normal resize/caption
-    // frame. Borderless fullscreen windows typically drop one or both.
+    // A non-zoomed window that still has a standard title bar and resize frame
+    // (for example, a custom-chrome window sized to rcWork while the taskbar
+    // is auto-hidden) is also a normal desktop window rather than fullscreen.
     return (style & WS_THICKFRAME) != 0
-        && (style & WS_CAPTION) != 0;
+        && (style & WS_CAPTION) == WS_CAPTION;
 }
 
 std::wstring WindowProcessPath(HWND hwnd)

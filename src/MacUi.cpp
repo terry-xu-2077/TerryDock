@@ -690,6 +690,22 @@ public:
         dark_ = SystemUsesDarkTheme();
         palette_ = &GetPalette(dark_);
         text_ = MakeFormat(13.0f, DWRITE_FONT_WEIGHT_NORMAL);
+        wrappedText_ = MakeFormat(13.0f, DWRITE_FONT_WEIGHT_NORMAL, true);
+        if (wrappedText_)
+        {
+            wrappedText_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            // EMERGENCY_BREAK (= 2) wraps cleanly at spaces/CJK boundaries and
+            // breaks long unbroken tokens (e.g. underscores/extensions) at the edge.
+            if (FAILED(wrappedText_->SetWordWrapping(
+                    static_cast<DWRITE_WORD_WRAPPING>(2))))
+            {
+                wrappedText_->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+            }
+            DWRITE_TRIMMING trimming{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+            ComPtr<IDWriteInlineObject> ellipsis;
+            DWFactory()->CreateEllipsisTrimmingSign(wrappedText_.Get(), &ellipsis);
+            wrappedText_->SetTrimming(&trimming, ellipsis.Get());
+        }
         folderTitle_ = MakeFormat(14.f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
         header_ = options_.bubbleTip
             ? MakeFormat(11.0f, DWRITE_FONT_WEIGHT_NORMAL)
@@ -895,6 +911,21 @@ private:
         return metrics.widthIncludingTrailingWhitespace;
     }
 
+    float MeasureWrappedHeight(const std::wstring& text, float maxWidth) const
+    {
+        IDWriteTextFormat* format = wrappedText_ ? wrappedText_.Get() : text_.Get();
+        ComPtr<IDWriteTextLayout> layout;
+        if (!format || maxWidth <= 1.0f || FAILED(DWFactory()->CreateTextLayout(
+                text.c_str(), static_cast<UINT32>(text.size()), format,
+                maxWidth, 64.0f, &layout)))
+        {
+            return 0.0f;
+        }
+        DWRITE_TEXT_METRICS metrics{};
+        layout->GetMetrics(&metrics);
+        return std::min(metrics.height, 58.0f);
+    }
+
     void PlaceBubble(Level& level, POINT tip)
     {
         using Side = DockRenderer::TailSide;
@@ -939,8 +970,12 @@ private:
         {
             if (item.type == MenuItem::Type::Command)
             {
-                const float width = item.folderAction.empty() ? Measure(item.text, text_.Get())
+                float width = item.folderAction.empty() ? Measure(item.text, text_.Get())
                     : Measure(item.text, folderTitle_.Get()) + Measure(item.folderAction, text_.Get()) + 52.f;
+                if (item.folderAction.empty() && options_.maxTextWidth > 0.0f)
+                {
+                    width = std::min(width, options_.maxTextWidth);
+                }
                 textW = std::max(textW, width);
                 level->hasCheck = level->hasCheck || item.checked;
                 level->hasIcon = level->hasIcon || static_cast<bool>(item.icon);
@@ -968,12 +1003,21 @@ private:
         }
         width = std::min(width, 520.0f);
 
+        const float availTextW = std::max(
+            1.0f, width - kMenuPad - level->textLeft
+                - (level->hasChildren ? 22.0f : 10.0f));
         float y = kMenuPad;
         for (const MenuItem& item : items)
         {
-            const float h = item.type == MenuItem::Type::Separator ? kMenuSepH
+            float h = item.type == MenuItem::Type::Separator ? kMenuSepH
                 : item.type == MenuItem::Type::Header ? kMenuHeaderH
                 : !item.folderAction.empty() ? 26.f : itemH;
+            if (item.type == MenuItem::Type::Command && item.folderAction.empty()
+                && options_.maxTextWidth > 0.0f)
+            {
+                const float wrappedH = MeasureWrappedHeight(item.text, availTextW);
+                h = std::max(h, std::ceil(wrappedH) + 10.0f);
+            }
             level->rects.push_back(D2D1::RectF(kMenuPad, y, width - kMenuPad,
                                                y + h));
             y += h;
@@ -1352,8 +1396,11 @@ private:
 
             brush->SetColor(color);
             const float right = r.right - (level.hasChildren ? 22.0f : 10.0f);
+            IDWriteTextFormat* labelFormat =
+                (options_.maxTextWidth > 0.0f && wrappedText_)
+                    ? wrappedText_.Get() : text_.Get();
             rt->DrawText(item.text.c_str(),
-                         static_cast<UINT32>(item.text.size()), text_.Get(),
+                         static_cast<UINT32>(item.text.size()), labelFormat,
                          D2D1::RectF(x, r.top, right, r.bottom), brush,
                          D2D1_DRAW_TEXT_OPTIONS_CLIP);
 
@@ -1934,6 +1981,7 @@ private:
     bool dark_ = false;
     const Palette* palette_ = nullptr;
     ComPtr<IDWriteTextFormat> text_;
+    ComPtr<IDWriteTextFormat> wrappedText_;
     ComPtr<IDWriteTextFormat> header_;
     ComPtr<IDWriteTextFormat> folderTitle_;
     std::vector<std::unique_ptr<Level>> levels_;
