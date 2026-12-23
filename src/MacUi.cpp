@@ -553,7 +553,8 @@ void ApplyWindowChrome(HWND hwnd, const Palette& palette)
 }
 
 ComPtr<ID2D1Bitmap> CreateBitmapFromWic(ID2D1RenderTarget* target,
-                                        IWICBitmapSource* source)
+                                        IWICBitmapSource* source,
+                                        UINT maxPixelSize)
 {
     ComPtr<ID2D1Bitmap> bitmap;
     if (!target || !source || !WicFactory())
@@ -561,6 +562,8 @@ ComPtr<ID2D1Bitmap> CreateBitmapFromWic(ID2D1RenderTarget* target,
         return bitmap;
     }
 
+    // Convert to premultiplied PBGRA before scaling so transparent icon edges
+    // blend cleanly without dark/light fringe halos.
     ComPtr<IWICFormatConverter> converter;
     if (FAILED(WicFactory()->CreateFormatConverter(&converter))
         || FAILED(converter->Initialize(
@@ -570,7 +573,38 @@ ComPtr<ID2D1Bitmap> CreateBitmapFromWic(ID2D1RenderTarget* target,
         return bitmap;
     }
 
-    target->CreateBitmapFromWicBitmap(converter.Get(), nullptr, &bitmap);
+    IWICBitmapSource* finalSource = converter.Get();
+    ComPtr<IWICBitmapScaler> scaler;
+    UINT srcW = 0, srcH = 0;
+    if (maxPixelSize > 0
+        && SUCCEEDED(converter->GetSize(&srcW, &srcH))
+        && srcW > 0 && srcH > 0
+        && (std::max)(srcW, srcH) > maxPixelSize
+        && SUCCEEDED(WicFactory()->CreateBitmapScaler(&scaler)))
+    {
+        const double scale = static_cast<double>(maxPixelSize)
+            / static_cast<double>((std::max)(srcW, srcH));
+        const UINT dstW = (std::max)(1u, static_cast<UINT>(std::lround(srcW * scale)));
+        const UINT dstH = (std::max)(1u, static_cast<UINT>(std::lround(srcH * scale)));
+        // WICBitmapInterpolationModeHighQualityCubic (= 4, Windows 8+);
+        // MinGW headers omit the enumerator, so fall back to Fant if rejected.
+        constexpr auto kHighQualityCubic =
+            static_cast<WICBitmapInterpolationMode>(4);
+        HRESULT hr = scaler->Initialize(
+            converter.Get(), dstW, dstH, kHighQualityCubic);
+        if (FAILED(hr))
+        {
+            hr = scaler->Initialize(
+                converter.Get(), dstW, dstH,
+                WICBitmapInterpolationModeFant);
+        }
+        if (SUCCEEDED(hr))
+        {
+            finalSource = scaler.Get();
+        }
+    }
+
+    target->CreateBitmapFromWicBitmap(finalSource, nullptr, &bitmap);
     return bitmap;
 }
 
@@ -1056,13 +1090,16 @@ private:
         level->target->SetTextAntialiasMode(
             D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
 
+        const UINT targetIconPx = static_cast<UINT>(
+            (std::max)(16.0f, std::ceil(options_.IconSize() * s)));
         level->icons.resize(items.size());
         for (size_t i = 0; i < items.size(); ++i)
         {
             if (items[i].icon)
             {
                 level->icons[i] = CreateBitmapFromWic(level->target.Get(),
-                                                      items[i].icon.Get());
+                                                      items[i].icon.Get(),
+                                                      targetIconPx);
             }
         }
 
@@ -1297,13 +1334,18 @@ private:
                 if (level.icons[i])
                 {
                     const auto pixels = level.icons[i]->GetPixelSize();
-                    const float scale = iconSz / (std::max)({1u, pixels.width, pixels.height});
-                    const float halfW = pixels.width * scale * 0.5f;
-                    const float halfH = pixels.height * scale * 0.5f;
-                    const float cx = x + iconSz * 0.5f;
+                    const float maxPx = static_cast<float>(
+                        (std::max)({1u, pixels.width, pixels.height}));
+                    const float drawW = (pixels.width / maxPx) * iconSz;
+                    const float drawH = (pixels.height / maxPx) * iconSz;
+                    const float left = std::round((x + (iconSz - drawW) * 0.5f) * s) / s;
+                    const float top = std::round((cy - drawH * 0.5f) * s) / s;
+                    const float right = std::round((left + drawW) * s) / s;
+                    const float bottom = std::round((top + drawH) * s) / s;
                     rt->DrawBitmap(level.icons[i].Get(),
-                                   D2D1::RectF(cx - halfW, cy - halfH, cx + halfW, cy + halfH),
-                                   item.enabled ? 1.0f : 0.4f);
+                                   D2D1::RectF(left, top, right, bottom),
+                                   item.enabled ? 1.0f : 0.4f,
+                                   D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
                 }
                 x += iconSlot;
             }

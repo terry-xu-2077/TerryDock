@@ -224,11 +224,14 @@ struct DockSettings
     bool notifyAttention = true;
     bool blockBottomTaskbar = true;
     bool trayCornerHotzone = true;
+    bool launchAtStartup = true;
+    bool startButtonSystemMenu = false;
     bool dockAppsInitialized = false;
     bool trashAppInitialized = false;
     bool downloadsInitialized = false;
     std::vector<std::wstring> downloadFolders;
     int downloadDisplay = 2; // System icon, latest file, stack.
+    bool downloadStackPaper = true;
     bool trayAppInitialized = false;
     bool builtInPlatesInitialized = false;
     bool clockAnalog = true;

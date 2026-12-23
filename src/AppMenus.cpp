@@ -50,6 +50,12 @@ const wchar_t* App::UiText(const wchar_t* chinese) const
         {L"阻止底部任务栏时，鼠标移至屏幕右下角自动临时显示托盘", L"When hiding the taskbar, move pointer to the bottom-right corner to peek the tray"},
         {L"Dock 设置…", L"Dock settings..."},
         {L"退出", L"Quit"},
+        {L"开机启动", L"Launch at startup"},
+        {L"登录 Windows 时自动启动 LightDock", L"Start LightDock automatically when signing in to Windows"},
+        {L"Win 图标点击", L"Win button click"},
+        {L"点击行为", L"Click behavior"},
+        {L"Dock 开始菜单", L"Dock Start menu"},
+        {L"系统开始菜单", L"Windows Start menu"},
         {L"显示器", L"Display"},
         {L"Chinese", L"Chinese"},
         {L"English", L"English"},
@@ -285,6 +291,8 @@ const wchar_t* App::UiText(const wchar_t* chinese) const
         {L"新建自定义合集", L"New custom collection"},
         {L"下载", L"Downloads"},
         {L"最近下载", L"Recent downloads"},
+        {L"堆叠纸张底衬", L"Stack paper backdrop"},
+        {L"文件堆栈模式下在图标后显示折角纸张底衬", L"Show folded paper sheets behind icons in stack mode"},
         {L"下载图标", L"Downloads icon"},
         {L"系统图标", L"System icon"},
         {L"最新文件", L"Latest file"},
@@ -510,8 +518,6 @@ void App::ShowContextMenu(int index, float x, float y)
         }
         else if (item.IsDownloads())
         {
-            menu.push_back(MenuItem::Command(kMenuOpen, UiText(L"最近下载")));
-            menu.push_back(MenuItem::Separator());
             menu.push_back(MenuItem::Command(kMenuDownloadsSettings, UiText(L"下载图标设置…")));
             menu.push_back(MenuItem::Separator());
             menu.push_back(MenuItem::Command(kMenuRemove, UiText(L"从 Dock 移除")));
@@ -605,6 +611,17 @@ void App::ShowContextMenu(int index, float x, float y)
         {
             if (item.kind == DockItemKind::StartButton)
             {
+                menu.push_back(MenuItem::Submenu(
+                    UiText(L"点击行为"),
+                    {
+                        MenuItem::Command(
+                            kMenuStartActionDock, UiText(L"Dock 开始菜单"),
+                            true, !config_.settings.startButtonSystemMenu),
+                        MenuItem::Command(
+                            kMenuStartActionSystem, UiText(L"系统开始菜单"),
+                            true, config_.settings.startButtonSystemMenu),
+                    }));
+                menu.push_back(MenuItem::Separator());
                 menu.push_back(MenuItem::Command(
                     kMenuComputerManagement, UiText(L"计算机管理")));
                 menu.push_back(MenuItem::Command(kMenuTerminal, UiText(L"终端")));
@@ -723,6 +740,8 @@ void App::ShowContextMenu(int index, float x, float y)
 
         menu.push_back(MenuItem::Separator());
         menu.push_back(MenuItem::Command(kMenuSettings, UiText(L"Dock 设置…")));
+        menu.push_back(MenuItem::Separator());
+        menu.push_back(MenuItem::Command(kMenuExit, UiText(L"退出")));
     }
 
     menuIndex_ = index;
@@ -927,6 +946,12 @@ void App::HandleMenuCommand(UINT id)
 
     case kMenuToggleDockStart:
         ToggleBuiltInDockApp(DockItemKind::StartButton);
+        break;
+
+    case kMenuStartActionDock:
+    case kMenuStartActionSystem:
+        config_.settings.startButtonSystemMenu = (id == kMenuStartActionSystem);
+        SaveConfiguration();
         break;
 
     case kMenuComputerManagement:

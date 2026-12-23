@@ -908,7 +908,8 @@ void DockRenderer::DrawDivider(float x, float top, float bottom)
 }
 
 void DockRenderer::DrawDownloadStack(ID2D1Bitmap* const* images, int count,
-                                     const D2D1_RECT_F& bounds)
+                                     const D2D1_RECT_F& bounds,
+                                     bool showPaperBackdrop)
 {
     if (!rt_ || !d2d_ || count < 1) return;
     const DockTransform transform(edge_, logicalWidth_, logicalHeight_);
@@ -972,7 +973,7 @@ void DockRenderer::DrawDownloadStack(ID2D1Bitmap* const* images, int count,
         const float angle = i == 0 ? 0.f : (i == 1 ? -5.5f : 6.0f);
         rt_->SetTransform(D2D1::Matrix3x2F::Rotation(angle, D2D1::Point2F(x, y)));
 
-        if (count > 1 && badgeBrush_)
+        if (count > 1 && showPaperBackdrop && badgeBrush_)
         {
             const float hx = half * 0.80f;
             const float hy = half * 0.98f;
@@ -1021,15 +1022,67 @@ void DockRenderer::DrawDownloadStack(ID2D1Bitmap* const* images, int count,
         }
 
         const auto pixels = images[i]->GetPixelSize();
-        const float iconHalf = count > 1 ? half * 0.56f : half;
+        const float iconHalf = count > 1
+            ? (showPaperBackdrop ? half * 0.56f : half * 0.88f)
+            : half;
         const float scale = iconHalf
             / (std::max)(1u, (std::max)(pixels.width, pixels.height));
         const float w = pixels.width * scale;
         const float h = pixels.height * scale;
-        const float iconY = count > 1 ? (y + half * 0.10f) : y;
+        const float iconY = (count > 1 && showPaperBackdrop) ? (y + half * 0.10f) : y;
         const float imgOpacity = (count > 1)
             ? (i == 0 ? 1.0f : (i == 1 ? 0.86f : 0.74f))
             : 1.0f;
+
+        if (count > 1 && !showPaperBackdrop && badgeBrush_)
+        {
+            // Stacked icons fan upward (front icon sits lower, back icons peek
+            // out above it). Project a silhouette shadow biased UPWARD onto the
+            // peeking layer behind each front icon, while keeping the bottom
+            // shadow subtle so layers separate cleanly at the top seam.
+            const float shUp = (std::max)(2.0f, size * 0.050f);
+            const float shDown = (std::max)(1.0f, size * 0.020f);
+            const float spread = (std::max)(1.2f, size * 0.024f);
+            const D2D1_ANTIALIAS_MODE prevAA = rt_->GetAntialiasMode();
+            rt_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+            if (i < count - 1)
+            {
+                const float baseAlpha = (i == 0) ? 0.55f : 0.46f;
+                const struct { float dx; float dy; float expand; float weight; } taps[] = {
+                    {0.0f,          -shUp * 1.15f, spread * 1.15f, 0.22f},
+                    {-spread,       -shUp * 0.85f, spread * 0.55f, 0.20f},
+                    {spread,        -shUp * 0.85f, spread * 0.55f, 0.20f},
+                    {0.0f,          -shUp * 0.45f, spread * 0.25f, 0.26f},
+                    {0.0f,           shDown,       spread * 0.35f, 0.12f},
+                };
+                for (const auto& tap : taps)
+                {
+                    badgeBrush_->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f, baseAlpha * tap.weight));
+                    const D2D1_RECT_F shadowRect = D2D1::RectF(
+                        x - w - tap.expand + tap.dx,
+                        iconY - h - tap.expand + tap.dy,
+                        x + w + tap.expand + tap.dx,
+                        iconY + h + tap.expand + tap.dy);
+                    rt_->FillOpacityMask(images[i], badgeBrush_.Get(),
+                                         D2D1_OPACITY_MASK_CONTENT_GRAPHICS,
+                                         &shadowRect);
+                }
+            }
+            else
+            {
+                badgeBrush_->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.14f));
+                const D2D1_RECT_F shadowRect = D2D1::RectF(
+                    x - w - spread * 0.5f,
+                    iconY - h - spread * 0.5f,
+                    x + w + spread * 0.5f,
+                    iconY + h + spread * 0.5f + shDown);
+                rt_->FillOpacityMask(images[i], badgeBrush_.Get(),
+                                     D2D1_OPACITY_MASK_CONTENT_GRAPHICS,
+                                     &shadowRect);
+            }
+            rt_->SetAntialiasMode(prevAA);
+        }
+
         rt_->DrawBitmap(images[i],
                         D2D1::RectF(x - w, iconY - h, x + w, iconY + h),
                         imgOpacity,

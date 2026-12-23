@@ -1971,6 +1971,46 @@ HWND ActiveDialogOwner(HWND fallback)
     return fallback;
 }
 
+bool SyncLaunchAtStartup(bool enabled)
+{
+    constexpr wchar_t kRunKey[] =
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    constexpr wchar_t kValueName[] = L"LightDock";
+
+    HKEY key = nullptr;
+    const LONG openStatus = RegOpenKeyExW(
+        HKEY_CURRENT_USER, kRunKey, 0, KEY_SET_VALUE, &key);
+    if (openStatus != ERROR_SUCCESS || !key)
+    {
+        return false;
+    }
+
+    bool ok = false;
+    if (enabled)
+    {
+        wchar_t exePath[MAX_PATH]{};
+        const DWORD len = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+        if (len > 0 && len < MAX_PATH)
+        {
+            const std::wstring command = std::wstring(L"\"") + exePath + L"\"";
+            const DWORD bytes = static_cast<DWORD>(
+                (command.size() + 1) * sizeof(wchar_t));
+            ok = RegSetValueExW(
+                key, kValueName, 0, REG_SZ,
+                reinterpret_cast<const BYTE*>(command.c_str()),
+                bytes) == ERROR_SUCCESS;
+        }
+    }
+    else
+    {
+        const LONG delStatus = RegDeleteValueW(key, kValueName);
+        ok = (delStatus == ERROR_SUCCESS || delStatus == ERROR_FILE_NOT_FOUND);
+    }
+
+    RegCloseKey(key);
+    return ok;
+}
+
 D2D1_COLOR_F ColorFOf(COLORREF color, float alpha)
 {
     return D2D1::ColorF(

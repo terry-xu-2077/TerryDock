@@ -1,4 +1,5 @@
 #include "DockWindow.h"
+#include "TrayService.h"
 
 #include <dwmapi.h>
 #include <wtsapi32.h>
@@ -314,15 +315,27 @@ bool DockWindow::SetAppBarReservation(const RECT& monitorRect,
         : monitorRect.bottom - monitorRect.top;
     thickness = (std::clamp)(thickness, 1, maxThickness);
 
+    const bool monitorChanged =
+        appBarMonitor_.left != monitorRect.left
+        || appBarMonitor_.top != monitorRect.top
+        || appBarMonitor_.right != monitorRect.right
+        || appBarMonitor_.bottom != monitorRect.bottom;
+    const bool edgeChanged = appBarEdge_ != edge;
+
     if (appBarRegistered_ && !forcePositionUpdate
         && appBarHeight_ == thickness
-        && appBarEdge_ == edge
-        && appBarMonitor_.left == monitorRect.left
-        && appBarMonitor_.top == monitorRect.top
-        && appBarMonitor_.right == monitorRect.right
-        && appBarMonitor_.bottom == monitorRect.bottom)
+        && !edgeChanged
+        && !monitorChanged)
     {
         return true;
+    }
+
+    // Moving an AppBar to another monitor or screen edge without ABM_REMOVE
+    // can leave Explorer's previous work-area reservation stuck on the old
+    // monitor or edge. Unregister first so the old slot is cleanly released.
+    if (appBarRegistered_ && (monitorChanged || edgeChanged))
+    {
+        RemoveAppBarReservation();
     }
 
     if (!appBarRegistered_)
@@ -350,7 +363,7 @@ bool DockWindow::SetAppBarReservation(const RECT& monitorRect,
                         APPBARDATA stale{};
                         stale.cbSize = sizeof(stale);
                         stale.hWnd = staleHwnd;
-                        SHAppBarMessage(ABM_REMOVE, &stale);
+                        TrayService::AppBarMessage(ABM_REMOVE, &stale);
                     }
                 }
                 CloseHandle(file);
@@ -361,9 +374,13 @@ bool DockWindow::SetAppBarReservation(const RECT& monitorRect,
         registration.cbSize = sizeof(registration);
         registration.hWnd = hwnd_;
         registration.uCallbackMessage = kAppBarCallback;
-        if (!SHAppBarMessage(ABM_NEW, &registration))
+        if (!TrayService::AppBarMessage(ABM_NEW, &registration))
         {
-            return false;
+            TrayService::AppBarMessage(ABM_REMOVE, &registration);
+            if (!TrayService::AppBarMessage(ABM_NEW, &registration))
+            {
+                return false;
+            }
         }
         appBarRegistered_ = true;
 
@@ -405,11 +422,11 @@ bool DockWindow::SetAppBarReservation(const RECT& monitorRect,
     applyThickness();
 
     appBarUpdating_ = true;
-    SHAppBarMessage(ABM_QUERYPOS, &data);
+    TrayService::AppBarMessage(ABM_QUERYPOS, &data);
     // QUERYPOS may move the proposed edge around another appbar. Keep the
     // requested thickness while honoring the shell-adjusted bottom edge.
     applyThickness();
-    if (!SHAppBarMessage(ABM_SETPOS, &data))
+    if (!TrayService::AppBarMessage(ABM_SETPOS, &data))
     {
         appBarUpdating_ = false;
         // A successful ABM_NEW without a valid ABM_SETPOS must not leave a
@@ -453,7 +470,7 @@ void DockWindow::RemoveAppBarReservation()
     data.hWnd = hwnd_;
     appBarRegistered_ = false;
     appBarUpdating_ = true;
-    SHAppBarMessage(ABM_REMOVE, &data);
+    TrayService::AppBarMessage(ABM_REMOVE, &data);
     appBarUpdating_ = false;
     wchar_t tempDir[MAX_PATH]{};
     const DWORD tempLen = GetTempPathW(MAX_PATH, tempDir);

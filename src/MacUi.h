@@ -90,8 +90,11 @@ void FillSoftShadow(ID2D1RenderTarget* target, ID2D1SolidColorBrush* brush,
                     float offsetY, float strength);
 
 /// Converts any WIC source to a premultiplied D2D bitmap for `target`.
+/// When `maxPixelSize > 0`, downscales larger sources with high-quality WIC
+/// resampling before uploading so small menu icons render without aliasing.
 ComPtr<ID2D1Bitmap> CreateBitmapFromWic(ID2D1RenderTarget* target,
-                                        IWICBitmapSource* source);
+                                        IWICBitmapSource* source,
+                                        UINT maxPixelSize = 0);
 
 // ---------------------------------------------------------------------------
 // Popup menu

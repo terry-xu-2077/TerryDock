@@ -595,6 +595,7 @@ void App::RunModal(HWND window, const bool& closed)
 
 void App::ApplySettings()
 {
+    SyncLaunchAtStartup(config_.settings.launchAtStartup);
     SaveConfiguration();
     RebuildMetrics();
     WakeAnimation();
@@ -666,6 +667,8 @@ void App::LoadSettingsModel(const DockSettings& s)
     m.notifyAttention = s.notifyAttention;
     m.blockBottomTaskbar = s.blockBottomTaskbar;
     m.trayCornerHotzone = s.trayCornerHotzone;
+    m.launchAtStartup = s.launchAtStartup;
+    m.startButtonAction = s.startButtonSystemMenu ? 1 : 0;
 
     m.frostedGlass = s.frostedGlass;
     m.backgroundOpacity = Percent(s.backgroundOpacity);
@@ -697,10 +700,12 @@ void App::PreviewSettings()
     const SettingsEditor& m = settings_;
     DockSettings& s = config_.settings;
 
+    const DockEdge previousEdge = s.dockEdge;
     s.panelMode = m.hoverZoom ? PanelMode::Elastic : PanelMode::Static;
     s.dockEdge = m.edge == 1 ? DockEdge::Top
         : m.edge == 2 ? DockEdge::Left
         : m.edge == 3 ? DockEdge::Right : DockEdge::Bottom;
+    const bool edgeChanged = s.dockEdge != previousEdge;
 
     // Keep the legacy base icon size fixed. Overall size is the only
     // dock-wide sizing control exposed to users.
@@ -711,8 +716,17 @@ void App::PreviewSettings()
         && static_cast<size_t>(m.monitorIndex) < monitors_.size()
         && m.monitorIndex != monitorIndex_)
     {
+        window_.RemoveAppBarReservation();
         monitorIndex_ = m.monitorIndex;
         s.monitor = monitors_[static_cast<size_t>(m.monitorIndex)].device;
+        DetectRefreshRate();
+        window_.SetDpi(DockWindow::QueryMonitorDpi(
+            monitors_[static_cast<size_t>(m.monitorIndex)].handle,
+            window_.Handle()));
+    }
+    else if (edgeChanged)
+    {
+        window_.RemoveAppBarReservation();
     }
     const bool newEnglish = (m.languageIndex == 1);
     if (s.englishLanguage != newEnglish)
@@ -742,6 +756,8 @@ void App::PreviewSettings()
     s.notifyAttention = m.notifyAttention;
     s.blockBottomTaskbar = m.blockBottomTaskbar;
     s.trayCornerHotzone = m.trayCornerHotzone;
+    s.launchAtStartup = m.launchAtStartup;
+    s.startButtonSystemMenu = (m.startButtonAction == 1);
     if (!s.notifyAttention)
     {
         for (auto& item : items_)
@@ -880,6 +896,7 @@ void App::ShowSearchSettings()
 void App::ShowDownloadsSettings()
 {
     int draftDisplay = config_.settings.downloadDisplay;
+    bool draftStackPaper = config_.settings.downloadStackPaper;
     std::vector<std::wstring> draftFolders = config_.settings.downloadFolders;
     if (draftFolders.empty() && !DownloadsPath().empty())
     {
@@ -893,6 +910,9 @@ void App::ShowDownloadsSettings()
     form.AddSection(UiText(L"图标样式"));
     form.AddChoice(UiText(L"显示方式"), &draftDisplay,
                    {UiText(L"系统图标"), UiText(L"最新文件"), UiText(L"文件堆栈")});
+    form.AddSwitch(UiText(L"堆叠纸张底衬"), &draftStackPaper,
+                   UiText(L"文件堆栈模式下在图标后显示折角纸张底衬"))
+        .visible = [&]() { return draftDisplay == 2; };
 
     const auto addFolder = [&](const std::wstring& rawPath)
     {
@@ -955,12 +975,20 @@ void App::ShowDownloadsSettings()
     form.AddButton(kButtonRestore, UiText(L"恢复默认值"), ui::ButtonRole::Normal, true);
     form.AddButton(kButtonCancel, UiText(L"取消"));
     form.AddButton(kButtonSave, UiText(L"保存"), ui::ButtonRole::Primary);
+    form.onChange = [&](ui::Form::Control& control)
+    {
+        if (control.kind == ui::Form::Kind::Choice)
+        {
+            form.Refresh();
+        }
+    };
     form.onClose = [&]() { closed = true; };
     form.onButton = [&](int id)
     {
         if (id == kButtonRestore)
         {
             draftDisplay = 2;
+            draftStackPaper = true;
             draftFolders.clear();
             if (!DownloadsPath().empty())
             {
@@ -991,6 +1019,7 @@ void App::ShowDownloadsSettings()
     if (saved)
     {
         config_.settings.downloadDisplay = draftDisplay;
+        config_.settings.downloadStackPaper = draftStackPaper;
         if (!draftFolders.empty())
         {
             config_.settings.downloadFolders = std::move(draftFolders);
@@ -1058,6 +1087,10 @@ bool App::ShowSettings(int initialPage)
     form.AddSwitch(UiText(L"右下角呼出托盘"), &m.trayCornerHotzone,
                    UiText(L"鼠标移至屏幕右下角自动临时显示托盘"))
         .visible = [this]() { return settings_.blockBottomTaskbar; };
+    form.AddChoice(UiText(L"Win 图标点击"), &m.startButtonAction,
+                   {UiText(L"Dock 开始菜单"), UiText(L"系统开始菜单")});
+    form.AddSwitch(UiText(L"开机启动"), &m.launchAtStartup,
+                   UiText(L"登录 Windows 时自动启动 LightDock"));
 
     form.AddSection(UiText(L"显示与语言"));
     if (!monitors_.empty())
@@ -1270,8 +1303,23 @@ bool App::ShowSettings(int initialPage)
 
     auto restore = [this]()
     {
+        const DockEdge currentEdge = config_.settings.dockEdge;
+        const int currentMonitor = monitorIndex_;
         config_.settings = settings_.original;
         RefreshMonitors();
+        if (monitorIndex_ != currentMonitor
+            || config_.settings.dockEdge != currentEdge)
+        {
+            window_.RemoveAppBarReservation();
+            if (monitorIndex_ >= 0
+                && monitorIndex_ < static_cast<int>(monitors_.size()))
+            {
+                DetectRefreshRate();
+                window_.SetDpi(DockWindow::QueryMonitorDpi(
+                    monitors_[static_cast<size_t>(monitorIndex_)].handle,
+                    window_.Handle()));
+            }
+        }
         UpdateBottomTaskbarBlocking();
         RebuildMetrics();
         Render();

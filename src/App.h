@@ -119,6 +119,8 @@ private:
         kMenuToggleDockSettings = 42,
         kMenuToggleDockExplorer = 43,
         kMenuToggleDockTray = 44,
+        kMenuStartActionDock = 45,
+        kMenuStartActionSystem = 46,
         kMenuRecentFolderBase = 200,
         kMenuAddRunningBase = 1000,
         kMenuCollectionRemoveEntryBase = 20000,
@@ -247,6 +249,26 @@ private:
     void ToggleSystemTrayPeek();
     void ToggleCustomTrayPopup(int itemIndex = -1);
     void UpdateSystemTrayPeek();
+    struct HiddenTaskbarState
+    {
+        HWND hwnd = nullptr;
+        bool addedLayered = false;
+        bool addedTransparent = false;
+        bool savedAlpha = false;
+        COLORREF originalColorKey = 0;
+        BYTE originalAlpha = 255;
+        DWORD originalLayeredFlags = 0;
+    };
+    void SuppressTaskbarWindow(HiddenTaskbarState& state);
+    void RestoreTaskbarWindow(const HiddenTaskbarState& state, bool bringTopmost);
+    void EnsureTaskbarShowHook(bool enable);
+    static void CALLBACK TaskbarShowEventProc(HWINEVENTHOOK hook,
+                                              DWORD event,
+                                              HWND hwnd,
+                                              LONG idObject,
+                                              LONG idChild,
+                                              DWORD idEventThread,
+                                              DWORD dwmsEventTime);
 
     // --- loop --------------------------------------------------------------
     void Tick(double dt);
@@ -400,6 +422,8 @@ private:
         bool notifyAttention = true;
         bool blockBottomTaskbar = false;
         bool trayCornerHotzone = true;
+        bool launchAtStartup = true;
+        int startButtonAction = 0;
 
         bool frostedGlass = true;
         int backgroundOpacity = 39;
@@ -566,7 +590,9 @@ private:
     int fullscreenCandidateChecks_ = 0;
     std::chrono::steady_clock::time_point hideDeadline_{};
     std::chrono::steady_clock::time_point attentionPeekUntil_{};
-    std::vector<HWND> hiddenTaskbars_;
+    std::vector<HiddenTaskbarState> hiddenTaskbars_;
+    HWINEVENTHOOK taskbarShowHook_ = nullptr;
+    static App* activeApp_;
     bool weEnabledTaskbarAutoHide_ = false;
     UINT_PTR originalTaskbarState_ = 0;
     bool trayPeekActive_ = false;

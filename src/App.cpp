@@ -337,11 +337,15 @@ int App::Run(HINSTANCE instance)
     return 0;
 }
 
+App* App::activeApp_ = nullptr;
+
 bool App::Initialize(HINSTANCE instance)
 {
+    activeApp_ = this;
     instance_ = instance;
 
     config_ = Config::Load();
+    SyncLaunchAtStartup(config_.settings.launchAtStartup);
     fullscreenVisibility_.Reset(config_.settings.autoHide ? 0.0f : 1.0f);
     hideAnimationStart_ = fullscreenVisibility_.value;
     hideAnimationTarget_ = fullscreenVisibility_.value;
@@ -403,6 +407,11 @@ void App::Shutdown()
 {
     trayService_.Shutdown();
     RestoreBottomTaskbar();
+    EnsureTaskbarShowHook(false);
+    if (activeApp_ == this)
+    {
+        activeApp_ = nullptr;
+    }
     window_.RemoveTrayIcon();
 
     items_.clear();
@@ -911,12 +920,6 @@ void App::LoadItems()
         sources.push_back(DownloadsPath());
         migratedPackagedPins = true;
     }
-    if (!config_.settings.downloadsInitialized)
-    {
-        items_.push_back(CreateBuiltInDockItem(DockItemKind::DownloadsWidget));
-        config_.settings.downloadsInitialized = true;
-        migratedPackagedPins = true;
-    }
 
     auto addBuiltInFromEntry = [&](DockItemKind kind, const AppEntry& entry)
     {
@@ -1092,29 +1095,60 @@ void App::LoadItems()
 
     if (!config_.settings.dockAppsInitialized)
     {
-        if (!HasBuiltInDockItem(DockItemKind::StartButton))
+        size_t frontInsert = 0;
+        const DockItemKind frontBuiltIns[] = {
+            DockItemKind::StartButton,
+            DockItemKind::SearchButton,
+            DockItemKind::FileExplorer,
+            DockItemKind::ClockWidget,
+        };
+        for (DockItemKind kind : frontBuiltIns)
         {
-            items_.insert(items_.begin(),
-                          CreateBuiltInDockItem(DockItemKind::StartButton));
-        }
-        if (!HasBuiltInDockItem(DockItemKind::SearchButton))
-        {
-            auto startIt = std::find_if(items_.begin(), items_.end(),
-                [](const std::unique_ptr<DockItem>& existing)
+            if (!HasBuiltInDockItem(kind))
+            {
+                items_.insert(items_.begin() + static_cast<ptrdiff_t>(frontInsert),
+                              CreateBuiltInDockItem(kind));
+                ++frontInsert;
+            }
+            else
+            {
+                auto it = std::find_if(items_.begin(), items_.end(),
+                    [kind](const std::unique_ptr<DockItem>& existing)
+                    {
+                        return existing->kind == kind;
+                    });
+                if (it != items_.end())
                 {
-                    return existing->kind == DockItemKind::StartButton;
-                });
-            auto insertPos = (startIt != items_.end())
-                ? std::next(startIt) : items_.begin();
-            items_.insert(insertPos,
-                          CreateBuiltInDockItem(DockItemKind::SearchButton));
+                    const size_t pos = static_cast<size_t>(it - items_.begin()) + 1;
+                    if (pos > frontInsert)
+                    {
+                        frontInsert = pos;
+                    }
+                }
+            }
         }
-        if (!HasBuiltInDockItem(DockItemKind::ClockWidget))
+        if (!HasBuiltInDockItem(DockItemKind::SystemSettings))
         {
-            items_.push_back(CreateBuiltInDockItem(DockItemKind::ClockWidget));
+            items_.push_back(CreateBuiltInDockItem(DockItemKind::SystemSettings));
+        }
+        if (!HasBuiltInDockItem(DockItemKind::SystemTray))
+        {
+            items_.push_back(CreateBuiltInDockItem(DockItemKind::SystemTray));
         }
 
         config_.settings.dockAppsInitialized = true;
+        config_.settings.trayAppInitialized = true;
+        migratedPackagedPins = true;
+    }
+
+    if (!config_.settings.downloadsInitialized)
+    {
+        if (!HasBuiltInDockItem(DockItemKind::DownloadsWidget))
+        {
+            items_.push_back(CreateBuiltInDockItem(DockItemKind::DownloadsWidget));
+        }
+
+        config_.settings.downloadsInitialized = true;
         migratedPackagedPins = true;
     }
 
@@ -1453,7 +1487,14 @@ void App::LaunchApplication(size_t index, bool forceNewInstance)
     // lists the same apps (shell:AppsFolder) and points at the icon.
     if (item.kind == DockItemKind::StartButton)
     {
-        ToggleLauncher(Launcher::Mode::Start, index);
+        if (config_.settings.startButtonSystemMenu)
+        {
+            BeginShellPopupPlacement(false, mousePhysicalX_, mousePhysicalY_);
+        }
+        else
+        {
+            ToggleLauncher(Launcher::Mode::Start, index);
+        }
         return;
     }
 
@@ -2535,6 +2576,10 @@ void App::SelectMonitor(int index)
         return;
     }
 
+    if (monitorIndex_ != index)
+    {
+        window_.RemoveAppBarReservation();
+    }
     monitorIndex_ = index;
     config_.settings.monitor = monitors_[static_cast<size_t>(index)].device;
     DetectRefreshRate();
@@ -2672,6 +2717,126 @@ void App::CheckDisplayChange()
     }
 }
 
+void App::SuppressTaskbarWindow(HiddenTaskbarState& state)
+{
+    if (!state.hwnd || !IsWindow(state.hwnd))
+    {
+        return;
+    }
+
+    const LONG_PTR exStyle = GetWindowLongPtrW(state.hwnd, GWL_EXSTYLE);
+    const LONG_PTR desiredExStyle = exStyle | WS_EX_LAYERED | WS_EX_TRANSPARENT;
+    if (desiredExStyle != exStyle)
+    {
+        SetWindowLongPtrW(state.hwnd, GWL_EXSTYLE, desiredExStyle);
+    }
+
+    BYTE alpha = 255;
+    DWORD flags = 0;
+    if (!GetLayeredWindowAttributes(state.hwnd, nullptr, &alpha, &flags)
+        || (flags & LWA_ALPHA) == 0 || alpha != 0)
+    {
+        SetLayeredWindowAttributes(state.hwnd, 0, 0, LWA_ALPHA);
+    }
+
+    if (IsWindowVisible(state.hwnd))
+    {
+        ShowWindow(state.hwnd, SW_HIDE);
+    }
+}
+
+void App::RestoreTaskbarWindow(const HiddenTaskbarState& state,
+                               bool bringTopmost)
+{
+    if (!state.hwnd || !IsWindow(state.hwnd))
+    {
+        return;
+    }
+
+    const LONG_PTR exStyle = GetWindowLongPtrW(state.hwnd, GWL_EXSTYLE);
+    LONG_PTR restoredExStyle = exStyle;
+    if (state.addedLayered)
+    {
+        restoredExStyle &= ~WS_EX_LAYERED;
+    }
+    if (state.addedTransparent)
+    {
+        restoredExStyle &= ~WS_EX_TRANSPARENT;
+    }
+    if (restoredExStyle != exStyle)
+    {
+        SetWindowLongPtrW(state.hwnd, GWL_EXSTYLE, restoredExStyle);
+    }
+    if (!state.addedLayered && (restoredExStyle & WS_EX_LAYERED) != 0)
+    {
+        if (state.savedAlpha)
+        {
+            SetLayeredWindowAttributes(state.hwnd, state.originalColorKey,
+                                       state.originalAlpha,
+                                       state.originalLayeredFlags);
+        }
+        else
+        {
+            SetLayeredWindowAttributes(state.hwnd, 0, 255, LWA_ALPHA);
+        }
+    }
+
+    ShowWindow(state.hwnd, SW_SHOWNA);
+    UINT swpFlags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED;
+    if (!bringTopmost)
+    {
+        swpFlags |= SWP_NOZORDER;
+    }
+    SetWindowPos(state.hwnd, bringTopmost ? HWND_TOPMOST : nullptr,
+                 0, 0, 0, 0, swpFlags);
+}
+
+void App::EnsureTaskbarShowHook(bool enable)
+{
+    if (enable)
+    {
+        if (!taskbarShowHook_)
+        {
+            taskbarShowHook_ = SetWinEventHook(
+                EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW,
+                nullptr, &App::TaskbarShowEventProc,
+                0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        }
+    }
+    else if (taskbarShowHook_)
+    {
+        UnhookWinEvent(taskbarShowHook_);
+        taskbarShowHook_ = nullptr;
+    }
+}
+
+void CALLBACK App::TaskbarShowEventProc(HWINEVENTHOOK,
+                                        DWORD event,
+                                        HWND hwnd,
+                                        LONG idObject,
+                                        LONG idChild,
+                                        DWORD,
+                                        DWORD)
+{
+    App* self = activeApp_;
+    if (!self || event != EVENT_OBJECT_SHOW || !hwnd
+        || idObject != OBJID_WINDOW || idChild != CHILDID_SELF
+        || self->trayPeekActive_ || !self->config_.settings.blockBottomTaskbar
+        || self->exitRequested_)
+    {
+        return;
+    }
+
+    for (HiddenTaskbarState& state : self->hiddenTaskbars_)
+    {
+        if (state.hwnd == hwnd)
+        {
+            self->SuppressTaskbarWindow(state);
+            break;
+        }
+    }
+}
+
 void App::RestoreBottomTaskbar()
 {
     trayPeekActive_ = false;
@@ -2679,14 +2844,11 @@ void App::RestoreBottomTaskbar()
     trayPeekLeaving_ = false;
     trayHotzoneTracking_ = false;
 
-    for (HWND hwnd : hiddenTaskbars_)
+    EnsureTaskbarShowHook(false);
+
+    for (const HiddenTaskbarState& state : hiddenTaskbars_)
     {
-        if (hwnd && IsWindow(hwnd))
-        {
-            ShowWindow(hwnd, SW_SHOWNA);
-            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        }
+        RestoreTaskbarWindow(state, true);
     }
     hiddenTaskbars_.clear();
 
@@ -2694,11 +2856,11 @@ void App::RestoreBottomTaskbar()
     {
         APPBARDATA abd{};
         abd.cbSize = sizeof(abd);
-        abd.hWnd = FindWindowW(L"Shell_TrayWnd", nullptr);
+        abd.hWnd = TrayService::RealExplorerTray();
         if (abd.hWnd)
         {
             abd.lParam = static_cast<LPARAM>(originalTaskbarState_);
-            SHAppBarMessage(ABM_SETSTATE, &abd);
+            TrayService::AppBarMessage(ABM_SETSTATE, &abd);
         }
         weEnabledTaskbarAutoHide_ = false;
         if (!exitRequested_)
@@ -2730,15 +2892,15 @@ void App::UpdateBottomTaskbarBlocking()
     {
         APPBARDATA abd{};
         abd.cbSize = sizeof(abd);
-        abd.hWnd = FindWindowW(L"Shell_TrayWnd", nullptr);
+        abd.hWnd = TrayService::RealExplorerTray();
         if (abd.hWnd)
         {
-            const UINT_PTR state = SHAppBarMessage(ABM_GETSTATE, &abd);
+            const UINT_PTR state = TrayService::AppBarMessage(ABM_GETSTATE, &abd);
             if ((state & ABS_AUTOHIDE) == 0)
             {
                 originalTaskbarState_ = state;
                 abd.lParam = static_cast<LPARAM>(state | ABS_AUTOHIDE);
-                SHAppBarMessage(ABM_SETSTATE, &abd);
+                TrayService::AppBarMessage(ABM_SETSTATE, &abd);
                 weEnabledTaskbarAutoHide_ = true;
                 displayResyncPending_ = true;
             }
@@ -2747,28 +2909,46 @@ void App::UpdateBottomTaskbarBlocking()
 
     const std::vector<HWND> targets = FindBottomTaskbarsOnMonitor(targetMonitor);
 
-    for (HWND oldHwnd : hiddenTaskbars_)
+    for (const HiddenTaskbarState& oldState : hiddenTaskbars_)
     {
-        if (std::find(targets.begin(), targets.end(), oldHwnd) == targets.end())
+        if (std::find(targets.begin(), targets.end(), oldState.hwnd) == targets.end())
         {
-            if (oldHwnd && IsWindow(oldHwnd))
-            {
-                ShowWindow(oldHwnd, SW_SHOWNA);
-            }
+            RestoreTaskbarWindow(oldState, true);
         }
     }
 
-    std::vector<HWND> nextHidden;
+    std::vector<HiddenTaskbarState> nextHidden;
     nextHidden.reserve(targets.size());
     for (HWND hwnd : targets)
     {
-        if (IsWindowVisible(hwnd))
+        HiddenTaskbarState entry{};
+        auto existing = std::find_if(
+            hiddenTaskbars_.begin(), hiddenTaskbars_.end(),
+            [hwnd](const HiddenTaskbarState& s) { return s.hwnd == hwnd; });
+        if (existing != hiddenTaskbars_.end()
+            && (existing->addedLayered || existing->addedTransparent
+                || existing->savedAlpha))
         {
-            ShowWindow(hwnd, SW_HIDE);
+            entry = *existing;
         }
-        nextHidden.push_back(hwnd);
+        else
+        {
+            entry.hwnd = hwnd;
+            const LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            entry.addedLayered = (exStyle & WS_EX_LAYERED) == 0;
+            entry.addedTransparent = (exStyle & WS_EX_TRANSPARENT) == 0;
+            if (!entry.addedLayered)
+            {
+                entry.savedAlpha = GetLayeredWindowAttributes(
+                    hwnd, &entry.originalColorKey, &entry.originalAlpha,
+                    &entry.originalLayeredFlags) != FALSE;
+            }
+        }
+        SuppressTaskbarWindow(entry);
+        nextHidden.push_back(entry);
     }
     hiddenTaskbars_ = std::move(nextHidden);
+    EnsureTaskbarShowHook(!hiddenTaskbars_.empty());
 }
 
 void App::BeginSystemTrayPeek(bool focusTray)
@@ -2789,7 +2969,12 @@ void App::BeginSystemTrayPeek(bool focusTray)
 
     if (hiddenTaskbars_.empty())
     {
-        hiddenTaskbars_ = FindBottomTaskbarsOnMonitor(targetMonitor);
+        for (HWND hwnd : FindBottomTaskbarsOnMonitor(targetMonitor))
+        {
+            HiddenTaskbarState entry{};
+            entry.hwnd = hwnd;
+            hiddenTaskbars_.push_back(entry);
+        }
     }
 
     trayPeekActive_ = true;
@@ -2798,14 +2983,14 @@ void App::BeginSystemTrayPeek(bool focusTray)
     trayPeekStartedAt_ = std::chrono::steady_clock::now();
     trayHotzoneTracking_ = false;
 
-    for (HWND hwnd : hiddenTaskbars_)
+    EnsureTaskbarShowHook(false);
+
+    for (HiddenTaskbarState& state : hiddenTaskbars_)
     {
-        if (hwnd && IsWindow(hwnd))
-        {
-            ShowWindow(hwnd, SW_SHOWNA);
-            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        }
+        RestoreTaskbarWindow(state, true);
+        state.addedLayered = false;
+        state.addedTransparent = false;
+        state.savedAlpha = false;
     }
 
     if (focusTray)
@@ -2967,8 +3152,9 @@ void App::UpdateSystemTrayPeek()
             - static_cast<LONG>(std::lround(68.0f * dpiScale_));
     if (!overTaskbar)
     {
-        for (HWND hwnd : hiddenTaskbars_)
+        for (const HiddenTaskbarState& state : hiddenTaskbars_)
         {
+            HWND hwnd = state.hwnd;
             if (hwnd && IsWindow(hwnd) && IsWindowVisible(hwnd))
             {
                 RECT rc{};
@@ -3916,9 +4102,11 @@ void App::Render()
                 }
                 if (count)
                 {
-                    renderer_.DrawDownloadStack(images, count, D2D1::RectF(
-                        item->centerX - size * 0.5f, bottom - size,
-                        item->centerX + size * 0.5f, bottom));
+                    renderer_.DrawDownloadStack(
+                        images, count,
+                        D2D1::RectF(item->centerX - size * 0.5f, bottom - size,
+                                    item->centerX + size * 0.5f, bottom),
+                        config_.settings.downloadStackPaper);
                     continue;
                 }
             }

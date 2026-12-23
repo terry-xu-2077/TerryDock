@@ -2287,9 +2287,72 @@ LRESULT CALLBACK TrayPopupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
 
 } // namespace
 
+TrayService* TrayService::activeInstance_ = nullptr;
+
 TrayService::~TrayService()
 {
     Shutdown();
+}
+
+HWND TrayService::RealExplorerTray()
+{
+    if (activeInstance_ && activeInstance_->realExplorerTray_
+        && IsWindow(activeInstance_->realExplorerTray_))
+    {
+        return activeInstance_->realExplorerTray_;
+    }
+    HWND real = FindRealExplorerTray();
+    if (activeInstance_ && real)
+    {
+        activeInstance_->realExplorerTray_ = real;
+    }
+    return real;
+}
+
+UINT_PTR TrayService::AppBarMessage(DWORD dwMessage, PAPPBARDATA pData)
+{
+    TrayService* self = activeInstance_;
+    if (!self || !self->proxyHwnd_ || !IsWindow(self->proxyHwnd_))
+    {
+        return SHAppBarMessage(dwMessage, pData);
+    }
+
+    const bool outermost = (self->appBarBypassDepth_ == 0);
+    ++self->appBarBypassDepth_;
+    if (outermost)
+    {
+        if (!self->realExplorerTray_ || !IsWindow(self->realExplorerTray_))
+        {
+            self->realExplorerTray_ = FindRealExplorerTray();
+        }
+        // Temporarily demote our Shell_TrayWnd proxy below Explorer's real
+        // Shell_TrayWnd so shell32.dll's FindWindowW("Shell_TrayWnd") targets
+        // Explorer's process when allocating SHAllocShared memory.
+        SetWindowPos(self->proxyHwnd_, HWND_NOTOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        SetWindowPos(self->proxyHwnd_, HWND_BOTTOM, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        if (self->realExplorerTray_ && IsWindow(self->realExplorerTray_)
+            && FindWindowW(L"Shell_TrayWnd", nullptr) == self->proxyHwnd_)
+        {
+            SetWindowPos(self->proxyHwnd_, self->realExplorerTray_, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+
+    const UINT_PTR result = SHAppBarMessage(dwMessage, pData);
+
+    --self->appBarBypassDepth_;
+    if (outermost && self->proxyHwnd_ && IsWindow(self->proxyHwnd_))
+    {
+        SetWindowPos(self->proxyHwnd_, HWND_TOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        if (FindWindowW(L"Shell_TrayWnd", nullptr) != self->proxyHwnd_)
+        {
+            self->EnsureProxyFirst();
+        }
+    }
+    return result;
 }
 
 bool TrayService::Initialize(HINSTANCE instance,
@@ -2335,6 +2398,7 @@ bool TrayService::Initialize(HINSTANCE instance,
     // honors HWND_TOPMOST Z-order placement ahead of Explorer's hidden Shell_TrayWnd.
     SetLayeredWindowAttributes(proxyHwnd_, 0, 0, LWA_ALPHA);
     ShowWindow(proxyHwnd_, SW_SHOWNOACTIVATE);
+    activeInstance_ = this;
     EnsureProxyFirst();
 
     // Keep our proxy ahead of Explorer's Shell_TrayWnd even after Explorer
@@ -2393,6 +2457,10 @@ bool TrayService::EnsureProxyFirst()
 
 void TrayService::Shutdown()
 {
+    if (activeInstance_ == this)
+    {
+        activeInstance_ = nullptr;
+    }
     ClosePopup();
     if (proxyHwnd_)
     {
@@ -2967,7 +3035,8 @@ LRESULT TrayService::HandleProxyMessage(UINT message, WPARAM wParam, LPARAM lPar
     }
     if (message == WM_TIMER && wParam == 10 && proxyHwnd_)
     {
-        if (FindWindowW(L"Shell_TrayWnd", nullptr) != proxyHwnd_)
+        if (appBarBypassDepth_ == 0
+            && FindWindowW(L"Shell_TrayWnd", nullptr) != proxyHwnd_)
         {
             if (EnsureProxyFirst())
             {

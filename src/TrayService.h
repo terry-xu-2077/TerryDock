@@ -84,6 +84,13 @@ public:
     bool IsPopupOpen() const;
     IWICImagingFactory* WicFactory() const { return wic_; }
 
+    /// Returns the real Explorer Shell_TrayWnd (never our proxy window).
+    static HWND RealExplorerTray();
+
+    /// Invokes SHAppBarMessage while temporarily yielding proxy Z-order so
+    /// shell32.dll routes shared-memory AppBar messages directly to Explorer.
+    static UINT_PTR AppBarMessage(DWORD dwMessage, PAPPBARDATA pData);
+
 private:
     static LRESULT CALLBACK ProxyWndProc(HWND hwnd, UINT message,
                                          WPARAM wParam, LPARAM lParam);
@@ -114,6 +121,9 @@ private:
 
     // Active custom popup window (if open).
     HWND popupHwnd_ = nullptr;
+
+    int appBarBypassDepth_ = 0;
+    static TrayService* activeInstance_;
 };
 
 } // namespace ld

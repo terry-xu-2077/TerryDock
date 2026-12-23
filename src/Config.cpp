@@ -133,6 +133,17 @@ DockConfig Config::Load()
         config.settings.trayCornerHotzone = v->AsBool(config.settings.trayCornerHotzone);
     }
 
+    if (const json::Value* v = root.Find("launchAtStartup"))
+    {
+        config.settings.launchAtStartup = v->AsBool(config.settings.launchAtStartup);
+    }
+
+    if (const json::Value* v = root.Find("startButtonSystemMenu"))
+    {
+        config.settings.startButtonSystemMenu =
+            v->AsBool(config.settings.startButtonSystemMenu);
+    }
+
     if (const json::Value* v = root.Find("dockAppsInitialized"))
     {
         config.settings.dockAppsInitialized = v->AsBool(config.settings.dockAppsInitialized);
@@ -146,6 +157,8 @@ DockConfig Config::Load()
         config.settings.downloadsInitialized = v->AsBool(false);
     if (const auto* v = root.Find("downloadDisplay"))
         config.settings.downloadDisplay = std::clamp(v->AsInt(2), 0, 2);
+    if (const auto* v = root.Find("downloadStackPaper"))
+        config.settings.downloadStackPaper = v->AsBool(true);
     if (const auto* folders = root.Find("downloadFolders"); folders && folders->IsArray())
     {
         for (const auto& value : folders->Items())
@@ -773,6 +786,10 @@ bool Config::Save(const DockConfig& config)
              json::Value(config.settings.blockBottomTaskbar));
     root.Set("trayCornerHotzone",
              json::Value(config.settings.trayCornerHotzone));
+    root.Set("launchAtStartup",
+             json::Value(config.settings.launchAtStartup));
+    root.Set("startButtonSystemMenu",
+             json::Value(config.settings.startButtonSystemMenu));
     root.Set("dockAppsInitialized",
              json::Value(config.settings.dockAppsInitialized));
     root.Set("trashAppInitialized",
@@ -783,6 +800,7 @@ bool Config::Save(const DockConfig& config)
         folders.PushBack(json::Value(WideToUtf8(path)));
     root.Set("downloadFolders", std::move(folders));
     root.Set("downloadDisplay", json::Value(config.settings.downloadDisplay));
+    root.Set("downloadStackPaper", json::Value(config.settings.downloadStackPaper));
     root.Set("trayAppInitialized",
              json::Value(config.settings.trayAppInitialized));
     root.Set("builtInPlatesInitialized",

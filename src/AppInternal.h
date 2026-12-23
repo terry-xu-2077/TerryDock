@@ -147,5 +147,6 @@ bool RectCovers(const RECT& outer, const RECT& inner, LONG tolerance);
 bool IsOrdinaryMaximizedWindow(HWND hwnd);
 std::vector<HWND> FindBottomTaskbarsOnMonitor(HMONITOR targetMonitor);
 HWND ActiveDialogOwner(HWND fallback);
+bool SyncLaunchAtStartup(bool enabled);
 
 } // namespace ld
