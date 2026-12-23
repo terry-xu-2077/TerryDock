@@ -28,6 +28,7 @@ struct Listing
 {
     std::string names;
     std::string keys;
+    std::vector<uint64_t> modified;
     bool visited = false;
 
     void Prepare()
@@ -129,8 +130,14 @@ struct Watch
     }
 };
 
+uint64_t FileTimeValue(const FILETIME& ft)
+{
+    return (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+}
+
 struct Candidate
 {
+    uint64_t modified;
     int rank;
     size_t length;
     const std::wstring* parent;
@@ -138,7 +145,9 @@ struct Candidate
     bool directory;
     bool operator<(const Candidate& other) const
     {
-        return rank != other.rank ? rank < other.rank : length < other.length;
+        if (modified != other.modified) return modified > other.modified;
+        if (rank != other.rank) return rank < other.rank;
+        return length < other.length;
     }
 };
 
@@ -176,6 +185,8 @@ std::vector<FileSearch::Hit> Search(const Index& index, std::wstring query,
                       scope.c_str(), scope.size()) != 0)) continue;
 
         const std::string_view keys(listing.keys.empty() ? listing.names : listing.keys);
+        size_t entryIndex = 0;
+        size_t countedTo = 0;
         for (size_t i = 0;;)
         {
             const auto hit = keys.find(needle, i);
@@ -204,11 +215,16 @@ std::vector<FileSearch::Hit> Search(const Index& index, std::wstring query,
                 if (!types[static_cast<size_t>(kind)]) continue;
             }
             if (extension && (folder || !name.ends_with(pattern))) continue;
+            entryIndex += static_cast<size_t>(
+                std::count(keys.begin() + countedTo, keys.begin() + start, '\0'));
+            countedTo = start;
+            const uint64_t mtime = entryIndex < listing.modified.size()
+                ? listing.modified[entryIndex] : 0;
             const bool prefix = name.starts_with(pattern);
             int rank = name == pattern ? 0
                 : prefix && name.size() > pattern.size() && name[pattern.size()] == '.' ? 1
                 : prefix ? 2 : name.starts_with(words.front()) ? 3 : 4;
-            Candidate candidate{rank * 2 + !folder, name.size() + parent.size() / 3, &parent,
+            Candidate candidate{mtime, rank * 2 + !folder, name.size() + parent.size() / 3, &parent,
                 std::string_view(listing.names).substr(start + 1, name.size()), folder};
             if (best.size() == kLimit && !(candidate < best.back())) continue;
             best.insert(std::upper_bound(best.begin(), best.end(), candidate), candidate);
@@ -289,7 +305,7 @@ struct FileSearch::State
     // Local, disposable cache. A version/volume mismatch or incomplete write
     // falls back to the running background scan. Never load a network path.
     std::wstring cache;
-    std::string signature = "LightDock-files-v2";
+    std::string signature = "LightDock-files-v3";
     void Load()
     {
         if (cache.empty()) return;
@@ -301,6 +317,13 @@ struct FileSearch::State
             if (fread(&size, sizeof(size), 1, file.get()) != 1 || size > limit) return false;
             value.resize(size);
             return fread(value.data(), 1, size, file.get()) == size;
+        };
+        auto readTimes = [&](std::vector<uint64_t>& value, uint32_t limit)
+        {
+            uint32_t count = 0;
+            if (fread(&count, sizeof(count), 1, file.get()) != 1 || count > limit) return false;
+            value.resize(count);
+            return count == 0 || fread(value.data(), sizeof(uint64_t), count, file.get()) == count;
         };
         std::string path;
         if (!read(path, 1024 * 1024) || path != signature)
@@ -326,6 +349,7 @@ struct FileSearch::State
             Listing& list = saved[Utf8ToWide(path)];
             if (!read(list.names, 64 * 1024 * 1024) || list.names.empty()
                 || list.names.back() != '\0') return;
+            if (!readTimes(list.modified, 4 * 1024 * 1024)) return;
             list.Prepare();
         }
     }
@@ -342,12 +366,19 @@ struct FileSearch::State
             return fwrite(&size, sizeof(size), 1, file) == 1
                 && fwrite(bytes.data(), 1, size, file) == size;
         };
+        auto writeTimes = [&](const std::vector<uint64_t>& values)
+        {
+            const uint32_t count = static_cast<uint32_t>(values.size());
+            return fwrite(&count, sizeof(count), 1, file) == 1
+                && (count == 0 || fwrite(values.data(), sizeof(uint64_t), count, file) == count);
+        };
         // Only this scanner writes the index. Queries can keep reading.
         bool ok = write(signature);
         for (const auto& [path, list] : index)
         {
             if (!ok || Stopped()) { ok = false; break; }
-            if (!list.names.empty()) ok = write(WideToUtf8(path)) && write(list.names);
+            if (!list.names.empty())
+                ok = write(WideToUtf8(path)) && write(list.names) && writeTimes(list.modified);
         }
         ok = ok && write({});
         if (fclose(file) == 0 && ok)
@@ -463,13 +494,15 @@ struct FileSearch::State
             names += folder ? L'\1' : L'\2';
             names += data.cFileName;
             names += L'\0';
+            list.modified.push_back(FileTimeValue(data.ftLastWriteTime));
         } while (FindNextFileW(find, &data));
         FindClose(find);
 
         list.names = WideToUtf8(names);
         list.Prepare();
         list.visited = true;
-        if (old != index.end() && old->second.names == list.names)
+        if (old != index.end() && old->second.names == list.names
+            && old->second.modified == list.modified)
         {
             // The query thread only reads the immutable name buffers.
             old->second.visited = true;

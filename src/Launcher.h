@@ -14,6 +14,7 @@
 // Preedit text stays inline and separate from the committed query.
 // Windows owns candidate selection and the candidate window.
 
+#include "Animation.h"
 #include "Common.h"
 #include "Config.h"
 #include "FileSearch.h"
@@ -92,12 +93,22 @@ public:
         Search,
     };
 
+    struct DockStyle
+    {
+        D2D1_COLOR_F top = D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f);
+        D2D1_COLOR_F bottom = D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f);
+        bool gradient = false;
+        float backgroundOpacity = 0.12f;
+        float borderOpacity = 0.45f;
+        bool frostedGlass = true;
+    };
+
     class Host
     {
     public:
         virtual ~Host() = default;
         virtual const wchar_t* LauncherText(const wchar_t* chinese) const = 0;
-        virtual bool LauncherGlass() const = 0;
+        virtual DockStyle LauncherDockStyle() const { return {}; }
         virtual void OnLauncherPin(const std::wstring& path) = 0;
         virtual void OnLauncherSystemStart() = 0;
         virtual void OnLauncherVisibilityChanged(bool visible) = 0;
@@ -181,6 +192,9 @@ private:
     void DrawFile(int index, const D2D1_RECT_F& row, bool selected);
     void ComputeLayout();
     void Place();
+    void RefreshTheme();
+    void FinishHide();
+    void SyncBackdrop();
     bool EnsureSurface();
     void Render();
     void Present();
@@ -319,6 +333,23 @@ private:
     bool visible_ = false;
     bool dark_ = false;
     const ui::Palette* palette_ = nullptr;
+    DockStyle dockStyle_{};
+    float backdropLuminance_ = 0.25f;
+    enum class AnimState
+    {
+        Hidden,
+        Showing,
+        Open,
+        Hiding,
+    };
+    AnimState animState_ = AnimState::Hidden;
+    Spring scaleSpring_{};
+    float animScale_ = 1.0f;
+    float animOffsetY_ = 0.0f;
+    ULONGLONG animTick_ = 0;
+    ULONGLONG hidingAt_ = 0;
+    BYTE hideStartAlpha_ = 255;
+    float hideStartScale_ = 1.0f;
     ULONGLONG hiddenAt_ = 0;
     ULONGLONG shownAt_ = 0;
     BYTE alpha_ = 0;

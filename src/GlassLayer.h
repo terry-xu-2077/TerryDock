@@ -20,6 +20,7 @@ public:
     void Sync(HWND foreground, bool reshape);
     void Reset();
     bool Active() const { return glass_ && glassVisible_; }
+    bool Unavailable() const { return glassUnavailable_; }
 
 private:
     HWND glass_ = nullptr;

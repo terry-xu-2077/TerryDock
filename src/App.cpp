@@ -1793,6 +1793,28 @@ const wchar_t* App::LauncherText(const wchar_t* chinese) const
     return UiText(chinese);
 }
 
+Launcher::DockStyle App::LauncherDockStyle() const
+{
+    Launcher::DockStyle style;
+    float tr = 0.0f, tg = 0.0f, tb = 0.0f, ta = 0.0f;
+    float br = 0.0f, bg = 0.0f, bb = 0.0f, ba = 0.0f;
+    const bool hasTop = ParseHexColor(config_.settings.backgroundTop,
+                                      tr, tg, tb, ta);
+    const bool hasBottom = ParseHexColor(config_.settings.backgroundBottom,
+                                         br, bg, bb, ba);
+    style.top = hasTop
+        ? D2D1::ColorF(tr, tg, tb, 1.0f)
+        : D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f);
+    style.bottom = hasBottom
+        ? D2D1::ColorF(br, bg, bb, 1.0f)
+        : style.top;
+    style.gradient = hasBottom;
+    style.backgroundOpacity = ClampF(config_.settings.backgroundOpacity, 0.0f, 1.0f);
+    style.borderOpacity = ClampF(config_.settings.borderOpacity, 0.0f, 1.0f);
+    style.frostedGlass = config_.settings.frostedGlass;
+    return style;
+}
+
 void App::OnLauncherPin(const std::wstring& path)
 {
     AddApplication(path);

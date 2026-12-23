@@ -63,7 +63,7 @@ public:
 
     // --- Launcher::Host ------------------------------------------------------
     const wchar_t* LauncherText(const wchar_t* chinese) const override;
-    bool LauncherGlass() const override { return config_.settings.frostedGlass; }
+    Launcher::DockStyle LauncherDockStyle() const override;
     void OnLauncherPin(const std::wstring& path) override;
     void OnLauncherSystemStart() override;
     void OnLauncherVisibilityChanged(bool visible) override;

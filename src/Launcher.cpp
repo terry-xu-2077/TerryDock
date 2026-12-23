@@ -421,6 +421,71 @@ void ShellOpen(const wchar_t* file, const wchar_t* parameters = nullptr,
     ShellExecuteW(nullptr, L"open", file, parameters, nullptr, show);
 }
 
+float SampleScreenLuminance(int x, int y, int width, int height)
+{
+    if (width <= 0 || height <= 0)
+    {
+        return 0.25f;
+    }
+    HDC screenDc = GetDC(nullptr);
+    if (!screenDc)
+    {
+        return 0.25f;
+    }
+    HDC memDc = CreateCompatibleDC(screenDc);
+    if (!memDc)
+    {
+        ReleaseDC(nullptr, screenDc);
+        return 0.25f;
+    }
+
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = width;
+    info.bmiHeader.biHeight = -height;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+
+    void* bits = nullptr;
+    HBITMAP bmp = CreateDIBSection(screenDc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    float luminance = 0.25f;
+    if (bmp && bits)
+    {
+        HGDIOBJ oldBmp = SelectObject(memDc, bmp);
+        if (BitBlt(memDc, 0, 0, width, height, screenDc, x, y, SRCCOPY))
+        {
+            const auto* px = static_cast<const BYTE*>(bits);
+            const int stepX = (std::max)(1, width / 64);
+            const int stepY = (std::max)(1, height / 16);
+            double sum = 0.0;
+            int count = 0;
+            for (int py = 0; py < height; py += stepY)
+            {
+                const BYTE* row = px + static_cast<size_t>(py) * static_cast<size_t>(width) * 4;
+                for (int pxIdx = 0; pxIdx < width; pxIdx += stepX)
+                {
+                    const BYTE* c = row + static_cast<size_t>(pxIdx) * 4;
+                    sum += (0.0722 * c[0] + 0.7152 * c[1] + 0.2126 * c[2]) / 255.0;
+                    ++count;
+                }
+            }
+            if (count > 0)
+            {
+                luminance = static_cast<float>(sum / count);
+            }
+        }
+        SelectObject(memDc, oldBmp);
+    }
+    if (bmp)
+    {
+        DeleteObject(bmp);
+    }
+    DeleteDC(memDc);
+    ReleaseDC(nullptr, screenDc);
+    return ClampF(luminance, 0.0f, 1.0f);
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -841,6 +906,10 @@ void Launcher::Shutdown()
         hwnd_ = nullptr;
     }
     visible_ = false;
+    animState_ = AnimState::Hidden;
+    animScale_ = 1.0f;
+    animOffsetY_ = 0.0f;
+    alpha_ = 0;
     brush_.Reset();
     target_.Reset();
     bitmaps_.clear();
@@ -950,15 +1019,99 @@ void Launcher::PrepareWindow()
 
 }
 
+void Launcher::RefreshTheme()
+{
+    if (mode_ == Mode::Search)
+    {
+        dockStyle_ = host_ ? host_->LauncherDockStyle() : DockStyle{};
+        const float lumaTop = 0.2126f * dockStyle_.top.r
+            + 0.7152f * dockStyle_.top.g + 0.0722f * dockStyle_.top.b;
+        const float lumaBottom = 0.2126f * dockStyle_.bottom.r
+            + 0.7152f * dockStyle_.bottom.g + 0.0722f * dockStyle_.bottom.b;
+        const float tintLuminance = dockStyle_.gradient
+            ? 0.5f * (lumaTop + lumaBottom) : lumaTop;
+        const bool glassReady = dockStyle_.backgroundOpacity < 1.0f
+            && !backdrop_.Unavailable();
+        const float fillAlpha = glassReady
+            ? dockStyle_.backgroundOpacity
+            : (std::max)(dockStyle_.backgroundOpacity, 0.88f);
+        // Perceived background brightness = dock tint blended over the sampled
+        // screen region behind the search window.
+        const float effectiveLuminance =
+            tintLuminance * fillAlpha + backdropLuminance_ * (1.0f - fillAlpha);
+        dark_ = effectiveLuminance < 0.52f;
+        palette_ = &ui::GetPalette(dark_);
+    }
+    else
+    {
+        dark_ = ui::SystemUsesDarkTheme();
+        palette_ = &ui::GetPalette(dark_);
+    }
+}
+
+void Launcher::FinishHide()
+{
+    animState_ = AnimState::Hidden;
+    animScale_ = 1.0f;
+    animOffsetY_ = 0.0f;
+    alpha_ = 0;
+    if (hwnd_)
+    {
+        KillTimer(hwnd_, kFrameTimer);
+        backdrop_.Update(hwnd_, false, false, {}, 0);
+        ShowWindow(hwnd_, SW_HIDE);
+    }
+    webRows_.clear();
+    labels_.clear();
+    files_.clear();
+    query_.clear();
+}
+
+void Launcher::SyncBackdrop()
+{
+    if (!hwnd_ || mode_ != Mode::Search)
+    {
+        return;
+    }
+    const bool glassEnabled = dockStyle_.backgroundOpacity < 1.0f;
+    if (!glassEnabled)
+    {
+        backdrop_.Update(hwnd_, false, false, {}, 0);
+        return;
+    }
+    const bool showGlass =
+        (animState_ == AnimState::Open && visible_)
+        || (animState_ == AnimState::Showing && alpha_ >= 36)
+        || (animState_ == AnimState::Hiding && alpha_ >= 110);
+    if (!showGlass)
+    {
+        backdrop_.Update(hwnd_, true, false, {}, 0);
+        return;
+    }
+    const float cx = (body_.left + body_.right) * 0.5f;
+    const float cy = (body_.top + body_.bottom) * 0.5f;
+    const float halfW = (body_.right - body_.left) * 0.5f * animScale_;
+    const float halfH = (body_.bottom - body_.top) * 0.5f * animScale_;
+    const D2D1_RECT_F glassRect = D2D1::RectF(
+        (cx - halfW) * scale_,
+        (cy - halfH + animOffsetY_) * scale_,
+        (cx + halfW) * scale_,
+        (cy + halfH + animOffsetY_) * scale_);
+    backdrop_.Update(hwnd_, true, true, glassRect, kRadius * animScale_ * scale_);
+}
+
 void Launcher::Show(Mode mode, const RECT& icon, DockEdge edge)
 {
     PrepareWindow();
     if (!hwnd_) return;
+    if (animState_ == AnimState::Hiding)
+    {
+        FinishHide();
+    }
     mode_ = mode;
     edge_ = edge;
     icon_ = icon;
-    dark_ = ui::SystemUsesDarkTheme();
-    palette_ = &ui::GetPalette(dark_);
+    RefreshTheme();
 
     if (applications_.valid() && applications_.wait_for(std::chrono::seconds(0))
         == std::future_status::ready)
@@ -992,15 +1145,45 @@ void Launcher::Show(Mode mode, const RECT& icon, DockEdge edge)
 
     alpha_ = 0;
     shownAt_ = GetTickCount64();
+    animTick_ = shownAt_;
+    animState_ = AnimState::Showing;
+    if (mode_ == Mode::Search)
+    {
+        scaleSpring_.value = 0.86f;
+        scaleSpring_.target = 1.0f;
+        scaleSpring_.velocity = 1.8f;
+        animScale_ = scaleSpring_.value;
+        animOffsetY_ = (1.0f - animScale_) * 56.0f;
+    }
+    else
+    {
+        scaleSpring_.Reset(1.0f);
+        animScale_ = 1.0f;
+        animOffsetY_ = 0.0f;
+    }
     visible_ = true;
     caretOn_ = true;
     Place();
+    if (mode_ == Mode::Search)
+    {
+        if (IsWindowVisible(hwnd_))
+        {
+            backdrop_.Update(hwnd_, false, false, {}, 0);
+            ShowWindow(hwnd_, SW_HIDE);
+        }
+        const int sx = windowPos_.x + static_cast<int>(std::lround(body_.left * scale_));
+        const int sy = windowPos_.y + static_cast<int>(std::lround(body_.top * scale_));
+        const int sw = static_cast<int>(std::lround((body_.right - body_.left) * scale_));
+        const int sh = static_cast<int>(std::lround((body_.bottom - body_.top) * scale_));
+        backdropLuminance_ = SampleScreenLuminance(sx, sy, sw, sh);
+        RefreshTheme();
+    }
     Render();
 
     ShowWindow(hwnd_, SW_SHOW);
     SetForegroundWindow(hwnd_);
     SetFocus(hwnd_);
-    SetTimer(hwnd_, kFrameTimer, 15, nullptr);
+    SetTimer(hwnd_, kFrameTimer, mode_ == Mode::Search ? 10 : 15, nullptr);
     SetTimer(hwnd_, kCaretTimer, 530, nullptr);
 
     if (host_)
@@ -1018,25 +1201,29 @@ void Launcher::Hide()
     visible_ = false;
     CancelComposition();
     hiddenAt_ = GetTickCount64();
-    KillTimer(hwnd_, kFrameTimer);
     KillTimer(hwnd_, kCaretTimer);
     KillTimer(hwnd_, kAppTimer);
     KillTimer(hwnd_, kIconTimer);
     KillTimer(hwnd_, kWebTimer);
     ++webGeneration_;
-    webRows_.clear();
-    labels_.clear();
     search_.Request(nullptr, {});
-    files_.clear();
-    backdrop_.Update(hwnd_, false, false, {}, 0);
-    ShowWindow(hwnd_, SW_HIDE);
-    query_.clear();
     hover_ = Hit{};
     pressed_ = Hit{};
     if (host_)
     {
         host_->OnLauncherVisibilityChanged(false);
     }
+    if (mode_ == Mode::Search && alpha_ > 0)
+    {
+        animState_ = AnimState::Hiding;
+        hidingAt_ = hiddenAt_;
+        animTick_ = hiddenAt_;
+        hideStartAlpha_ = alpha_;
+        hideStartScale_ = animScale_;
+        SetTimer(hwnd_, kFrameTimer, 10, nullptr);
+        return;
+    }
+    FinishHide();
 }
 
 // --- results -------------------------------------------------------------------
@@ -2131,7 +2318,7 @@ bool Launcher::EnsureSurface()
 
 void Launcher::Render()
 {
-    if (!hwnd_ || !visible_ || !EnsureSurface())
+    if (!hwnd_ || (!visible_ && animState_ != AnimState::Hiding) || !EnsureSurface())
     {
         return;
     }
@@ -2143,57 +2330,146 @@ void Launcher::Render()
     }
 
     const ui::Palette& p = *palette_;
+    const bool search = mode_ == Mode::Search;
     iconsPending_ = false;
     iconBudget_ = 10;
+
+    D2D1::Matrix3x2F animMatrix = D2D1::Matrix3x2F::Identity();
+    if (search && (std::abs(animScale_ - 1.0f) > 0.0005f
+                   || std::abs(animOffsetY_) > 0.05f))
+    {
+        const float cx = (body_.left + body_.right) * 0.5f;
+        const float cy = (body_.top + body_.bottom) * 0.5f;
+        animMatrix =
+            D2D1::Matrix3x2F::Scale(animScale_, animScale_, D2D1::Point2F(cx, cy))
+            * D2D1::Matrix3x2F::Translation(0.0f, animOffsetY_);
+    }
 
     target_->BeginDraw();
     target_->SetTransform(D2D1::Matrix3x2F::Identity());
     target_->Clear(D2D1::ColorF(0, 0, 0, 0));
 
-    ui::FillSoftShadow(target_.Get(), brush_.Get(), body_, kRadius, 18.0f,
-                       6.0f, p.dark ? 0.60f : 0.26f);
-    if (mode_ == Mode::Search)
+    target_->SetTransform(animMatrix);
+    if (search)
     {
         const auto panel = D2D1::RoundedRect(body_, kRadius, kRadius);
-        if (alpha_ && (!host_ || host_->LauncherGlass()))
+
+        // Clip the drop shadow strictly outside the rounded panel so it never
+        // darkens the translucent frosted-glass interior.
+        ComPtr<ID2D1RectangleGeometry> outerGeom;
+        ComPtr<ID2D1RoundedRectangleGeometry> innerGeom;
+        ComPtr<ID2D1PathGeometry> shadowClip;
+        ComPtr<ID2D1GeometrySink> sink;
+        if (ID2D1Factory* factory = ui::Direct2D(); factory
+            && SUCCEEDED(factory->CreateRectangleGeometry(
+                D2D1::RectF(0.0f, 0.0f, windowSize_.cx / scale_,
+                            windowSize_.cy / scale_), &outerGeom))
+            && SUCCEEDED(factory->CreateRoundedRectangleGeometry(panel, &innerGeom))
+            && SUCCEEDED(factory->CreatePathGeometry(&shadowClip))
+            && SUCCEEDED(shadowClip->Open(&sink))
+            && SUCCEEDED(outerGeom->CombineWithGeometry(
+                innerGeom.Get(), D2D1_COMBINE_MODE_EXCLUDE, nullptr, sink.Get()))
+            && SUCCEEDED(sink->Close()))
         {
-            backdrop_.Update(hwnd_, true, true,
-                D2D1::RectF(body_.left * scale_, body_.top * scale_,
-                            body_.right * scale_, body_.bottom * scale_), kRadius * scale_);
+            target_->PushLayer(
+                D2D1::LayerParameters(D2D1::InfiniteRect(), shadowClip.Get()),
+                nullptr);
+            ui::FillSoftShadow(target_.Get(), brush_.Get(), body_, kRadius,
+                               14.0f, 4.0f, dark_ ? 0.22f : 0.15f);
+            target_->PopLayer();
         }
-        const auto tint = dark_ ? D2D1::ColorF(0.10f, 0.105f, 0.14f, 0.73f)
-                                : D2D1::ColorF(0.98f, 0.98f, 1.0f, 0.72f);
-        brush_->SetColor(backdrop_.Active() ? tint : p.menuBg);
-        target_->FillRoundedRectangle(panel, brush_.Get());
-        brush_->SetColor(dark_ ? D2D1::ColorF(1, 1, 1, 0.24f) : p.menuBorder);
-        target_->DrawRoundedRectangle(panel, brush_.Get(), 1.0f / scale_);
+        else
+        {
+            ui::FillSoftShadow(target_.Get(), brush_.Get(), body_, kRadius,
+                               14.0f, 4.0f, dark_ ? 0.22f : 0.15f);
+        }
+
+        const bool glassReady = dockStyle_.backgroundOpacity < 1.0f
+            && !backdrop_.Unavailable();
+        const float fillAlpha = glassReady
+            ? dockStyle_.backgroundOpacity
+            : (std::max)(dockStyle_.backgroundOpacity, 0.88f);
+        if (dockStyle_.gradient)
+        {
+            const D2D1_GRADIENT_STOP stops[] =
+            {
+                {0.0f, D2D1::ColorF(dockStyle_.top.r, dockStyle_.top.g,
+                                    dockStyle_.top.b, fillAlpha)},
+                {1.0f, D2D1::ColorF(dockStyle_.bottom.r, dockStyle_.bottom.g,
+                                    dockStyle_.bottom.b, fillAlpha)},
+            };
+            ComPtr<ID2D1GradientStopCollection> collection;
+            ComPtr<ID2D1LinearGradientBrush> gradient;
+            if (SUCCEEDED(target_->CreateGradientStopCollection(
+                    stops, 2, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP,
+                    &collection))
+                && SUCCEEDED(target_->CreateLinearGradientBrush(
+                    D2D1::LinearGradientBrushProperties(
+                        D2D1::Point2F(0.0f, body_.top),
+                        D2D1::Point2F(0.0f, body_.bottom)),
+                    collection.Get(), &gradient)))
+            {
+                target_->FillRoundedRectangle(panel, gradient.Get());
+            }
+            else
+            {
+                brush_->SetColor(D2D1::ColorF(dockStyle_.top.r, dockStyle_.top.g,
+                                              dockStyle_.top.b, fillAlpha));
+                target_->FillRoundedRectangle(panel, brush_.Get());
+            }
+        }
+        else
+        {
+            brush_->SetColor(D2D1::ColorF(dockStyle_.top.r, dockStyle_.top.g,
+                                          dockStyle_.top.b, fillAlpha));
+            target_->FillRoundedRectangle(panel, brush_.Get());
+        }
+
+        const float borderWidth = 1.0f / scale_;
+        const float inset = borderWidth * 0.5f;
+        const auto strokePanel = D2D1::RoundedRect(
+            Inset(body_, inset, inset),
+            (std::max)(kRadius - inset, 0.0f),
+            (std::max)(kRadius - inset, 0.0f));
+        brush_->SetColor(dark_
+            ? D2D1::ColorF(1.0f, 1.0f, 1.0f, dockStyle_.borderOpacity)
+            : D2D1::ColorF(0.0f, 0.0f, 0.0f,
+                           (std::min)(dockStyle_.borderOpacity, 0.18f)));
+        target_->DrawRoundedRectangle(strokePanel, brush_.Get(), borderWidth);
     }
-    else if (auto bubble = BubbleGeometry(body_, kRadius, edge_, tip_, kTailHalf))
+    else
     {
-        brush_->SetColor(p.menuBg);
-        target_->FillGeometry(bubble.Get(), brush_.Get());
-        brush_->SetColor(p.menuBorder);
-        target_->DrawGeometry(bubble.Get(), brush_.Get(), 1.0f / scale_);
+        ui::FillSoftShadow(target_.Get(), brush_.Get(), body_, kRadius, 18.0f,
+                           6.0f, p.dark ? 0.60f : 0.26f);
+        if (auto bubble = BubbleGeometry(body_, kRadius, edge_, tip_, kTailHalf))
+        {
+            brush_->SetColor(p.menuBg);
+            target_->FillGeometry(bubble.Get(), brush_.Get());
+            brush_->SetColor(p.menuBorder);
+            target_->DrawGeometry(bubble.Get(), brush_.Get(), 1.0f / scale_);
+        }
     }
 
-    target_->SetTransform(D2D1::Matrix3x2F::Translation(body_.left, body_.top));
+    target_->SetTransform(D2D1::Matrix3x2F::Translation(body_.left, body_.top) * animMatrix);
     DrawField();
 
     const D2D1_RECT_F content = ContentRect();
     if (content.bottom > content.top
         && (mode_ == Mode::Start || !query_.empty()))
     {
-        if (mode_ == Mode::Search || scroll_ > 0.5f)
+        if (search || scroll_ > 0.5f)
         {
-            const float line = mode_ == Mode::Search ? kSearchBarH : content.top;
-            brush_->SetColor(p.menuSeparator);
+            const float line = search ? kSearchBarH : content.top;
+            brush_->SetColor(search
+                ? WithAlpha(p.menuText, dark_ ? 0.16f : 0.12f)
+                : p.menuSeparator);
             target_->FillRectangle(D2D1::RectF(0, line - 1.0f / scale_, bodyW_, line),
                                    brush_.Get());
         }
 
         target_->PushAxisAlignedClip(content, D2D1_ANTIALIAS_MODE_ALIASED);
         target_->SetTransform(D2D1::Matrix3x2F::Translation(
-            body_.left, body_.top + content.top - scroll_));
+            body_.left, body_.top + content.top - scroll_) * animMatrix);
         if (GridMode())
         {
             DrawGrid();
@@ -2203,7 +2479,7 @@ void Launcher::Render()
             DrawList();
         }
         target_->SetTransform(
-            D2D1::Matrix3x2F::Translation(body_.left, body_.top));
+            D2D1::Matrix3x2F::Translation(body_.left, body_.top) * animMatrix);
         target_->PopAxisAlignedClip();
     }
 
@@ -2222,6 +2498,7 @@ void Launcher::Render()
     }
 
     Present();
+    SyncBackdrop();
 }
 
 void Launcher::Present()
@@ -2260,7 +2537,7 @@ void Launcher::DrawField()
     }
 
     const wchar_t magnifier[2] = {0xE721, 0};
-    brush_->SetColor(p.secondaryText);
+    brush_->SetColor(big ? WithAlpha(p.menuText, 0.72f) : p.secondaryText);
     target_->DrawText(magnifier, 1, big ? bigGlyphFormat_.Get()
                                         : glyphFormat_.Get(),
                       glyph, brush_.Get());
@@ -2367,6 +2644,10 @@ void Launcher::DrawField()
 
 D2D1_RECT_F Launcher::SnapToPixels(const D2D1_RECT_F& rect) const
 {
+    if (mode_ == Mode::Search && std::abs(animScale_ - 1.0f) > 0.001f)
+    {
+        return rect;
+    }
     // Icons are pre-scaled to an exact pixel size; drawing them on whole
     // device pixels keeps them 1:1 instead of resampled (the jaggies).
     D2D1_MATRIX_3X2_F transform{};
@@ -2686,7 +2967,7 @@ void Launcher::DrawSearchIcon(int index, const D2D1_RECT_F& rect)
         if (entry.icon) DrawIcon(entry, rect);
         else
         {
-            brush_->SetColor(palette_->secondaryText);
+            brush_->SetColor(WithAlpha(palette_->menuText, 0.72f));
             target_->DrawText(L"\uECAA", 1, bigGlyphFormat_.Get(), rect, brush_.Get());
         }
         return;
@@ -2841,7 +3122,7 @@ void Launcher::DrawSearchList(float viewH)
             const float y = row.top - kSearchHeadingH;
             if (i != 0)
             {
-                brush_->SetColor(p.menuSeparator);
+                brush_->SetColor(WithAlpha(p.menuText, dark_ ? 0.14f : 0.10f));
                 target_->FillRectangle(D2D1::RectF(18, y + 3, bodyW_ - 18, y + 3 + hairline),
                                        brush_.Get());
             }
@@ -2898,7 +3179,9 @@ void Launcher::DrawList()
         const wchar_t* text = mode_ == Mode::Start ? T(L"没有找到应用")
             : searching_ || applications_.valid() ? T(L"正在搜索…")
             : indexing_ ? T(L"正在建立文件索引，结果会自动更新") : T(L"没有找到匹配项");
-        brush_->SetColor(p.secondaryText);
+        brush_->SetColor(mode_ == Mode::Search
+            ? WithAlpha(p.menuText, 0.72f)
+            : p.secondaryText);
         const float y = mode_ == Mode::Search ? 0.0f : 8.0f;
         target_->DrawText(text, static_cast<UINT32>(wcslen(text)),
                           itemFormat_.Get(),
@@ -3625,19 +3908,73 @@ LRESULT Launcher::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
         }
         else if (wParam == kFrameTimer)
         {
-            const float t = (std::min)(
-                1.0f, static_cast<float>(GetTickCount64() - shownAt_) / 120.0f);
-            const BYTE alpha = static_cast<BYTE>(std::lround(
-                (1.0f - (1.0f - t) * (1.0f - t)) * 255.0f));
-            const bool fading = alpha != alpha_;
-            alpha_ = alpha;
-            if (fading || iconsPending_)
+            if (animState_ == AnimState::Hiding)
             {
-                Render();
+                const ULONGLONG now = GetTickCount64();
+                const float t = (std::min)(
+                    1.0f, static_cast<float>(now - hidingAt_) / 110.0f);
+                const float ease = 1.0f - (1.0f - t) * (1.0f - t);
+                alpha_ = static_cast<BYTE>(std::lround(
+                    hideStartAlpha_ * (1.0f - ease)));
+                animScale_ = hideStartScale_ * (1.0f - 0.04f * ease);
+                animOffsetY_ = 4.0f * ease;
+                if (t >= 1.0f || alpha_ == 0)
+                {
+                    FinishHide();
+                }
+                else
+                {
+                    Render();
+                }
             }
-            if (alpha_ == 255 && !iconsPending_)
+            else if (mode_ == Mode::Search)
             {
-                KillTimer(hwnd_, kFrameTimer);
+                constexpr SpringParams kSearchPopSpring{4.8f, 0.58f, 0.0008f, 0.008f};
+                const ULONGLONG now = GetTickCount64();
+                const double dt = std::clamp(
+                    static_cast<double>(now - animTick_) / 1000.0, 0.001, 0.05);
+                animTick_ = now;
+                scaleSpring_.Update(dt, kSearchPopSpring);
+                animScale_ = scaleSpring_.value;
+                animOffsetY_ = (1.0f - animScale_) * 56.0f;
+
+                const float t = (std::min)(
+                    1.0f, static_cast<float>(now - shownAt_) / 110.0f);
+                const float inv = 1.0f - t;
+                const BYTE alpha = static_cast<BYTE>(std::lround(
+                    (1.0f - inv * inv * inv) * 255.0f));
+                const bool settled = alpha == 255
+                    && scaleSpring_.Settled(kSearchPopSpring);
+                alpha_ = alpha;
+                if (settled)
+                {
+                    animScale_ = 1.0f;
+                    animOffsetY_ = 0.0f;
+                    animState_ = AnimState::Open;
+                }
+                Render();
+                if (settled && !iconsPending_)
+                {
+                    KillTimer(hwnd_, kFrameTimer);
+                }
+            }
+            else
+            {
+                const float t = (std::min)(
+                    1.0f, static_cast<float>(GetTickCount64() - shownAt_) / 120.0f);
+                const BYTE alpha = static_cast<BYTE>(std::lround(
+                    (1.0f - (1.0f - t) * (1.0f - t)) * 255.0f));
+                const bool fading = alpha != alpha_;
+                alpha_ = alpha;
+                if (fading || iconsPending_)
+                {
+                    Render();
+                }
+                if (alpha_ == 255 && !iconsPending_)
+                {
+                    animState_ = AnimState::Open;
+                    KillTimer(hwnd_, kFrameTimer);
+                }
             }
         }
         return 0;
@@ -3930,13 +4267,29 @@ LRESULT Launcher::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
         }
         return 0;
 
+    case WM_WINDOWPOSCHANGED:
+        if (mode_ == Mode::Search)
+        {
+            const auto* pos = reinterpret_cast<const WINDOWPOS*>(lParam);
+            if (pos && (pos->flags & SWP_HIDEWINDOW))
+            {
+                backdrop_.Update(hwnd_, false, false, {}, 0);
+            }
+            else if (pos && ((pos->flags & SWP_SHOWWINDOW)
+                             || !(pos->flags & SWP_NOMOVE)
+                             || !(pos->flags & SWP_NOZORDER)))
+            {
+                backdrop_.Sync(hwnd_, false);
+            }
+        }
+        break;
+
     case WM_DWMCOMPOSITIONCHANGED:
     case WM_THEMECHANGED:
     case WM_SETTINGCHANGE:
         if (message == WM_SETTINGCHANGE && wParam == SPI_SETWORKAREA) break;
         backdrop_.Update(hwnd_, false, false, {}, 0);
-        dark_ = ui::SystemUsesDarkTheme();
-        palette_ = &ui::GetPalette(dark_);
+        RefreshTheme();
         Render();
         break;
 
