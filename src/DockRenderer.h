@@ -68,7 +68,8 @@ public:
                         float panelY,
                         float panelWidth,
                         float backgroundOpacity,
-                        float borderOpacity);
+                        float borderOpacity,
+                        bool liquidGlassRim = false);
 
     /// Custom panel background. Pass an empty alpha (a < 0) to fall back to
     /// the built-in white; otherwise the panel blends vertically from
@@ -127,7 +128,8 @@ public:
     /// icon in upright physical screen coordinates.
     void DrawAttentionBadge(const D2D1_RECT_F& iconLogicalRect,
                             float dpiScale,
-                            float presence);
+                            float presence,
+                            int unreadCount = 0);
 
     /// Draws clock faces upright on every dock edge.
     void DrawDigitalClock(const D2D1_RECT_F& iconLogicalRect, int hour, int minute,

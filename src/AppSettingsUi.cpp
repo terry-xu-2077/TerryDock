@@ -1,4 +1,5 @@
 #include "AppInternal.h"
+#include "GenieEffect.h"
 
 namespace ld
 {
@@ -85,7 +86,7 @@ void App::EnsureEmojiLibraryLoaded()
 
     for (const EmojiSeed& seed : seeds)
     {
-        ComPtr<IWICBitmap> bmp = icons_.RenderEmojiIcon(seed.glyph, 256);
+        ComPtr<IWICBitmap> bmp = icons_.RenderEmojiIcon(seed.glyph, 128);
         if (bmp)
         {
             LibraryIconEntry entry;
@@ -563,6 +564,16 @@ bool App::ShowIconLibraryPicker(HWND parentOwner,
         SetForegroundWindow(parentOwner);
     }
     form.Destroy();
+    if (!settingsWindowOpen_)
+    {
+        emojiLibrary_.clear();
+        emojiLibrary_.shrink_to_fit();
+        customIconLibrary_.clear();
+        customIconLibrary_.shrink_to_fit();
+        SetProcessWorkingSetSize(GetCurrentProcess(),
+                                 static_cast<SIZE_T>(-1),
+                                 static_cast<SIZE_T>(-1));
+    }
     return confirmed;
 }
 
@@ -747,6 +758,16 @@ bool App::ShowAlert(const std::wstring& title, const std::wstring& message,
 
     RunModal(form.Handle(), closed);
     form.Destroy();
+    if (!settingsWindowOpen_)
+    {
+        emojiLibrary_.clear();
+        emojiLibrary_.shrink_to_fit();
+        customIconLibrary_.clear();
+        customIconLibrary_.shrink_to_fit();
+        SetProcessWorkingSetSize(GetCurrentProcess(),
+                                 static_cast<SIZE_T>(-1),
+                                 static_cast<SIZE_T>(-1));
+    }
     return confirmed;
 }
 
@@ -771,6 +792,11 @@ void App::LoadSettingsModel(const DockSettings& s)
     m.hideIndicatorColor = ColorRefOf(s.hideIndicatorColor, RGB(255, 255, 255));
     m.hideIndicatorOpacity = Percent(s.hideIndicatorOpacity);
     m.notifyAttention = s.notifyAttention;
+    m.showUnreadBadges = s.showUnreadBadges;
+    m.multiWindowDots = s.multiWindowDots;
+    m.liquidGlassRim = s.liquidGlassRim;
+    m.showOverFullscreen = s.showOverFullscreen;
+    m.genieMinimize = s.genieMinimize;
     m.blockBottomTaskbar = s.blockBottomTaskbar;
     m.trayCornerHotzone = s.trayCornerHotzone;
     m.launchAtStartup = s.launchAtStartup;
@@ -862,6 +888,23 @@ void App::PreviewSettings()
     s.hideIndicatorColor = HexOf(m.hideIndicatorColor);
     s.hideIndicatorOpacity = static_cast<float>(m.hideIndicatorOpacity) / 100.0f;
     s.notifyAttention = m.notifyAttention;
+    s.showUnreadBadges = m.showUnreadBadges;
+    s.multiWindowDots = m.multiWindowDots;
+    s.liquidGlassRim = m.liquidGlassRim;
+    s.showOverFullscreen = m.showOverFullscreen;
+    s.genieMinimize = m.genieMinimize;
+    if (s.genieMinimize)
+    {
+        GenieEffect::SetSystemMinimizeAnimation(false);
+        GenieEffect::SetMinimizeInterceptHook(
+            true, window_.Handle(), DockWindow::kGenieMinimizeRequest);
+    }
+    else
+    {
+        GenieEffect::SetMinimizeInterceptHook(false, nullptr, 0);
+        GenieEffect::ClearCache();
+        GenieEffect::RestoreSystemMinimizeAnimation();
+    }
     s.blockBottomTaskbar = m.blockBottomTaskbar;
     s.trayCornerHotzone = m.trayCornerHotzone;
     s.launchAtStartup = m.launchAtStartup;
@@ -1200,6 +1243,16 @@ bool App::ShowSettings(int initialPage)
     }
     form.AddSwitch(UiText(L"消息提醒"), &m.notifyAttention,
                    UiText(L"有新消息时图标弹跳并显示未读红点"));
+    form.AddSwitch(UiText(L"未读数字角标"), &m.showUnreadBadges,
+                   UiText(L"自动识别窗口标题中的未读数并显示在图标右上角"));
+    form.AddSwitch(UiText(L"多窗口指示点"), &m.multiWindowDots,
+                   UiText(L"同一应用打开多个窗口时在图标下方显示多个圆点"));
+    form.AddSwitch(UiText(L"液态玻璃边缘高光"), &m.liquidGlassRim,
+                   UiText(L"为 Dock 面板叠加方向性高光与内发光折射边缘"));
+    form.AddSwitch(UiText(L"全屏应用上方呼出 Dock"), &m.showOverFullscreen,
+                   UiText(L"全屏播放或游戏时，鼠标在屏幕边缘短暂停留可临时呼出 Dock"));
+    form.AddSwitch(UiText(L"窗口最小化神奇效果"), &m.genieMinimize,
+                   UiText(L"最小化窗口时播放吸入对应 Dock 图标的 Genie 动画"));
     form.AddSwitch(UiText(L"隐藏系统任务栏"), &m.blockBottomTaskbar,
                    UiText(L"隐藏当前屏幕底部的 Windows 任务栏，退出后自动恢复"));
     form.AddSwitch(UiText(L"右下角呼出托盘"), &m.trayCornerHotzone,
@@ -1543,6 +1596,13 @@ bool App::ShowSettings(int initialPage)
 
     settingsWindowOpen_ = false;
     autoHideHidePending_ = false;
+    emojiLibrary_.clear();
+    emojiLibrary_.shrink_to_fit();
+    customIconLibrary_.clear();
+    customIconLibrary_.shrink_to_fit();
+    SetProcessWorkingSetSize(GetCurrentProcess(),
+                             static_cast<SIZE_T>(-1),
+                             static_cast<SIZE_T>(-1));
     WakeAnimation();
 
     settings_.form->Destroy();

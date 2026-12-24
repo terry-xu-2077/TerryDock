@@ -993,6 +993,10 @@ LRESULT DockWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
 
     switch (message)
     {
+    case kGenieMinimizeRequest:
+        if (host_) host_->OnGenieMinimizeRequested(reinterpret_cast<HWND>(wParam));
+        return 0;
+
     case kTrashChanged:
     {
         if (wParam == 0 && lParam == 0)
@@ -1062,6 +1066,7 @@ LRESULT DockWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
     case WM_LBUTTONDOWN:
     case WM_LBUTTONUP:
     case WM_RBUTTONUP:
+    case WM_MBUTTONUP:
     {
         const float x = static_cast<float>(GET_X_LPARAM(lParam));
         const float y = static_cast<float>(GET_Y_LPARAM(lParam));
@@ -1069,7 +1074,8 @@ LRESULT DockWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
         if (host_)
         {
             const bool down = (message == WM_LBUTTONDOWN);
-            const int button = (message == WM_RBUTTONUP) ? 1 : 0;
+            const int button = (message == WM_RBUTTONUP)
+                ? 1 : ((message == WM_MBUTTONUP) ? 2 : 0);
 
             host_->OnMouseButton(button, down, x, y);
         }

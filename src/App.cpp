@@ -1,4 +1,5 @@
 #include "AppInternal.h"
+#include "GenieEffect.h"
 
 namespace ld
 {
@@ -396,6 +397,17 @@ bool App::Initialize(HINSTANCE instance)
     window_.AddTrayIcon(MakeTrayIcon(GetSystemMetrics(SM_CXSMICON)), L"LightDock");
     trayService_.Initialize(instance_, icons_.Factory(), &icons_);
 
+    minimizeHook_ = SetWinEventHook(
+        EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZESTART,
+        nullptr, &App::MinimizeEventProc, 0, 0,
+        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    if (config_.settings.genieMinimize)
+    {
+        GenieEffect::SetSystemMinimizeAnimation(false);
+        GenieEffect::SetMinimizeInterceptHook(
+            true, window_.Handle(), DockWindow::kGenieMinimizeRequest);
+    }
+
     // Give Explorer time to clean up stale reservations from older updaters
     // before validating our AppBar against the actual desktop work area.
     initialAppBarRecoveryPending_ = !config_.settings.autoHide;
@@ -407,6 +419,14 @@ bool App::Initialize(HINSTANCE instance)
 
 void App::Shutdown()
 {
+    if (minimizeHook_)
+    {
+        UnhookWinEvent(minimizeHook_);
+        minimizeHook_ = nullptr;
+    }
+    GenieEffect::SetMinimizeInterceptHook(false, nullptr, 0);
+    GenieEffect::ClearCache();
+    GenieEffect::RestoreSystemMinimizeAnimation();
     trayService_.Shutdown();
     RestoreBottomTaskbar();
     EnsureTaskbarShowHook(false);
@@ -1620,11 +1640,31 @@ void App::LaunchApplication(size_t index, bool forceNewInstance)
         }
     }
 
+    auto pickWindowToActivate = [](const std::vector<DockWindowEntry>& windows) -> HWND
+    {
+        if (windows.empty())
+        {
+            return nullptr;
+        }
+        if (windows.size() > 1)
+        {
+            const HWND fg = GetForegroundWindow();
+            for (size_t i = 0; i < windows.size(); ++i)
+            {
+                if (windows[i].hwnd == fg || windows[i].active)
+                {
+                    return windows[(i + 1) % windows.size()].hwnd;
+                }
+            }
+        }
+        return windows.front().hwnd;
+    };
+
     if (item.kind == DockItemKind::RunningTransient)
     {
         if (!forceNewInstance
             && !item.windows.empty()
-            && AppLauncher::ActivateWindow(item.windows.front().hwnd))
+            && ActivateWindowWithGenie(item, pickWindowToActivate(item.windows)))
         {
             return;
         }
@@ -1673,7 +1713,7 @@ void App::LaunchApplication(size_t index, bool forceNewInstance)
     if (!forceNewInstance)
     {
         if (!item.windows.empty()
-            && AppLauncher::ActivateWindow(item.windows.front().hwnd))
+            && ActivateWindowWithGenie(item, pickWindowToActivate(item.windows)))
         {
             return;
         }
@@ -3477,8 +3517,11 @@ void App::Tick(double dt)
             }
         }
 
+        const bool showUnread =
+            config_.settings.showUnreadBadges && item->unreadCount > 0;
         const float badgeTarget =
-            (item->hasAttention && config_.settings.notifyAttention) ? 1.0f : 0.0f;
+            ((item->hasAttention && config_.settings.notifyAttention)
+             || showUnread) ? 1.0f : 0.0f;
         if (std::fabs(item->attentionBadgePresence - badgeTarget) > 0.005f)
         {
             const float speed =
@@ -3966,7 +4009,8 @@ void App::Render()
                              geometry_.panelY,
                              frame_.panelWidth,
                              config_.settings.backgroundOpacity,
-                             config_.settings.borderOpacity);
+                             config_.settings.borderOpacity,
+                             config_.settings.liquidGlassRim);
 
     for (size_t i = 1; i < items_.size(); ++i)
     {
@@ -4174,6 +4218,8 @@ void App::Render()
 
         if (item->IsDownloads())
         {
+            const float dlSize = size * 1.02f;
+            const float cy = bottom - size * 0.5f;
             if (config_.settings.downloadDisplay && item->collectionPreviewSources[0])
             {
                 item->EnsureCollectionBitmaps(renderer_.Target(), renderer_.Wic(), displaySize);
@@ -4187,18 +4233,18 @@ void App::Render()
                 }
                 if (count)
                 {
+                    const float half = dlSize * 0.5f;
                     renderer_.DrawDownloadStack(
                         images, count,
-                        D2D1::RectF(item->centerX - size * 0.5f, bottom - size,
-                                    item->centerX + size * 0.5f, bottom),
+                        D2D1::RectF(item->centerX - half, cy - half,
+                                    item->centerX + half, cy + half),
                         config_.settings.downloadStackPaper);
                     continue;
                 }
             }
             if (item->EnsureIconBitmap(renderer_.Target(), renderer_.Wic(), displaySize, 0.f, 1.f))
             {
-                const float half = size * 0.5f * (own.iconScale > 0.f ? own.iconScale : 1.f);
-                const float cy = bottom - size * 0.5f;
+                const float half = dlSize * 0.5f * (own.iconScale > 0.f ? own.iconScale : 1.f);
                 renderer_.DrawIcon(item->icon.Get(), D2D1::RectF(
                     item->centerX - half, cy - half, item->centerX + half, cy + half));
             }
@@ -4398,8 +4444,10 @@ void App::Render()
 
         if (item->attentionBadgePresence > 0.005f)
         {
+            const int unread = config_.settings.showUnreadBadges
+                ? item->unreadCount : 0;
             renderer_.DrawAttentionBadge(
-                plate, dockScale_, item->attentionBadgePresence);
+                plate, dockScale_, item->attentionBadgePresence, unread);
         }
     }
 
@@ -4694,8 +4742,19 @@ void App::Render()
                 ? item->baselineBottom - item->size
                     - metrics_.paddingY * 0.5f
                 : geometry_.indicatorCenterY;
-        renderer_.DrawIndicator(item->centerX - dot * 0.5f,
-                                indicatorY - dot * 0.5f, dot);
+        const size_t dotCount = (config_.settings.multiWindowDots
+                                 && item->windows.size() > 1)
+            ? (std::min)(item->windows.size(), size_t{3})
+            : size_t{1};
+        const float dotGap = dot * 1.65f;
+        const float totalSpan = static_cast<float>(dotCount - 1) * dotGap;
+        const float startX = item->centerX - totalSpan * 0.5f;
+        for (size_t d = 0; d < dotCount; ++d)
+        {
+            renderer_.DrawIndicator(
+                startX + static_cast<float>(d) * dotGap - dot * 0.5f,
+                indicatorY - dot * 0.5f, dot);
+        }
     }
 
     for (const auto& item : items_)
@@ -4809,6 +4868,81 @@ void App::CheckPointer()
         {
             UpdateDockWindowPosition();
         }
+    }
+
+    if (fullscreenActive_ && config_.settings.showOverFullscreen)
+    {
+        const auto now = std::chrono::steady_clock::now();
+        const float previousTarget = fullscreenVisibility_.target;
+        const RECT monitorRect = monitorIndex_ >= 0
+                && monitorIndex_ < static_cast<int>(monitors_.size())
+            ? monitors_[static_cast<size_t>(monitorIndex_)].rect
+            : RECT{0, 0, GetSystemMetrics(SM_CXSCREEN),
+                   GetSystemMetrics(SM_CYSCREEN)};
+        const LONG revealBand = (std::max)(4L, static_cast<LONG>(
+            std::lround(6.0f * dockScale_)));
+        bool atEdge = false;
+        switch (config_.settings.dockEdge)
+        {
+        case DockEdge::Top:
+            atEdge = cursor.x >= monitorRect.left && cursor.x <= monitorRect.right
+                && cursor.y >= monitorRect.top && cursor.y <= monitorRect.top + revealBand;
+            break;
+        case DockEdge::Left:
+            atEdge = cursor.y >= monitorRect.top && cursor.y <= monitorRect.bottom
+                && cursor.x >= monitorRect.left && cursor.x <= monitorRect.left + revealBand;
+            break;
+        case DockEdge::Right:
+            atEdge = cursor.y >= monitorRect.top && cursor.y <= monitorRect.bottom
+                && cursor.x <= monitorRect.right && cursor.x >= monitorRect.right - revealBand;
+            break;
+        case DockEdge::Bottom:
+        default:
+            atEdge = cursor.x >= monitorRect.left && cursor.x <= monitorRect.right
+                && cursor.y >= monitorRect.bottom - revealBand && cursor.y <= monitorRect.bottom;
+            break;
+        }
+
+        const bool keepOpen = inside || overWindowMenu || collectionMenuOpen_
+            || settingsWindowOpen_ || draggingIndex_ >= 0 || pressedIndex_ >= 0;
+        if (fullscreenVisibility_.target >= 0.5f)
+        {
+            if (!atEdge && !keepOpen)
+            {
+                SetFullscreenVisibilityTarget(0.0f);
+                fullscreenEdgeDwellActive_ = false;
+            }
+            else
+            {
+                window_.EnsureTopmost();
+            }
+        }
+        else if (atEdge)
+        {
+            if (!fullscreenEdgeDwellActive_)
+            {
+                fullscreenEdgeDwellActive_ = true;
+                fullscreenEdgeDwellStart_ = now;
+            }
+            else if ((now - fullscreenEdgeDwellStart_) >= std::chrono::milliseconds(350))
+            {
+                SetFullscreenVisibilityTarget(1.0f);
+                window_.EnsureTopmost();
+            }
+        }
+        else
+        {
+            fullscreenEdgeDwellActive_ = false;
+        }
+
+        if (fullscreenVisibility_.target != previousTarget)
+        {
+            WakeAnimation();
+        }
+    }
+    else
+    {
+        fullscreenEdgeDwellActive_ = false;
     }
 
     if (!fullscreenActive_)
@@ -5050,7 +5184,9 @@ void App::WakeAnimation()
 
 bool App::HitTest(float x, float y)
 {
-    if (modal_ || fullscreenActive_ || exitRequested_)
+    const bool fullscreenBlocked = fullscreenActive_
+        && !(config_.settings.showOverFullscreen && fullscreenVisibility_.value > 0.35f);
+    if (modal_ || fullscreenBlocked || exitRequested_)
     {
         return false;
     }
@@ -5334,7 +5470,7 @@ void App::OnPreviewWindowActivated(int row)
     needsRender_ = true;
     WakeAnimation();
 
-    AppLauncher::ActivateWindow(target);
+    ActivateWindowWithGenie(**item, target);
 }
 
 void App::OnPreviewWindowClosed(int row)
@@ -5523,9 +5659,20 @@ void App::OnMouseButton(int button, bool down, float x, float y)
 
         if (index >= 0 && index == pressed)
         {
-            LaunchApplication(static_cast<size_t>(index));
+            const bool shiftHeld = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            LaunchApplication(static_cast<size_t>(index), shiftHeld);
         }
 
+        return;
+    }
+
+    if (button == 2 && !down)
+    {
+        const int index = IndexAtPoint(x, y);
+        if (index >= 0)
+        {
+            LaunchApplication(static_cast<size_t>(index), true);
+        }
         return;
     }
 
@@ -5543,6 +5690,166 @@ void App::OnCaptureLost()
     }
 }
 
+void CALLBACK App::MinimizeEventProc(HWINEVENTHOOK,
+                                     DWORD event,
+                                     HWND hwnd,
+                                     LONG idObject,
+                                     LONG idChild,
+                                     DWORD,
+                                     DWORD)
+{
+    if (event == EVENT_SYSTEM_MINIMIZESTART
+        && idObject == OBJID_WINDOW && idChild == CHILDID_SELF
+        && activeApp_ && hwnd)
+    {
+        activeApp_->OnWindowMinimizeStart(hwnd);
+    }
+}
+
+RECT App::ScreenRectForItem(const DockItem* item) const
+{
+    const RECT monitorRect = monitorIndex_ >= 0
+            && monitorIndex_ < static_cast<int>(monitors_.size())
+        ? monitors_[static_cast<size_t>(monitorIndex_)].rect
+        : RECT{0, 0, GetSystemMetrics(SM_CXSCREEN),
+               GetSystemMetrics(SM_CYSCREEN)};
+
+    RECT iconScreen{};
+    if (item && item->size > 1.0f)
+    {
+        const float half = item->size * 0.5f;
+        const D2D1_RECT_F logicalIcon = D2D1::RectF(
+            item->centerX - half,
+            item->baselineBottom - item->size,
+            item->centerX + half,
+            item->baselineBottom);
+        const D2D1_RECT_F physicalIcon = dockTransform_.ToPhysical(logicalIcon);
+        const RECT dockBounds = window_.GetBounds();
+        iconScreen = RECT{
+            dockBounds.left + static_cast<LONG>(std::lround(physicalIcon.left)),
+            dockBounds.top + static_cast<LONG>(std::lround(physicalIcon.top)),
+            dockBounds.left + static_cast<LONG>(std::lround(physicalIcon.right)),
+            dockBounds.top + static_cast<LONG>(std::lround(physicalIcon.bottom)),
+        };
+    }
+    else
+    {
+        const LONG cx = (monitorRect.left + monitorRect.right) / 2;
+        const LONG cy = (monitorRect.top + monitorRect.bottom) / 2;
+        const LONG half = static_cast<LONG>(std::lround(metrics_.iconSize * 0.5f));
+        switch (config_.settings.dockEdge)
+        {
+        case DockEdge::Top:
+            iconScreen = RECT{cx - half, monitorRect.top, cx + half, monitorRect.top + half * 2};
+            break;
+        case DockEdge::Left:
+            iconScreen = RECT{monitorRect.left, cy - half, monitorRect.left + half * 2, cy + half};
+            break;
+        case DockEdge::Right:
+            iconScreen = RECT{monitorRect.right - half * 2, cy - half, monitorRect.right, cy + half};
+            break;
+        case DockEdge::Bottom:
+        default:
+            iconScreen = RECT{cx - half, monitorRect.bottom - half * 2, cx + half, monitorRect.bottom};
+            break;
+        }
+    }
+
+    const LONG w = (std::max)(24L, iconScreen.right - iconScreen.left);
+    const LONG h = (std::max)(24L, iconScreen.bottom - iconScreen.top);
+    switch (config_.settings.dockEdge)
+    {
+    case DockEdge::Top:
+        if (iconScreen.top < monitorRect.top)
+        {
+            iconScreen.top = monitorRect.top;
+            iconScreen.bottom = iconScreen.top + h;
+        }
+        break;
+    case DockEdge::Left:
+        if (iconScreen.left < monitorRect.left)
+        {
+            iconScreen.left = monitorRect.left;
+            iconScreen.right = iconScreen.left + w;
+        }
+        break;
+    case DockEdge::Right:
+        if (iconScreen.right > monitorRect.right)
+        {
+            iconScreen.right = monitorRect.right;
+            iconScreen.left = iconScreen.right - w;
+        }
+        break;
+    case DockEdge::Bottom:
+    default:
+        if (iconScreen.bottom > monitorRect.bottom)
+        {
+            iconScreen.bottom = monitorRect.bottom;
+            iconScreen.top = iconScreen.bottom - h;
+        }
+        break;
+    }
+    return iconScreen;
+}
+
+bool App::ActivateWindowWithGenie(const DockItem& item, HWND target)
+{
+    if (!target || !IsWindow(target))
+    {
+        return false;
+    }
+
+    if (config_.settings.genieMinimize && IsIconic(target))
+    {
+        const RECT iconScreen = ScreenRectForItem(&item);
+        if (GenieEffect::PlayRestore(
+                instance_, target, iconScreen, config_.settings.dockEdge,
+                [target]()
+                {
+                    AppLauncher::ActivateWindow(target);
+                }))
+        {
+            return true;
+        }
+    }
+
+    return AppLauncher::ActivateWindow(target);
+}
+
+void App::OnGenieMinimizeRequested(HWND target)
+{
+    if (!config_.settings.genieMinimize || exitRequested_ || !target
+        || target == window_.Handle())
+    {
+        if (target && IsWindow(target))
+        {
+            ShowWindowAsync(target, SW_MINIMIZE);
+        }
+        return;
+    }
+
+    const RECT iconScreen = ScreenRectForItem(FindItemForWindow(target));
+    GenieEffect::PlayMinimize(instance_, target, iconScreen,
+                              config_.settings.dockEdge, true);
+}
+
+void App::OnWindowMinimizeStart(HWND hwnd)
+{
+    if (!config_.settings.genieMinimize || exitRequested_ || !hwnd
+        || hwnd == window_.Handle())
+    {
+        return;
+    }
+    if (GenieEffect::WasRecentlyIntercepted(hwnd))
+    {
+        return;
+    }
+
+    const RECT iconScreen = ScreenRectForItem(FindItemForWindow(hwnd));
+    GenieEffect::PlayMinimize(instance_, hwnd, iconScreen,
+                              config_.settings.dockEdge, false);
+}
+
 int App::CollectionTargetAt(float x, float y)
 {
     if (draggingIndex_ < 0 || draggingIndex_ >= static_cast<int>(items_.size())
@@ -5555,18 +5862,33 @@ int App::CollectionTargetAt(float x, float y)
     {
         return -1;
     }
+    const bool externalHasAppLaunchableFiles = externalDragActive_
+        && !externalDragPaths_.empty()
+        && std::none_of(externalDragPaths_.begin(), externalDragPaths_.end(),
+                        [](const std::wstring& p)
+                        {
+                            const std::wstring ext = GetFileExtension(p);
+                            return EqualsIgnoreCase(ext, L".exe")
+                                || EqualsIgnoreCase(ext, L".lnk")
+                                || EqualsIgnoreCase(ext, L".url");
+                        });
     for (int i = 0; i < static_cast<int>(items_.size()); ++i)
     {
         const auto& tile = *items_[i];
         const bool create = !externalDragActive_ && tile.kind == DockItemKind::Pinned;
         const bool append = tile.kind == DockItemKind::Collection && !tile.collectionIsFolder;
-        if (i == draggingIndex_ || (!create && !append))
+        const bool trash = externalDragActive_ && tile.kind == DockItemKind::TrashWidget;
+        const bool openWithApp = externalHasAppLaunchableFiles
+            && (tile.kind == DockItemKind::Pinned
+                || tile.kind == DockItemKind::RunningTransient);
+        if (i == draggingIndex_ || (!create && !append && !trash && !openWithApp))
         {
             continue;
         }
         // Keep the edges free for reordering. Work in logical coordinates on all edges.
         const float centerY = tile.baselineBottom + tile.bounceOffset - tile.size * 0.5f;
-        if (std::fabs(x - tile.centerX) <= tile.size * (create ? 0.30f : 0.38f)
+        const float hitRatio = (create || openWithApp) ? 0.30f : 0.38f;
+        if (std::fabs(x - tile.centerX) <= tile.size * hitRatio
             && (externalDragActive_ || std::fabs(y - centerY) <= tile.size * 0.45f))
         {
             return i;
@@ -6031,16 +6353,20 @@ void App::FinishExternalDrag(bool commit, float x, float y)
     // reset the index, leave the preview stuck in the Dock and eventually
     // save it to config.json as a real pin.
     int insertion = dragTargetIndex_;
-    std::wstring targetCollectionId;
+    std::wstring targetDropItemId;
+    DockItemKind targetDropKind = DockItemKind::Pinned;
     if (dragCollectionTargetIndex_ >= 0
         && dragCollectionTargetIndex_ < static_cast<int>(items_.size()))
     {
         const DockItem& candidate =
             *items_[static_cast<size_t>(dragCollectionTargetIndex_)];
-        if (candidate.kind == DockItemKind::Collection
-            && !candidate.collectionIsFolder)
+        if ((candidate.kind == DockItemKind::Collection && !candidate.collectionIsFolder)
+            || candidate.kind == DockItemKind::TrashWidget
+            || candidate.kind == DockItemKind::Pinned
+            || candidate.kind == DockItemKind::RunningTransient)
         {
-            targetCollectionId = candidate.id;
+            targetDropItemId = candidate.id;
+            targetDropKind = candidate.kind;
         }
     }
     dragCollectionTargetIndex_ = -1;
@@ -6064,17 +6390,85 @@ void App::FinishExternalDrag(bool commit, float x, float y)
 
     if (commit && !externalDragPaths_.empty())
     {
-        const int targetCollectionIndex = targetCollectionId.empty()
-            ? -1 : FindItemIndex(items_, targetCollectionId.c_str());
-        if (targetCollectionIndex >= 0)
+        const int targetDropIndex = targetDropItemId.empty()
+            ? -1 : FindItemIndex(items_, targetDropItemId.c_str());
+        if (targetDropIndex >= 0)
         {
-            AddPathsToCollection(
-                static_cast<size_t>(targetCollectionIndex),
-                externalDragPaths_);
-            externalDragPaths_.clear();
-            RebuildItemPointers();
-            WakeAnimation();
-            return;
+            if (targetDropKind == DockItemKind::Collection)
+            {
+                AddPathsToCollection(
+                    static_cast<size_t>(targetDropIndex),
+                    externalDragPaths_);
+                externalDragPaths_.clear();
+                RebuildItemPointers();
+                WakeAnimation();
+                return;
+            }
+            if (targetDropKind == DockItemKind::TrashWidget)
+            {
+                std::vector<std::wstring> toRecycle = std::move(externalDragPaths_);
+                externalDragPaths_.clear();
+                items_[static_cast<size_t>(targetDropIndex)]->bounceSpring.AddImpulse(-8.0f * dockScale_);
+                QueueShellQuery<int>([toRecycle = std::move(toRecycle)]()
+                {
+                    std::wstring doubleNull;
+                    for (const std::wstring& p : toRecycle)
+                    {
+                        if (!p.empty())
+                        {
+                            doubleNull.append(p);
+                            doubleNull.push_back(L'\0');
+                        }
+                    }
+                    doubleNull.push_back(L'\0');
+                    SHFILEOPSTRUCTW op{};
+                    op.wFunc = FO_DELETE;
+                    op.pFrom = doubleNull.c_str();
+                    op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT;
+                    SHFileOperationW(&op);
+                    return 0;
+                });
+                WakeAnimation();
+                return;
+            }
+            if (targetDropKind == DockItemKind::Pinned
+                || targetDropKind == DockItemKind::RunningTransient)
+            {
+                DockItem& appItem = *items_[static_cast<size_t>(targetDropIndex)];
+                std::wstring quotedArgs;
+                for (const std::wstring& p : externalDragPaths_)
+                {
+                    if (!quotedArgs.empty()) quotedArgs.push_back(L' ');
+                    quotedArgs.push_back(L'"');
+                    quotedArgs.append(p);
+                    quotedArgs.push_back(L'"');
+                }
+                const std::wstring appPath = !appItem.resolvedPath.empty()
+                    ? appItem.resolvedPath : appItem.targetPath;
+                const std::wstring appId = !appItem.appUserModelId.empty()
+                    ? appItem.appUserModelId : appItem.runtimeAppUserModelId;
+                const std::wstring baseArgs = appItem.arguments;
+                const std::wstring finalArgs = baseArgs.empty()
+                    ? quotedArgs : (baseArgs + L" " + quotedArgs);
+                appItem.bounceSpring.AddImpulse(-10.0f * dockScale_);
+                QueueShellQuery<int>([appPath, appId, finalArgs]()
+                {
+                    if (!appId.empty()
+                        && (AppLauncher::IsPackagedApplicationPath(appPath)
+                            || AppLauncher::IsApplicationFrameHostPath(appPath)))
+                    {
+                        AppLauncher::LaunchPackagedApp(appId, finalArgs);
+                    }
+                    else if (!appPath.empty())
+                    {
+                        AppLauncher::Launch(appPath, finalArgs);
+                    }
+                    return 0;
+                });
+                externalDragPaths_.clear();
+                WakeAnimation();
+                return;
+            }
         }
 
         insertion = std::clamp(insertion, 0, originalCount);

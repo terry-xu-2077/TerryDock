@@ -33,6 +33,8 @@ struct Listing
 
     void Prepare()
     {
+        names.shrink_to_fit();
+        modified.shrink_to_fit();
         // Most asset names are already lowercase or entirely Chinese.
         if (std::none_of(names.begin(), names.end(), [](char c) {
                 return c >= 'A' && c <= 'Z';
@@ -42,6 +44,7 @@ struct Listing
         {
             if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
         }
+        keys.shrink_to_fit();
     }
 };
 

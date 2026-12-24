@@ -1,4 +1,5 @@
 #include "AppInternal.h"
+#include "GenieEffect.h"
 
 namespace ld
 {
@@ -8,6 +9,14 @@ void App::PollProcesses()
     RefreshClock();
     RefreshTrash();
     RefreshDownloadStack();
+    if (config_.settings.genieMinimize && !exitRequested_)
+    {
+        HWND fg = GetForegroundWindow();
+        if (fg && fg != window_.Handle())
+        {
+            GenieEffect::CaptureWindow(fg);
+        }
+    }
     for (auto& item : items_)
     {
         if (item->kind == DockItemKind::Collection && item->collectionIsFolder)
@@ -748,6 +757,97 @@ void App::RefreshRunningApplications(const std::vector<RunningWindowInfo>& windo
         items_.push_back(std::move(item));
     }
 
+    auto parseUnreadCount = [](const std::wstring& title) -> int
+    {
+        if (title.empty())
+        {
+            return 0;
+        }
+        auto extractBracketed = [](const std::wstring& s, size_t openPos,
+                                   wchar_t closeCh) -> int
+        {
+            size_t pos = openPos + 1;
+            int val = 0;
+            bool hasDigit = false;
+            while (pos < s.size() && s[pos] >= L'0' && s[pos] <= L'9')
+            {
+                val = (std::min)(999, val * 10 + (s[pos] - L'0'));
+                hasDigit = true;
+                ++pos;
+            }
+            if (!hasDigit)
+            {
+                return 0;
+            }
+            if (pos < s.size() && s[pos] == L'+')
+            {
+                ++pos;
+            }
+            if (pos < s.size() && s[pos] == closeCh)
+            {
+                return val;
+            }
+            return 0;
+        };
+
+        // Leading "(3) ..." or "[5] ..." (Chrome, Gmail, Slack, Discord, Teams).
+        size_t first = 0;
+        while (first < title.size() && title[first] == L' ')
+        {
+            ++first;
+        }
+        if (first < title.size())
+        {
+            if (title[first] == L'(')
+            {
+                const int n = extractBracketed(title, first, L')');
+                if (n > 0) return n;
+            }
+            else if (title[first] == L'[')
+            {
+                const int n = extractBracketed(title, first, L']');
+                if (n > 0) return n;
+            }
+        }
+
+        // Trailing "... (3)" or "...（5）" (WeChat, DingTalk, QQ, etc.).
+        size_t end = title.size();
+        while (end > 0 && title[end - 1] == L' ')
+        {
+            --end;
+        }
+        if (end >= 3)
+        {
+            const wchar_t last = title[end - 1];
+            const wchar_t openCh = last == L')' ? L'('
+                : (last == L'\uFF09' ? L'\uFF08' : L'\0');
+            if (openCh != L'\0')
+            {
+                const size_t openPos = title.rfind(openCh, end - 2);
+                if (openPos != std::wstring::npos && end - openPos <= 7)
+                {
+                    const int n = extractBracketed(title, openPos, last);
+                    if (n > 0) return n;
+                }
+            }
+        }
+        return 0;
+    };
+
+    for (auto& item : items_)
+    {
+        int unread = 0;
+        for (const DockWindowEntry& w : item->windows)
+        {
+            unread = (std::max)(unread, parseUnreadCount(w.title));
+        }
+        if (item->unreadCount != unread)
+        {
+            item->unreadCount = unread;
+            contentChanged = true;
+        }
+    }
+
     RebuildItemPointers();
     if (restoredPinnedIdentity)
     {
@@ -1002,10 +1102,13 @@ void App::OnWindowFlashed(HWND hwnd)
         }
     }
 
-    needsRender_ = true;
-    WakeAnimation();
+    if (!wasAttention || shouldBounce)
+    {
+        needsRender_ = true;
+        WakeAnimation();
+    }
 
-    if (config_.settings.blockBottomTaskbar)
+    if (config_.settings.blockBottomTaskbar && (!wasAttention || shouldBounce))
     {
         UpdateBottomTaskbarBlocking();
     }
@@ -1016,6 +1119,12 @@ void App::OnWindowActivated(HWND hwnd)
     if (!hwnd)
     {
         return;
+    }
+
+    if (config_.settings.genieMinimize && !exitRequested_
+        && hwnd != window_.Handle())
+    {
+        GenieEffect::CaptureWindow(hwnd);
     }
 
     if (DockItem* item = FindItemForWindow(hwnd))

@@ -160,6 +160,7 @@ struct DockItem
     bool launching = false;
     bool hasAttention = false;
     bool attentionBounceActive = false;
+    int unreadCount = 0;
 
     /// Seconds since the launch was requested.
     double launchElapsed = 0.0;

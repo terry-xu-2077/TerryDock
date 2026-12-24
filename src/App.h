@@ -40,6 +40,16 @@ public:
     void OnMouseMove(float x, float y) override;
     void OnMouseButton(int button, bool down, float x, float y) override;
     void OnCaptureLost() override;
+    static void CALLBACK MinimizeEventProc(HWINEVENTHOOK hook,
+                                           DWORD event,
+                                           HWND hwnd,
+                                           LONG idObject,
+                                           LONG idChild,
+                                           DWORD eventThread,
+                                           DWORD eventTime);
+    void OnWindowMinimizeStart(HWND hwnd);
+    RECT ScreenRectForItem(const DockItem* item) const;
+    bool ActivateWindowWithGenie(const DockItem& item, HWND target);
     void OnDpiChanged(int dpi) override;
     void OnDisplayConfigurationChanged() override;
     void OnAppBarChanged() override;
@@ -56,6 +66,7 @@ public:
     void OnAnimationTimer() override;
     void OnDestroy() override;
     void OnTrashChanged() override;
+    void OnGenieMinimizeRequested(HWND target) override;
     void OnCloseRequested() override;
 
     // --- WindowPreview::Host -----------------------------------------------
@@ -427,6 +438,11 @@ private:
         COLORREF hideIndicatorColor = RGB(255, 255, 255);
         int hideIndicatorOpacity = 45;
         bool notifyAttention = true;
+        bool showUnreadBadges = true;
+        bool multiWindowDots = false;
+        bool liquidGlassRim = true;
+        bool showOverFullscreen = false;
+        bool genieMinimize = true;
         bool blockBottomTaskbar = false;
         bool trayCornerHotzone = true;
         bool launchAtStartup = true;
@@ -604,7 +620,10 @@ private:
     double hideAnimationElapsed_ = 0.0;
     bool hideAnimationActive_ = false;
     Spring hideIndicatorVisibility_;
+    HWINEVENTHOOK minimizeHook_ = nullptr;
     bool fullscreenActive_ = false;
+    bool fullscreenEdgeDwellActive_ = false;
+    std::chrono::steady_clock::time_point fullscreenEdgeDwellStart_{};
     int fullscreenCandidateChecks_ = 0;
     std::chrono::steady_clock::time_point hideDeadline_{};
     std::chrono::steady_clock::time_point attentionPeekUntil_{};

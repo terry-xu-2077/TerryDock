@@ -138,6 +138,26 @@ DockConfig Config::Load()
     {
         config.settings.notifyAttention = v->AsBool(config.settings.notifyAttention);
     }
+    if (const json::Value* v = root.Find("showUnreadBadges"))
+    {
+        config.settings.showUnreadBadges = v->AsBool(config.settings.showUnreadBadges);
+    }
+    if (const json::Value* v = root.Find("multiWindowDots"))
+    {
+        config.settings.multiWindowDots = v->AsBool(config.settings.multiWindowDots);
+    }
+    if (const json::Value* v = root.Find("liquidGlassRim"))
+    {
+        config.settings.liquidGlassRim = v->AsBool(config.settings.liquidGlassRim);
+    }
+    if (const json::Value* v = root.Find("showOverFullscreen"))
+    {
+        config.settings.showOverFullscreen = v->AsBool(config.settings.showOverFullscreen);
+    }
+    if (const json::Value* v = root.Find("genieMinimize"))
+    {
+        config.settings.genieMinimize = v->AsBool(config.settings.genieMinimize);
+    }
 
     if (const json::Value* v = root.Find("blockBottomTaskbar"))
     {
@@ -804,6 +824,16 @@ bool Config::Save(const DockConfig& config)
              json::Value(static_cast<double>(config.settings.hideIndicatorOpacity)));
     root.Set("notifyAttention",
              json::Value(config.settings.notifyAttention));
+    root.Set("showUnreadBadges",
+             json::Value(config.settings.showUnreadBadges));
+    root.Set("multiWindowDots",
+             json::Value(config.settings.multiWindowDots));
+    root.Set("liquidGlassRim",
+             json::Value(config.settings.liquidGlassRim));
+    root.Set("showOverFullscreen",
+             json::Value(config.settings.showOverFullscreen));
+    root.Set("genieMinimize",
+             json::Value(config.settings.genieMinimize));
     root.Set("blockBottomTaskbar",
              json::Value(config.settings.blockBottomTaskbar));
     root.Set("trayCornerHotzone",

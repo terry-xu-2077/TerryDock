@@ -225,6 +225,11 @@ struct DockSettings
     std::wstring hideIndicatorColor = L"#FFFFFF";
     float hideIndicatorOpacity = 0.45f;
     bool notifyAttention = true;
+    bool showUnreadBadges = true;
+    bool multiWindowDots = false;
+    bool liquidGlassRim = true;
+    bool showOverFullscreen = false;
+    bool genieMinimize = true;
     bool blockBottomTaskbar = true;
     bool trayCornerHotzone = true;
     bool launchAtStartup = true;

@@ -1065,6 +1065,29 @@ void Launcher::FinishHide()
     labels_.clear();
     files_.clear();
     query_.clear();
+
+    // Release the off-screen DIB surface, D2D render target and cached GPU
+    // bitmaps while hidden so idle memory stays low. EnsureSurface() recreates
+    // them lazily on the next Show().
+    bitmaps_.clear();
+    brush_.Reset();
+    target_.Reset();
+    if (surfaceDc_)
+    {
+        SelectObject(surfaceDc_, surfaceOld_);
+        DeleteDC(surfaceDc_);
+        surfaceDc_ = nullptr;
+        surfaceOld_ = nullptr;
+    }
+    if (surfaceBitmap_)
+    {
+        DeleteObject(surfaceBitmap_);
+        surfaceBitmap_ = nullptr;
+    }
+    surfaceSize_ = {};
+    SetProcessWorkingSetSize(GetCurrentProcess(),
+                             static_cast<SIZE_T>(-1),
+                             static_cast<SIZE_T>(-1));
 }
 
 void Launcher::SyncBackdrop()

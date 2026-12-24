@@ -668,7 +668,8 @@ void DockRenderer::DrawBackground(float panelX,
                                   float panelY,
                                   float panelWidth,
                                   float backgroundOpacity,
-                                  float borderOpacity)
+                                  float borderOpacity,
+                                  bool liquidGlassRim)
 {
     lastBackgroundOpacity_ = ClampF(backgroundOpacity, 0.0f, 1.0f);
     if (!rt_ || !backgroundBrush_)
@@ -696,7 +697,77 @@ void DockRenderer::DrawBackground(float panelX,
         rt_->FillRoundedRectangle(panel, backgroundBrush_.Get());
     }
 
-    if (edgeBrush_)
+    if (liquidGlassRim && borderOpacity > 0.005f)
+    {
+        // macOS 26 Liquid Glass directional specular highlight & subtle inner
+        // refraction sheen (pure D2D linear gradient, zero screen-capture cost).
+        const float rimStrength = ClampF(borderOpacity, 0.0f, 1.0f);
+        const D2D1_GRADIENT_STOP sheenStops[] =
+        {
+            {0.00f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.22f * rimStrength)},
+            {0.18f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.04f * rimStrength)},
+            {0.82f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.00f)},
+            {1.00f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.10f * rimStrength)},
+        };
+        ComPtr<ID2D1GradientStopCollection> sheenColl;
+        ComPtr<ID2D1LinearGradientBrush> sheenBrush;
+        if (SUCCEEDED(rt_->CreateGradientStopCollection(
+                sheenStops, ARRAYSIZE(sheenStops),
+                D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP,
+                sheenColl.AddressOf()))
+            && SUCCEEDED(rt_->CreateLinearGradientBrush(
+                D2D1::LinearGradientBrushProperties(
+                    D2D1::Point2F(rect.left, rect.top),
+                    D2D1::Point2F(rect.left, rect.bottom)),
+                sheenColl.Get(), sheenBrush.AddressOf())))
+        {
+            rt_->FillRoundedRectangle(panel, sheenBrush.Get());
+        }
+
+        const D2D1_GRADIENT_STOP rimStops[] =
+        {
+            {0.00f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.92f * rimStrength)},
+            {0.35f, D2D1::ColorF(0.95f, 0.97f, 1.0f, 0.36f * rimStrength)},
+            {0.70f, D2D1::ColorF(0.90f, 0.94f, 1.0f, 0.24f * rimStrength)},
+            {1.00f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.68f * rimStrength)},
+        };
+        ComPtr<ID2D1GradientStopCollection> rimColl;
+        ComPtr<ID2D1LinearGradientBrush> rimGrad;
+        if (SUCCEEDED(rt_->CreateGradientStopCollection(
+                rimStops, ARRAYSIZE(rimStops),
+                D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP,
+                rimColl.AddressOf()))
+            && SUCCEEDED(rt_->CreateLinearGradientBrush(
+                D2D1::LinearGradientBrushProperties(
+                    D2D1::Point2F(rect.left, rect.top),
+                    D2D1::Point2F(rect.left, rect.bottom)),
+                rimColl.Get(), rimGrad.AddressOf())))
+        {
+            constexpr float outerW = 1.35f;
+            const float inset = outerW * 0.5f;
+            const D2D1_RECT_F stroke = D2D1::RectF(
+                rect.left + inset, rect.top + inset,
+                rect.right - inset, rect.bottom - inset);
+            rt_->DrawRoundedRectangle(
+                D2D1::RoundedRect(stroke,
+                                  (std::max)(cornerRadius_ - inset, 0.0f),
+                                  (std::max)(cornerRadius_ - inset, 0.0f)),
+                rimGrad.Get(), outerW);
+
+            // Subtle second inner luminous hairline for glass thickness.
+            const float innerInset = 1.8f;
+            const D2D1_RECT_F innerStroke = D2D1::RectF(
+                rect.left + innerInset, rect.top + innerInset,
+                rect.right - innerInset, rect.bottom - innerInset);
+            rimGrad->SetOpacity(0.32f);
+            rt_->DrawRoundedRectangle(
+                D2D1::RoundedRect(innerStroke,
+                                  (std::max)(cornerRadius_ - innerInset, 0.0f),
+                                  (std::max)(cornerRadius_ - innerInset, 0.0f)),
+                rimGrad.Get(), 0.9f);
+        }
+    }
+    else if (edgeBrush_)
     {
         // One physical pixel on the 96-DPI offscreen render target.
         // Insets keep the entire outline inside the filled panel.
@@ -1120,7 +1191,8 @@ void DockRenderer::DrawIcon(ID2D1Bitmap* bitmap, const D2D1_RECT_F& destination)
 
 void DockRenderer::DrawAttentionBadge(const D2D1_RECT_F& iconLogicalRect,
                                       float dpiScale,
-                                      float presence)
+                                      float presence,
+                                      int unreadCount)
 {
     if (!rt_ || !badgeBrush_ || presence <= 0.005f)
     {
@@ -1135,10 +1207,67 @@ void DockRenderer::DrawAttentionBadge(const D2D1_RECT_F& iconLogicalRect,
     rt_->SetTransform(D2D1::Matrix3x2F::Identity());
 
     const float iconW = (std::max)(0.0f, physical.right - physical.left);
+    const float ring = 1.35f * dpiScale;
+
+    if (unreadCount > 0 && dwrite_)
+    {
+        const std::wstring text = unreadCount > 99
+            ? L"99+" : std::to_wstring(unreadCount);
+        const float animScale = 0.55f + 0.45f * presence;
+        const float pillH = ClampF(iconW * 0.34f, 14.0f * dpiScale, 22.0f * dpiScale) * animScale;
+        const float fontSize = pillH * 0.64f;
+        const float extraW = text.size() > 1
+            ? static_cast<float>(text.size() - 1) * fontSize * 0.58f : 0.0f;
+        const float pillW = (std::max)(pillH, pillH + extraW);
+        const float radius = pillH * 0.5f;
+        const float cx = physical.right - pillH * 0.30f;
+        const float cy = physical.top + pillH * 0.30f;
+
+        const D2D1_RECT_F pill = D2D1::RectF(
+            cx - pillW * 0.5f, cy - pillH * 0.5f,
+            cx + pillW * 0.5f, cy + pillH * 0.5f);
+        const D2D1_RECT_F shadowPill = D2D1::RectF(
+            pill.left - ring, pill.top - ring + 1.1f * dpiScale,
+            pill.right + ring, pill.bottom + ring + 1.1f * dpiScale);
+        const D2D1_RECT_F ringPill = D2D1::RectF(
+            pill.left - ring, pill.top - ring,
+            pill.right + ring, pill.bottom + ring);
+
+        badgeBrush_->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.24f * presence));
+        rt_->FillRoundedRectangle(
+            D2D1::RoundedRect(shadowPill, radius + ring, radius + ring),
+            badgeBrush_.Get());
+
+        badgeBrush_->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.94f * presence));
+        rt_->FillRoundedRectangle(
+            D2D1::RoundedRect(ringPill, radius + ring, radius + ring),
+            badgeBrush_.Get());
+
+        badgeBrush_->SetColor(D2D1::ColorF(1.0f, 0.231f, 0.188f, presence));
+        rt_->FillRoundedRectangle(
+            D2D1::RoundedRect(pill, radius, radius),
+            badgeBrush_.Get());
+
+        ComPtr<IDWriteTextFormat> fmt;
+        if (SUCCEEDED(dwrite_->CreateTextFormat(
+                L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_BOLD,
+                DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                fontSize, L"", fmt.AddressOf())))
+        {
+            fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            badgeBrush_->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, presence));
+            rt_->DrawText(text.c_str(), static_cast<UINT32>(text.size()),
+                          fmt.Get(), pill, badgeBrush_.Get());
+        }
+
+        rt_->SetTransform(previous);
+        return;
+    }
+
     const float baseRadius = ClampF(
         iconW * 0.135f, 4.2f * dpiScale, 9.0f * dpiScale);
     const float r = baseRadius * (0.45f + 0.55f * presence);
-    const float ring = 1.35f * dpiScale;
     const float cx = physical.right - baseRadius * 0.45f;
     const float cy = physical.top + baseRadius * 0.45f;
 

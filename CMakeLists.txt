@@ -67,6 +67,7 @@ set(LIGHTDOCK_SOURCES
     src/ColorPicker.cpp
     src/Launcher.cpp
     src/FileSearch.cpp
+    src/GenieEffect.cpp
     src/SearchOptions.cpp
     src/SearchOptions.h
     "${CMAKE_CURRENT_BINARY_DIR}/app.generated.rc"
@@ -96,6 +97,7 @@ set(LIGHTDOCK_HEADERS
     src/ColorPicker.h
     src/Launcher.h
     src/FileSearch.h
+    src/GenieEffect.h
 )
 
 add_executable(LightDock WIN32 ${LIGHTDOCK_SOURCES} ${LIGHTDOCK_HEADERS})
