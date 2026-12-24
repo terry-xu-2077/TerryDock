@@ -32,6 +32,7 @@ public:
 
         virtual void OnMouseMove(float x, float y) = 0;
         virtual void OnMouseButton(int button, bool down, float x, float y) = 0;
+        virtual void OnCaptureLost() {}
         virtual void OnDpiChanged(int dpi) = 0;
         virtual void OnDisplayConfigurationChanged() = 0;
         virtual void OnAppBarChanged() = 0;

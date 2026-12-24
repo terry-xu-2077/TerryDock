@@ -171,6 +171,10 @@ struct MenuOptions
     UINT reorderIdMax = 0;
     std::function<void(UINT fromId, UINT toId)> onReorder;
 
+    /// Optional drag-out support: when a draggable item is pulled outside the
+    /// menu window, invokes this callback and dismisses the menu.
+    std::function<void(UINT itemId, POINT screenPos)> onDragOut;
+
     /// Optional right-click context menu handler for a command ID range.
     /// Return true to dismiss the menu after handling, false to keep it open.
     UINT contextIdMin = 0;
@@ -213,6 +217,7 @@ public:
         Disclosure,
         ItemList,
         IconGrid,
+        DropZone,
         Info,
         Header,
         Paragraph,
@@ -366,6 +371,9 @@ public:
                          std::function<std::vector<GridIcon>()> provider,
                          std::function<void(size_t)> onSelect = {},
                          std::function<void(size_t)> onRemove = {});
+    Control& AddDropZone(std::wstring title,
+                         std::wstring subtitle = {},
+                         std::function<void()> onClick = {});
     Control& AddInfo(std::wstring label, std::function<std::wstring()> value);
     Control& AddHeader(std::function<IWICBitmapSource*()> image,
                        std::function<std::wstring()> title,
@@ -383,6 +391,8 @@ public:
     std::function<void()> onClose;   // caption X / Esc
     std::function<void(const std::vector<std::wstring>&)> onDropFiles;
     std::function<bool()> canDropFiles;
+    std::function<void()> onPaste;
+    std::function<bool()> canPaste;
 
     // --- lifetime ----------------------------------------------------------
     bool Create(const Options& options);
@@ -474,6 +484,7 @@ private:
     class DropTarget;
     void SetDragHover(bool active);
     void HandleDropPaths(std::vector<std::wstring> paths);
+    void HandlePaste();
 
     DropTarget* dropTarget_ = nullptr;
     bool dragHover_ = false;

@@ -616,6 +616,7 @@ bool App::ShowEditCollectionEntryDialog(HWND parentOwner,
 
         if (chosen)
         {
+            SaveBitmapToIconLibrary(chosen.Get(), GetFileStem(path), path);
             draftIcon = std::move(chosen);
             localIconDirty = true;
             form.SetText(*iconControl, GetFileName(path));
@@ -637,6 +638,49 @@ bool App::ShowEditCollectionEntryDialog(HWND parentOwner,
             form.Refresh();
         }
     };
+
+    auto applyEntryClipboardIcon = [&]()
+    {
+        std::wstring label;
+        ComPtr<IWICBitmap> chosen = icons_.LoadImageFromClipboard(
+            form.Handle(), 256, nullptr, &label);
+        if (chosen)
+        {
+            SaveBitmapToIconLibrary(
+                chosen.Get(),
+                label.empty() ? std::wstring() : GetFileStem(label));
+            draftIcon = std::move(chosen);
+            localIconDirty = true;
+            form.SetText(*iconControl,
+                         label.empty() ? std::wstring(UiText(L"剪贴板图片")) : label);
+            form.Refresh();
+        }
+    };
+
+    form.AddSection();
+    form.AddDropZone(
+        UiText(L"拖放图片或 ICO 到此处更换图标"),
+        UiText(L"也支持按 Ctrl+V 或点击此处粘贴剪贴板图片"),
+        applyEntryClipboardIcon);
+    form.onDropFiles = [&](const std::vector<std::wstring>& dropped)
+    {
+        for (const std::wstring& path : dropped)
+        {
+            if (path.empty() || !FileExists(path)) continue;
+            ComPtr<IWICBitmap> chosen = icons_.LoadImageFile(path, 256);
+            if (!chosen) chosen = icons_.Inspect(path, 256).icon;
+            if (chosen)
+            {
+                SaveBitmapToIconLibrary(chosen.Get(), GetFileStem(path), path);
+                draftIcon = std::move(chosen);
+                localIconDirty = true;
+                form.SetText(*iconControl, GetFileName(path));
+                form.Refresh();
+                break;
+            }
+        }
+    };
+    form.onPaste = applyEntryClipboardIcon;
 
     constexpr int kBtnOk = 1;
     constexpr int kBtnCancel = 2;
@@ -684,7 +728,7 @@ bool App::ShowEditCollectionEntryDialog(HWND parentOwner,
     options.instance = instance_;
     options.title = UiText(L"编辑合集条目");
     options.width = 520.0f;
-    options.height = 300.0f;
+    options.height = 415.0f;
     options.navigation = ui::Navigation::None;
     options.icon = AppIconHandle();
     options.center = CurrentWorkArea();
@@ -886,6 +930,7 @@ CollectionEntry App::MakePinnedEntry(const DockItem& pinned)
     entry.resolvedPath = pinned.resolvedPath.empty()
         ? entryPath : pinned.resolvedPath;
     entry.arguments = pinned.arguments;
+    entry.appUserModelId = pinned.appUserModelId;
     if (!pinned.iconFile.empty()
         && FileExists(GetIconCacheDir() + L"\\" + pinned.iconFile))
     {
@@ -1029,7 +1074,9 @@ void App::LaunchCollectionEntry(const CollectionEntry& entry)
     const std::wstring resolved = entry.resolvedPath.empty()
         ? entry.path : entry.resolvedPath;
     const std::wstring args = entry.arguments;
-    QueueShellQuery<int>([path, resolved, args]()
+    const std::wstring aumid = entry.appUserModelId;
+    const std::wstring entryName = entry.name;
+    QueueShellQuery<int>([path, resolved, args, aumid, entryName]()
     {
         if (IsDirectoryPath(path))
         {
@@ -1037,9 +1084,19 @@ void App::LaunchCollectionEntry(const CollectionEntry& entry)
             return 0;
         }
 
-        if (AppLauncher::IsPackagedApplicationPath(resolved))
+        if (!aumid.empty()
+            || AppLauncher::IsPackagedApplicationPath(resolved)
+            || AppLauncher::IsApplicationFrameHostPath(resolved))
         {
-            const std::wstring appId = AppLauncher::ResolvePackagedAppId(resolved);
+            std::wstring appId = aumid;
+            if (appId.empty() && AppLauncher::IsPackagedApplicationPath(resolved))
+            {
+                appId = AppLauncher::ResolvePackagedAppId(resolved);
+            }
+            if (appId.empty() && AppLauncher::IsApplicationFrameHostPath(resolved))
+            {
+                appId = AppLauncher::ResolvePackagedAppIdByName(entryName);
+            }
             if (!appId.empty()
                 && AppLauncher::LaunchPackagedApp(appId, args))
             {
@@ -1292,24 +1349,41 @@ void App::OpenCollectionMenu(size_t index)
     options.bubbleTop = top;
     options.bubbleBottom = bottom;
 
-    if (!isFolder && !item.IsDownloads() && entries.size() > 1)
+    bool dragOutPending = false;
+    size_t dragOutEntryIndex = 0;
+    POINT dragOutScreenPt{};
+
+    if (!item.IsDownloads() && !entries.empty())
     {
         options.reorderIdMin = kMenuCollectionItemBase;
         options.reorderIdMax = kMenuCollectionItemBase
             + static_cast<UINT>(entries.size() - 1);
-        options.onReorder = [this, itemId, &entries](UINT fromId, UINT toId)
+        if (!isFolder && entries.size() > 1)
         {
-            const size_t fromIdx = static_cast<size_t>(fromId - kMenuCollectionItemBase);
-            const size_t toIdx = static_cast<size_t>(toId - kMenuCollectionItemBase);
-            RotateItem(entries, fromIdx, toIdx);
-            const int current = FindItemIndex(items_, itemId.c_str());
-            if (current >= 0)
+            options.onReorder = [this, itemId, &entries](UINT fromId, UINT toId)
             {
-                DockItem& collection = *items_[current];
-                RotateItem(collection.collectionEntries, fromIdx, toIdx);
-                RefreshCollectionPreview(collection, true);
-                Render();
-                SaveConfiguration();
+                const size_t fromIdx = static_cast<size_t>(fromId - kMenuCollectionItemBase);
+                const size_t toIdx = static_cast<size_t>(toId - kMenuCollectionItemBase);
+                RotateItem(entries, fromIdx, toIdx);
+                const int current = FindItemIndex(items_, itemId.c_str());
+                if (current >= 0)
+                {
+                    DockItem& collection = *items_[current];
+                    RotateItem(collection.collectionEntries, fromIdx, toIdx);
+                    RefreshCollectionPreview(collection, true);
+                    Render();
+                    SaveConfiguration();
+                }
+            };
+        }
+        options.onDragOut = [&dragOutPending, &dragOutEntryIndex, &dragOutScreenPt](
+                                UINT draggedId, POINT screenPos)
+        {
+            if (draggedId >= kMenuCollectionItemBase)
+            {
+                dragOutPending = true;
+                dragOutEntryIndex = static_cast<size_t>(draggedId - kMenuCollectionItemBase);
+                dragOutScreenPt = screenPos;
             }
         };
     }
@@ -1378,6 +1452,12 @@ void App::OpenCollectionMenu(size_t index)
     lastCollectionMenuClosedAt_ = GetTickCount64();
     lastCollectionMenuId_ = itemId;
 
+    if (dragOutPending)
+    {
+        BeginCollectionEntryDragOut(itemId, dragOutEntryIndex, dragOutScreenPt);
+        return;
+    }
+
     if (cmd == 0)
     {
         return;
@@ -1400,6 +1480,155 @@ void App::OpenCollectionMenu(size_t index)
             LaunchCollectionEntry(entries[entryIndex]);
         }
     }
+}
+
+void App::BeginCollectionEntryDragOut(const std::wstring& collectionId,
+                                      size_t entryIndex,
+                                      POINT screenPos)
+{
+    CancelCollectionDragOut();
+
+    const int colIdx = FindItemIndex(items_, collectionId.c_str());
+    if (colIdx < 0 || colIdx >= static_cast<int>(items_.size()))
+    {
+        return;
+    }
+
+    DockItem& collection = *items_[static_cast<size_t>(colIdx)];
+    if (collection.kind != DockItemKind::Collection
+        || entryIndex >= collection.collectionEntries.size())
+    {
+        return;
+    }
+
+    const CollectionEntry entry = collection.collectionEntries[entryIndex];
+    if (entry.path.empty())
+    {
+        return;
+    }
+
+    const bool fromFolder = collection.collectionIsFolder;
+
+    ComPtr<IWICBitmap> icon;
+    if (!fromFolder && !entry.iconFile.empty())
+    {
+        icon = icons_.LoadFromCache(GetIconCacheDir() + L"\\" + entry.iconFile);
+    }
+    AppInfo info = icons_.Inspect(entry.path, 256);
+    if (!icon)
+    {
+        icon = info.icon;
+    }
+
+    auto preview = std::make_unique<DockItem>();
+    preview->kind = DockItemKind::Pinned;
+    preview->id = kCollectionDragOutId;
+    preview->name = !entry.name.empty() ? entry.name : info.name;
+    if (preview->name.empty())
+    {
+        preview->name = GetFileStem(entry.path);
+    }
+    preview->targetPath = entry.path;
+    preview->resolvedPath = !entry.resolvedPath.empty()
+        ? entry.resolvedPath
+        : (!info.resolvedPath.empty() ? info.resolvedPath : entry.path);
+    preview->arguments = !entry.arguments.empty() ? entry.arguments : info.arguments;
+    preview->processName = info.processName;
+    preview->appUserModelId = entry.appUserModelId;
+    preview->iconFile = fromFolder ? std::wstring() : entry.iconFile;
+    preview->iconSource = icon;
+    if (preview->iconSource)
+    {
+        const bool circular = icons_.IsCircularIcon(preview->iconSource.Get());
+        preview->plate.enabled = !circular;
+    }
+    preview->scale = 1.0f;
+    preview->scaleSpring.Reset(1.0f);
+    preview->bounceSpring.Reset(0.0f);
+
+    const size_t insertPos = static_cast<size_t>(colIdx) + 1;
+    items_.insert(items_.begin() + static_cast<ptrdiff_t>(insertPos),
+                  std::move(preview));
+    RebuildItemPointers();
+
+    const RECT bounds = window_.GetBounds();
+    const float physX = static_cast<float>(screenPos.x - bounds.left);
+    const float physY = static_cast<float>(screenPos.y - bounds.top);
+    const D2D1_POINT_2F logical = dockTransform_.ToLogical(physX, physY);
+
+    collectionDragOutActive_ = true;
+    dragOutCollectionId_ = collectionId;
+    dragOutEntryIndex_ = entryIndex;
+    dragOutEntry_ = entry;
+    dragOutFromFolder_ = fromFolder;
+
+    draggingIndex_ = FindItemIndex(items_, kCollectionDragOutId);
+    pressedIndex_ = -1;
+    dragLift_ = 1.0f;
+    dragPlaceholderAmount_ = 0.0f;
+    dragTargetIndex_ = draggingIndex_;
+    dragVisualTargetIndex_ = draggingIndex_;
+    dragCollectionTargetIndex_ = -1;
+    dragGrabX_ = 0.0f;
+    dragGrabY_ = 0.0f;
+    mousePhysicalX_ = physX;
+    mousePhysicalY_ = physY;
+    mouseX_ = logical.x;
+    mouseY_ = logical.y;
+    mouseActive_ = true;
+
+    UpdateSurfaceAndGeometry();
+    RepositionWindow();
+
+    if (window_.Handle())
+    {
+        SetCapture(window_.Handle());
+    }
+    WakeAnimation();
+
+    // If the user already released the button during the handoff, finish now.
+    if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0)
+    {
+        POINT cur{};
+        GetCursorPos(&cur);
+        const RECT curBounds = window_.GetBounds();
+        const float relX = static_cast<float>(cur.x - curBounds.left);
+        const float relY = static_cast<float>(cur.y - curBounds.top);
+        OnMouseButton(0, false, relX, relY);
+    }
+}
+
+void App::CancelCollectionDragOut()
+{
+    if (!collectionDragOutActive_)
+    {
+        return;
+    }
+
+    collectionDragOutActive_ = false;
+    dragOutCollectionId_.clear();
+    dragOutEntryIndex_ = 0;
+    dragOutEntry_ = {};
+    dragOutFromFolder_ = false;
+
+    const int previewIndex = FindItemIndex(items_, kCollectionDragOutId);
+    if (previewIndex >= 0)
+    {
+        items_.erase(items_.begin() + previewIndex);
+        RebuildItemPointers();
+    }
+
+    draggingIndex_ = -1;
+    pressedIndex_ = -1;
+    dragLift_ = 0.0f;
+    dragPlaceholderAmount_ = 0.0f;
+    dragTargetIndex_ = -1;
+    dragVisualTargetIndex_ = -1;
+    dragCollectionTargetIndex_ = -1;
+
+    UpdateSurfaceAndGeometry();
+    RepositionWindow();
+    WakeAnimation();
 }
 
 

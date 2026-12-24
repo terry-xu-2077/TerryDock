@@ -3,6 +3,7 @@
 #include "Common.h"
 
 #include <string>
+#include <vector>
 
 namespace ld
 {
@@ -42,6 +43,22 @@ public:
     /// highest-resolution frame and aspect-fitting it into targetSize.
     ComPtr<IWICBitmap> LoadImageFile(const std::wstring& path,
                                      unsigned int targetSize = 256);
+
+    /// Decodes an image from an in-memory buffer (PNG/ICO/BMP/JPG/WebP/etc.)
+    /// and aspect-fits it into a square targetSize bitmap.
+    ComPtr<IWICBitmap> LoadImageFromMemory(const void* data,
+                                           size_t byteSize,
+                                           unsigned int targetSize = 256);
+
+    /// Reads an image or copied file path(s) from the Windows clipboard.
+    /// When `outFilePaths` is non-null and the clipboard holds CF_HDROP (or a
+    /// local file path string), populates `outFilePaths` and returns null so
+    /// callers can batch-import every file.
+    ComPtr<IWICBitmap> LoadImageFromClipboard(
+        HWND owner,
+        unsigned int targetSize = 256,
+        std::vector<std::wstring>* outFilePaths = nullptr,
+        std::wstring* outLabel = nullptr);
 
     /// Renders a color Windows emoji ("Segoe UI Emoji") into a transparent
     /// normalized WIC bitmap.
@@ -104,6 +121,9 @@ private:
     ComPtr<IWICBitmap> BitmapFromHIcon(HICON icon, unsigned int size);
 
     ComPtr<IWICBitmap> BitmapFromHBitmap(HBITMAP bitmap);
+
+    ComPtr<IWICBitmap> FitBitmapSource(IWICBitmapSource* source,
+                                       unsigned int targetSize);
 
     /// Shell happily hands back a 256x256 canvas with a 48px icon sitting in
     /// the middle of it. This measures the opaque content, crops to it and

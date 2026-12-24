@@ -1,5 +1,6 @@
 #include "AppLauncher.h"
 
+#include <dwmapi.h>
 #include <shobjidl.h>
 #include <tlhelp32.h>
 
@@ -308,19 +309,58 @@ std::wstring ShellApplicationId(IShellItem* item)
     }
 
     // Some AppsFolder providers expose the AUMID only as their parsing name.
-    PWSTR parsingName = nullptr;
-    if (FAILED(item->GetDisplayName(
-            SIGDN_DESKTOPABSOLUTEPARSING, &parsingName)) || !parsingName)
+    const SIGDN nameKinds[] = {
+        SIGDN_PARENTRELATIVEPARSING,
+        SIGDN_DESKTOPABSOLUTEPARSING,
+    };
+    for (SIGDN kind : nameKinds)
+    {
+        PWSTR parsingName = nullptr;
+        if (FAILED(item->GetDisplayName(kind, &parsingName)) || !parsingName)
+        {
+            continue;
+        }
+        const std::wstring name(parsingName);
+        CoTaskMemFree(parsingName);
+        const size_t slash = name.find_last_of(L"\\/");
+        const std::wstring candidate = slash == std::wstring::npos
+            ? name : name.substr(slash + 1);
+        if (candidate.find(L'!') != std::wstring::npos)
+        {
+            return candidate;
+        }
+    }
+    return {};
+}
+
+ComPtr<IEnumShellItems> OpenAppsFolderEnumerator()
+{
+    static const GUID kAppsFolderId = {
+        0x1e87508d, 0x89c2, 0x42f0,
+        {0x8a, 0x7e, 0x64, 0x5a, 0x0f, 0x50, 0xca, 0x58}
+    };
+    ComPtr<IShellItem> folder;
+    if (FAILED(SHGetKnownFolderItem(
+            kAppsFolderId, KF_FLAG_DEFAULT, nullptr,
+            IID_PPV_ARGS(folder.AddressOf())))
+        || !folder)
+    {
+        if (FAILED(SHCreateItemFromParsingName(
+                L"shell:AppsFolder", nullptr,
+                IID_PPV_ARGS(folder.AddressOf())))
+            || !folder)
+        {
+            return {};
+        }
+    }
+
+    ComPtr<IEnumShellItems> enumerator;
+    if (FAILED(folder->BindToHandler(
+            nullptr, BHID_EnumItems, IID_PPV_ARGS(enumerator.AddressOf()))))
     {
         return {};
     }
-    const std::wstring name(parsingName);
-    CoTaskMemFree(parsingName);
-    const size_t slash = name.find_last_of(L"\\/");
-    const std::wstring candidate = slash == std::wstring::npos
-        ? name : name.substr(slash + 1);
-    return candidate.find(L'!') == std::wstring::npos
-        ? std::wstring() : candidate;
+    return enumerator;
 }
 
 std::wstring FindRegisteredPackageAppId(const std::wstring& family)
@@ -330,17 +370,8 @@ std::wstring FindRegisteredPackageAppId(const std::wstring& family)
         return {};
     }
 
-    ComPtr<IShellItem> folder;
-    if (FAILED(SHCreateItemFromParsingName(
-            L"shell:AppsFolder", nullptr,
-            IID_PPV_ARGS(folder.AddressOf()))))
-    {
-        return {};
-    }
-
-    ComPtr<IEnumShellItems> enumerator;
-    if (FAILED(folder->BindToHandler(
-            nullptr, BHID_EnumItems, IID_PPV_ARGS(enumerator.AddressOf()))))
+    ComPtr<IEnumShellItems> enumerator = OpenAppsFolderEnumerator();
+    if (!enumerator)
     {
         return {};
     }
@@ -560,6 +591,14 @@ BOOL CALLBACK FindApplicationWindow(HWND hwnd, LPARAM parameter)
         return TRUE;
     }
 
+    DWORD cloaked = 0;
+    if (SUCCEEDED(DwmGetWindowAttribute(
+            hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked)))
+        && cloaked != 0)
+    {
+        return TRUE;
+    }
+
     wchar_t title[512]{};
     if (GetWindowTextW(hwnd, title, ARRAYSIZE(title)) <= 0)
     {
@@ -683,6 +722,11 @@ bool AppLauncher::IsPackagedApplicationPath(const std::wstring& path)
     return WindowsAppsPackageStart(path) != std::wstring::npos;
 }
 
+bool AppLauncher::IsApplicationFrameHostPath(const std::wstring& path)
+{
+    return EqualsIgnoreCase(GetFileName(path), L"ApplicationFrameHost.exe");
+}
+
 bool AppLauncher::MatchesPackagedAppId(const std::wstring& path,
                                        const std::wstring& appUserModelId)
 {
@@ -693,6 +737,48 @@ bool AppLauncher::MatchesPackagedAppId(const std::wstring& path,
 std::wstring AppLauncher::ResolvePackagedAppId(const std::wstring& path)
 {
     return FindRegisteredPackageAppId(PackageFamilyFromExecutable(path));
+}
+
+std::wstring AppLauncher::ResolvePackagedAppIdByName(const std::wstring& displayName)
+{
+    if (displayName.empty())
+    {
+        return {};
+    }
+
+    ComPtr<IEnumShellItems> enumerator = OpenAppsFolderEnumerator();
+    if (!enumerator)
+    {
+        return {};
+    }
+
+    for (;;)
+    {
+        ComPtr<IShellItem> item;
+        ULONG fetched = 0;
+        if (enumerator->Next(1, item.AddressOf(), &fetched) != S_OK
+            || fetched != 1)
+        {
+            break;
+        }
+
+        PWSTR itemName = nullptr;
+        if (SUCCEEDED(item->GetDisplayName(SIGDN_NORMALDISPLAY, &itemName))
+            && itemName)
+        {
+            const bool matched = EqualsIgnoreCase(itemName, displayName);
+            CoTaskMemFree(itemName);
+            if (matched)
+            {
+                const std::wstring appId = ShellApplicationId(item.Get());
+                if (!appId.empty())
+                {
+                    return appId;
+                }
+            }
+        }
+    }
+    return {};
 }
 
 bool AppLauncher::LaunchPackagedApp(const std::wstring& appUserModelId,

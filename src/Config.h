@@ -59,6 +59,7 @@ struct CollectionEntry
     std::wstring path;
     std::wstring resolvedPath;
     std::wstring arguments;
+    std::wstring appUserModelId;
     std::wstring iconFile;
     FILETIME created{};
 };

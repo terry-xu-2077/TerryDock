@@ -226,6 +226,88 @@ int App::ImportFilesToIconLibrary(const std::vector<std::wstring>& paths)
     return imported;
 }
 
+bool App::SaveBitmapToIconLibrary(IWICBitmap* bitmap,
+                                  const std::wstring& preferredStem,
+                                  const std::wstring& sourcePath)
+{
+    if (!bitmap)
+    {
+        return false;
+    }
+
+    const std::wstring dir = GetIconLibraryDir();
+    EnsureDirectoryExists(dir);
+
+    if (!sourcePath.empty())
+    {
+        const std::wstring parent = GetParentDirectory(sourcePath);
+        std::wstring normParent = parent;
+        while (normParent.size() > 3
+               && (normParent.back() == L'\\' || normParent.back() == L'/'))
+        {
+            normParent.pop_back();
+        }
+        std::wstring normDir = dir;
+        while (normDir.size() > 3
+               && (normDir.back() == L'\\' || normDir.back() == L'/'))
+        {
+            normDir.pop_back();
+        }
+        if (EqualsIgnoreCase(normParent, normDir))
+        {
+            return true;
+        }
+    }
+
+    std::wstring stem = preferredStem;
+    for (wchar_t& ch : stem)
+    {
+        if (wcschr(L"\\/:*?\"<>|", ch) != nullptr)
+        {
+            ch = L'_';
+        }
+    }
+    if (stem.empty())
+    {
+        SYSTEMTIME st{};
+        GetLocalTime(&st);
+        wchar_t stamp[64]{};
+        swprintf_s(stamp, L"pasted_%04u%02u%02u_%02u%02u%02u",
+                   st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+        stem = stamp;
+    }
+
+    std::wstring destPath = dir + L"\\" + stem + L".png";
+    for (int suffix = 2; FileExists(destPath) && suffix < 1000; ++suffix)
+    {
+        destPath = dir + L"\\" + stem + L"_"
+            + std::to_wstring(suffix) + L".png";
+    }
+
+    if (!icons_.SaveToPng(bitmap, destPath))
+    {
+        return false;
+    }
+
+    ReloadCustomIconLibrary();
+    if (settings_.form)
+    {
+        settings_.form->Refresh();
+    }
+    return true;
+}
+
+int App::ImportClipboardToIconLibrary(HWND owner)
+{
+    std::vector<std::wstring> filePaths;
+    ComPtr<IWICBitmap> bmp = icons_.LoadImageFromClipboard(owner, 256, &filePaths);
+    if (!filePaths.empty())
+    {
+        return ImportFilesToIconLibrary(filePaths);
+    }
+    return SaveBitmapToIconLibrary(bmp.Get(), std::wstring()) ? 1 : 0;
+}
+
 void App::RemoveCustomLibraryIcon(size_t index)
 {
     if (index >= customIconLibrary_.size())
@@ -343,7 +425,7 @@ bool App::ShowIconLibraryPicker(HWND parentOwner,
     // --- Page 1: Custom icons --------------------------------------------
     form.AddPage(UiText(L"自定义图标"));
     form.AddSection(UiText(L"搜集的图片与 ICO"));
-    form.AddAction(
+    auto& pickerAddAction = form.AddAction(
         UiText(L"添加图片 / ICO"), UiText(L"添加文件…"),
         [&]()
         {
@@ -356,6 +438,17 @@ bool App::ShowIconLibraryPicker(HWND parentOwner,
                 form.Refresh();
             }
         });
+    pickerAddAction.secondaryButtonText = UiText(L"从剪贴板粘贴");
+    pickerAddAction.onSecondaryButton = [&]()
+    {
+        if (ImportClipboardToIconLibrary(form.Handle()) > 0)
+        {
+            selectedCustom = customIconLibrary_.empty() ? -1 : 0;
+            selectedEmoji = -1;
+            activeSource = selectedCustom >= 0 ? 2 : 0;
+            form.Refresh();
+        }
+    };
     auto& customGrid = form.AddIconGrid(
         UiText(L"暂无自定义图标"),
         [this, toGridIcons]()
@@ -384,7 +477,7 @@ bool App::ShowIconLibraryPicker(HWND parentOwner,
     customGrid.dynamicEmptySubtext = [this]()
     {
         return std::wstring(UiText(
-            L"点击上方「添加文件…」或直接将图片、ICO 拖入此处"));
+            L"点击上方「添加文件…」、直接拖入图片/ICO，或按 Ctrl+V 粘贴"));
     };
     customGrid.onGridActivate = [&](size_t idx)
     {
@@ -402,6 +495,17 @@ bool App::ShowIconLibraryPicker(HWND parentOwner,
     form.onDropFiles = [&](const std::vector<std::wstring>& dropped)
     {
         if (ImportFilesToIconLibrary(dropped) > 0)
+        {
+            selectedCustom = customIconLibrary_.empty() ? -1 : 0;
+            selectedEmoji = -1;
+            activeSource = selectedCustom >= 0 ? 2 : 0;
+            form.Refresh();
+        }
+    };
+    form.canPaste = [&]() { return form.CurrentPage() == 1; };
+    form.onPaste = [&]()
+    {
+        if (ImportClipboardToIconLibrary(form.Handle()) > 0)
         {
             selectedCustom = customIconLibrary_.empty() ? -1 : 0;
             selectedEmoji = -1;
@@ -1209,7 +1313,7 @@ bool App::ShowSettings(int initialPage)
     form.AddPage(UiText(L"图标库"), 0xE8B9, D2D1::ColorF(0xFF9500));
     form.AddSection(
         UiText(L"自定义图标"),
-        UiText(L"支持 PNG、ICO、JPG、BMP、WebP，可直接拖入添加；悬停图标右上角可删除。"));
+        UiText(L"支持 PNG、ICO、JPG、BMP、WebP，可直接拖入或按 Ctrl+V 粘贴添加；悬停图标右上角可删除。"));
     auto& libAddAction = form.AddAction(
         UiText(L"添加图片 / ICO"), UiText(L"添加文件…"),
         [this]()
@@ -1264,7 +1368,7 @@ bool App::ShowSettings(int initialPage)
     customLibGrid.dynamicEmptySubtext = [this]()
     {
         return std::wstring(UiText(
-            L"点击上方「添加文件…」或直接将图片、ICO 拖入此处"));
+            L"点击上方「添加文件…」、直接拖入图片/ICO，或按 Ctrl+V 粘贴"));
     };
 
     form.AddSection(
@@ -1285,6 +1389,19 @@ bool App::ShowSettings(int initialPage)
     form.onDropFiles = [this](const std::vector<std::wstring>& dropped)
     {
         if (ImportFilesToIconLibrary(dropped) > 0 && settings_.form)
+        {
+            settings_.form->Refresh();
+        }
+    };
+    form.canPaste = [this]()
+    {
+        return settings_.form
+            && settings_.form->CurrentPage() == kSettingsIconLibraryPage;
+    };
+    form.onPaste = [this]()
+    {
+        if (settings_.form
+            && ImportClipboardToIconLibrary(settings_.form->Handle()) > 0)
         {
             settings_.form->Refresh();
         }
@@ -1683,6 +1800,7 @@ bool App::EditItem(size_t index, int initialPage)
 
                 if (icon)
                 {
+                    SaveBitmapToIconLibrary(icon.Get(), GetFileStem(path), path);
                     editor_.pendingIcon = icon;
                     editor_.pendingIconPath = path;
                     editor_.resetDefaultIcon = false;
@@ -1712,6 +1830,76 @@ bool App::EditItem(size_t index, int initialPage)
                 Render();
             }
         };
+    };
+
+    auto applyIconFromFilePath = [this, &iconControl](const std::wstring& path) -> bool
+    {
+        if (path.empty() || !FileExists(path))
+        {
+            return false;
+        }
+        ComPtr<IWICBitmap> icon;
+        const std::wstring ext = GetFileExtension(path);
+        if (EqualsIgnoreCase(ext, L".png")
+            || EqualsIgnoreCase(ext, L".ico")
+            || EqualsIgnoreCase(ext, L".jpg")
+            || EqualsIgnoreCase(ext, L".jpeg")
+            || EqualsIgnoreCase(ext, L".bmp")
+            || EqualsIgnoreCase(ext, L".webp")
+            || EqualsIgnoreCase(ext, L".gif"))
+        {
+            icon = icons_.LoadImageFile(path, 256);
+        }
+        if (!icon)
+        {
+            icon = icons_.Inspect(path, 256).icon;
+        }
+        if (!icon || !editor_.item || !editor_.form)
+        {
+            return false;
+        }
+        SaveBitmapToIconLibrary(icon.Get(), GetFileStem(path), path);
+        editor_.pendingIcon = icon;
+        editor_.pendingIconPath = path;
+        editor_.resetDefaultIcon = false;
+        if (iconControl)
+        {
+            editor_.form->SetText(*iconControl, GetFileName(path));
+        }
+        editor_.item->iconSource = editor_.pendingIcon;
+        editor_.item->icon.Reset();
+        Render();
+        return true;
+    };
+
+    auto applyIconFromClipboard = [this, &iconControl]()
+    {
+        if (!editor_.form || !editor_.item)
+        {
+            return;
+        }
+        std::wstring label;
+        ComPtr<IWICBitmap> icon = icons_.LoadImageFromClipboard(
+            editor_.form->Handle(), 256, nullptr, &label);
+        if (!icon)
+        {
+            return;
+        }
+        SaveBitmapToIconLibrary(
+            icon.Get(),
+            label.empty() ? std::wstring() : GetFileStem(label));
+        editor_.pendingIcon = icon;
+        editor_.pendingIconPath.clear();
+        editor_.resetDefaultIcon = false;
+        if (iconControl)
+        {
+            editor_.form->SetText(
+                *iconControl,
+                label.empty() ? std::wstring(UiText(L"剪贴板图片")) : label);
+        }
+        editor_.item->iconSource = editor_.pendingIcon;
+        editor_.item->icon.Reset();
+        Render();
     };
 
     struct DraftColEntry
@@ -2074,6 +2262,32 @@ bool App::EditItem(size_t index, int initialPage)
 
         form.AddEdit(UiText(L"附加命令"), &m.arguments);
         addIconPicker(form);
+
+        form.AddSection();
+        form.AddDropZone(
+            UiText(L"拖放图片或 ICO 到此处更换图标"),
+            UiText(L"也支持按 Ctrl+V 或点击此处粘贴剪贴板图片"),
+            applyIconFromClipboard);
+
+        form.canDropFiles = [this]()
+        {
+            return editor_.form && editor_.form->CurrentPage() == 0;
+        };
+        form.onDropFiles = [applyIconFromFilePath](const std::vector<std::wstring>& dropped)
+        {
+            for (const std::wstring& path : dropped)
+            {
+                if (applyIconFromFilePath(path))
+                {
+                    break;
+                }
+            }
+        };
+        form.canPaste = [this]()
+        {
+            return editor_.form && editor_.form->CurrentPage() == 0;
+        };
+        form.onPaste = applyIconFromClipboard;
     }
 
     // --- Appearance page -----------------------------------------------------
@@ -2185,6 +2399,10 @@ bool App::EditItem(size_t index, int initialPage)
                         if (path.empty()) return;
                         ComPtr<IWICBitmap> icon = icons_.LoadImageFile(path, 256);
                         if (!icon) icon = icons_.Inspect(path, 256).icon;
+                        if (icon)
+                        {
+                            SaveBitmapToIconLibrary(icon.Get(), GetFileStem(path), path);
+                        }
                         applyChosen(std::move(icon), path);
                     });
                 ctrlOut->secondaryButtonText = UiText(L"从图标库选择");
@@ -2222,6 +2440,31 @@ bool App::EditItem(size_t index, int initialPage)
             else
             {
                 addIconPicker(form);
+                form.AddSection();
+                form.AddDropZone(
+                    UiText(L"拖放图片或 ICO 到此处更换图标"),
+                    UiText(L"也支持按 Ctrl+V 或点击此处粘贴剪贴板图片"),
+                    applyIconFromClipboard);
+
+                form.canDropFiles = [this]()
+                {
+                    return editor_.form && editor_.form->CurrentPage() == 0;
+                };
+                form.onDropFiles = [applyIconFromFilePath](const std::vector<std::wstring>& dropped)
+                {
+                    for (const std::wstring& path : dropped)
+                    {
+                        if (applyIconFromFilePath(path))
+                        {
+                            break;
+                        }
+                    }
+                };
+                form.canPaste = [this]()
+                {
+                    return editor_.form && editor_.form->CurrentPage() == 0;
+                };
+                form.onPaste = applyIconFromClipboard;
             }
         }
     }

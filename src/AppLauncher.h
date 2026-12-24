@@ -18,9 +18,11 @@ public:
     /// Activate apps installed as MSIX/AppX packages using their application
     /// identity, not the access-restricted, versioned WindowsApps EXE path.
     static bool IsPackagedApplicationPath(const std::wstring& path);
+    static bool IsApplicationFrameHostPath(const std::wstring& path);
     static bool MatchesPackagedAppId(const std::wstring& path,
                                      const std::wstring& appUserModelId);
     static std::wstring ResolvePackagedAppId(const std::wstring& path);
+    static std::wstring ResolvePackagedAppIdByName(const std::wstring& displayName);
     static bool LaunchPackagedApp(const std::wstring& appUserModelId,
                                   const std::wstring& arguments);
 

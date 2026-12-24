@@ -1073,6 +1073,14 @@ void App::LoadItems()
                 AppLauncher::ResolvePackagedAppId(item->resolvedPath);
             migratedPackagedPins |= !item->appUserModelId.empty();
         }
+        else if (item->appUserModelId.empty()
+                 && AppLauncher::IsApplicationFrameHostPath(item->resolvedPath)
+                 && !item->name.empty())
+        {
+            item->appUserModelId =
+                AppLauncher::ResolvePackagedAppIdByName(item->name);
+            migratedPackagedPins |= !item->appUserModelId.empty();
+        }
 
         // Icon cache first: never re-parse every executable on startup.
         const std::wstring cacheFile = cacheDirectory + L"\\" + item->iconFile;
@@ -1207,7 +1215,8 @@ void App::SaveConfiguration() const
     for (const auto& item : items_)
     {
         if (!IsPersistentDockKind(item->kind)
-            || item->id == kExternalDragPreviewId)
+            || item->id == kExternalDragPreviewId
+            || item->id == kCollectionDragOutId)
         {
             continue;
         }
@@ -1244,7 +1253,7 @@ void App::AddApplication(const std::wstring& path,
         return;
     }
 
-    const std::wstring id = MakeStableId(path);
+    std::wstring id = MakeStableId(path);
     AppInfo info = icons_.Inspect(path, 256);
     if (info.resolvedPath.empty())
     {
@@ -1261,6 +1270,8 @@ void App::AddApplication(const std::wstring& path,
         return;
     }
 
+    const bool isFrameHost =
+        AppLauncher::IsApplicationFrameHostPath(info.resolvedPath);
     std::wstring packagedAppId;
     if (AppLauncher::IsPackagedApplicationPath(info.resolvedPath))
     {
@@ -1292,6 +1303,25 @@ void App::AddApplication(const std::wstring& path,
         {
             packagedAppId = AppLauncher::ResolvePackagedAppId(
                 info.resolvedPath);
+        }
+    }
+    else if (isFrameHost || appUserModelId.find(L'!') != std::wstring::npos)
+    {
+        packagedAppId = appUserModelId;
+        if (!packagedAppId.empty() && isFrameHost)
+        {
+            id = MakeStableId(L"aumid:" + packagedAppId);
+            const std::wstring localized =
+                LocalizedApplicationNameFromAumid(packagedAppId);
+            if (!localized.empty())
+            {
+                info.name = localized;
+            }
+            if (ComPtr<IWICBitmap> shellIcon =
+                    icons_.LoadShellApplicationIcon(packagedAppId, 256))
+            {
+                info.icon = std::move(shellIcon);
+            }
         }
     }
 
@@ -1602,14 +1632,26 @@ void App::LaunchApplication(size_t index, bool forceNewInstance)
         const std::wstring path = item.resolvedPath.empty()
             ? item.targetPath : item.resolvedPath;
         const std::wstring runtimeAumid = item.runtimeAppUserModelId;
-        QueueShellQuery<int>([path, runtimeAumid, forceNewInstance]()
+        const std::wstring transientName = item.name;
+        QueueShellQuery<int>([path, runtimeAumid, transientName, forceNewInstance]()
         {
-            if (AppLauncher::IsPackagedApplicationPath(path))
+            if (AppLauncher::IsPackagedApplicationPath(path)
+                || AppLauncher::IsApplicationFrameHostPath(path)
+                || !runtimeAumid.empty())
             {
-                const std::wstring appId = AppLauncher::MatchesPackagedAppId(
-                    path, runtimeAumid)
-                    ? runtimeAumid
-                    : AppLauncher::ResolvePackagedAppId(path);
+                std::wstring appId;
+                if (AppLauncher::IsPackagedApplicationPath(path))
+                {
+                    appId = AppLauncher::MatchesPackagedAppId(path, runtimeAumid)
+                        ? runtimeAumid
+                        : AppLauncher::ResolvePackagedAppId(path);
+                }
+                else
+                {
+                    appId = !runtimeAumid.empty()
+                        ? runtimeAumid
+                        : AppLauncher::ResolvePackagedAppIdByName(transientName);
+                }
                 if (!appId.empty())
                 {
                     AppLauncher::LaunchPackagedApp(appId, {});
@@ -1637,6 +1679,7 @@ void App::LaunchApplication(size_t index, bool forceNewInstance)
         }
 
         if (item.running
+            && !AppLauncher::IsApplicationFrameHostPath(item.processName)
             && AppLauncher::ActivateRunningWindow(item.processName))
         {
             return;
@@ -1651,13 +1694,25 @@ void App::LaunchApplication(size_t index, bool forceNewInstance)
             && EqualsIgnoreCase(item.processName, L"Code.exe"))
            ? std::wstring(L"--new-window") : std::wstring());
     bool launched = false;
-    if (AppLauncher::IsPackagedApplicationPath(launchPath))
+    const bool isWindowsApps = AppLauncher::IsPackagedApplicationPath(launchPath);
+    const bool isFrameHost = AppLauncher::IsApplicationFrameHostPath(launchPath);
+    if (isWindowsApps || isFrameHost || !item.appUserModelId.empty())
     {
-        if (!AppLauncher::MatchesPackagedAppId(
+        if (isWindowsApps
+            && !AppLauncher::MatchesPackagedAppId(
                 launchPath, item.appUserModelId))
         {
             item.appUserModelId =
                 AppLauncher::ResolvePackagedAppId(launchPath);
+            if (!item.appUserModelId.empty())
+            {
+                SaveConfiguration();
+            }
+        }
+        else if (isFrameHost && item.appUserModelId.empty())
+        {
+            item.appUserModelId =
+                AppLauncher::ResolvePackagedAppIdByName(item.name);
             if (!item.appUserModelId.empty())
             {
                 SaveConfiguration();
@@ -1677,8 +1732,8 @@ void App::LaunchApplication(size_t index, bool forceNewInstance)
 
         if (!launched)
         {
-            // Never attempt ShellExecute on an MSIX WindowsApps EXE: Windows
-            // denies access because app activation belongs to the package.
+            // Never attempt ShellExecute on an MSIX WindowsApps EXE or
+            // ApplicationFrameHost.exe: app activation belongs to the package.
             ShowAlert(UiText(L"无法打开应用"),
                 UiText(L"无法启动该 Windows 打包应用。请确认应用仍已安装；"
                        L"若此程序来自旧版本，可先运行应用，再从 Dock 重新固定。"),
@@ -5428,12 +5483,14 @@ void App::OnMouseButton(int button, bool down, float x, float y)
     {
         if (draggingIndex_ >= 0)
         {
+            finishingDrag_ = true;
             if (GetCapture() == window_.Handle())
             {
                 ReleaseCapture();
             }
 
             FinishIconDrag(x, y);
+            finishingDrag_ = false;
 
             draggingIndex_ = -1;
             pressedIndex_ = -1;
@@ -5478,6 +5535,14 @@ void App::OnMouseButton(int button, bool down, float x, float y)
     }
 }
 
+void App::OnCaptureLost()
+{
+    if (!finishingDrag_ && collectionDragOutActive_)
+    {
+        CancelCollectionDragOut();
+    }
+}
+
 int App::CollectionTargetAt(float x, float y)
 {
     if (draggingIndex_ < 0 || draggingIndex_ >= static_cast<int>(items_.size())
@@ -5517,11 +5582,162 @@ void App::FinishIconDrag(float x, float y)
         || !IsPersistentDockKind(items_[static_cast<size_t>(from)]->kind))
     {
         dragCollectionTargetIndex_ = -1;
+        if (collectionDragOutActive_)
+        {
+            CancelCollectionDragOut();
+        }
         return;
     }
 
     const int dropCollection = dragCollectionTargetIndex_;
     dragCollectionTargetIndex_ = -1;
+
+    if (collectionDragOutActive_)
+    {
+        const std::wstring srcCollectionId = dragOutCollectionId_;
+        const size_t srcEntryIndex = dragOutEntryIndex_;
+        const bool fromFolder = dragOutFromFolder_;
+        const std::wstring entryName = items_[static_cast<size_t>(from)]->name;
+
+        collectionDragOutActive_ = false;
+        dragOutCollectionId_.clear();
+        dragOutEntryIndex_ = 0;
+        dragOutEntry_ = {};
+        dragOutFromFolder_ = false;
+
+        auto removeTempPreview = [&]()
+        {
+            const int idx = FindItemIndex(items_, kCollectionDragOutId);
+            if (idx >= 0)
+            {
+                items_.erase(items_.begin() + idx);
+                RebuildItemPointers();
+            }
+            UpdateSurfaceAndGeometry();
+            RepositionWindow();
+        };
+
+        auto removeFromSourceCollection = [&](bool keepIconFile)
+        {
+            if (fromFolder)
+            {
+                return;
+            }
+            const int srcIdx = FindItemIndex(items_, srcCollectionId.c_str());
+            if (srcIdx >= 0
+                && srcIdx < static_cast<int>(items_.size())
+                && items_[static_cast<size_t>(srcIdx)]->kind == DockItemKind::Collection
+                && srcEntryIndex < items_[static_cast<size_t>(srcIdx)]->collectionEntries.size())
+            {
+                if (keepIconFile)
+                {
+                    items_[static_cast<size_t>(srcIdx)]->collectionEntries[srcEntryIndex].iconFile.clear();
+                }
+                RemoveEntryFromCollection(static_cast<size_t>(srcIdx), srcEntryIndex);
+            }
+        };
+
+        // 1. Dropped back onto the same collection -> cancel.
+        if (dropCollection >= 0
+            && dropCollection == CollectionTargetAt(x, y)
+            && dropCollection < static_cast<int>(items_.size())
+            && items_[static_cast<size_t>(dropCollection)]->id == srcCollectionId)
+        {
+            removeTempPreview();
+            return;
+        }
+
+        // 2. Dropped outside the dock -> confirm removal from custom collection.
+        const D2D1_POINT_2F physical = dockTransform_.ToPhysical(x, y);
+        if (!HitTest(physical.x, physical.y))
+        {
+            removeTempPreview();
+            if (!fromFolder)
+            {
+                const std::wstring message = config_.settings.englishLanguage
+                    ? L"Remove \u201C" + entryName + L"\u201D from the collection?"
+                    : L"确定要将“" + entryName + L"”从合集中移除吗？";
+                if (ShowAlert(UiText(L"移出合集"), message, L"移除", L"取消"))
+                {
+                    removeFromSourceCollection(false);
+                }
+            }
+            return;
+        }
+
+        // 3. Dropped on the dock (either onto another item/collection or into a slot).
+        // Promote the preview item into a real pinned item first.
+        DockItem& promoted = *items_[static_cast<size_t>(from)];
+        const std::wstring seed = !promoted.targetPath.empty()
+            ? promoted.targetPath : promoted.resolvedPath;
+        promoted.id = MakeStableId(seed + L"#" + std::to_wstring(GetTickCount64()));
+        if (promoted.iconFile.empty() && promoted.iconSource)
+        {
+            const std::wstring file = MakeCollectionIconFile(promoted.id);
+            if (icons_.SaveToCache(promoted.iconSource.Get(),
+                                   GetIconCacheDir() + L"\\" + file))
+            {
+                promoted.iconFile = file;
+            }
+        }
+
+        // Dropped onto another custom collection or pinned item -> merge/move into it.
+        if (dropCollection >= 0 && dropCollection == CollectionTargetAt(x, y))
+        {
+            const std::wstring targetId = items_[static_cast<size_t>(dropCollection)]->id;
+            removeFromSourceCollection(true);
+            const int curFrom = FindItemIndex(items_, promoted.id.c_str());
+            const int curTarget = FindItemIndex(items_, targetId.c_str());
+            if (curFrom >= 0 && curTarget >= 0 && curFrom != curTarget)
+            {
+                MovePinnedItemIntoCollection(
+                    static_cast<size_t>(curFrom),
+                    static_cast<size_t>(curTarget));
+            }
+            return;
+        }
+
+        // Compute desired dock slot and move the promoted item there.
+        int firstPinned = -1;
+        int pinnedCount = 0;
+        int beforeDrop = 0;
+        for (int i = 0; i < static_cast<int>(items_.size()); ++i)
+        {
+            if (items_[static_cast<size_t>(i)]->group() != DockItem::Group::Launchers)
+            {
+                continue;
+            }
+            if (firstPinned < 0)
+            {
+                firstPinned = i;
+            }
+            if (i != from && x > items_[static_cast<size_t>(i)]->centerX)
+            {
+                ++beforeDrop;
+            }
+            ++pinnedCount;
+        }
+
+        if (firstPinned >= 0 && pinnedCount > 1)
+        {
+            const int target = std::clamp(
+                firstPinned + beforeDrop, firstPinned,
+                firstPinned + pinnedCount - 1);
+            if (target != from)
+            {
+                auto moved = std::move(items_[static_cast<size_t>(from)]);
+                items_.erase(items_.begin() + from);
+                items_.insert(items_.begin() + target, std::move(moved));
+                RebuildItemPointers();
+            }
+        }
+
+        removeFromSourceCollection(true);
+        SaveConfiguration();
+        UpdateSurfaceAndGeometry();
+        RepositionWindow();
+        return;
+    }
 
     if (dropCollection >= 0 && dropCollection == CollectionTargetAt(x, y))
     {

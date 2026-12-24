@@ -607,6 +607,8 @@ DockConfig Config::Load()
                         ? sub.Find("resolvedPath")->AsString() : std::string());
                     subEntry.arguments = Utf8ToWide(sub.Find("arguments")
                         ? sub.Find("arguments")->AsString() : std::string());
+                    subEntry.appUserModelId = Utf8ToWide(sub.Find("appUserModelId")
+                        ? sub.Find("appUserModelId")->AsString() : std::string());
                     subEntry.iconFile = Utf8ToWide(sub.Find("icon")
                         ? sub.Find("icon")->AsString() : std::string());
                     if (!subEntry.path.empty())
@@ -1009,6 +1011,11 @@ bool Config::Save(const DockConfig& config)
                 subObj.Set("resolvedPath",
                            json::Value(WideToUtf8(sub.resolvedPath)));
                 subObj.Set("arguments", json::Value(WideToUtf8(sub.arguments)));
+                if (!sub.appUserModelId.empty())
+                {
+                    subObj.Set("appUserModelId",
+                               json::Value(WideToUtf8(sub.appUserModelId)));
+                }
                 subObj.Set("icon", json::Value(WideToUtf8(sub.iconFile)));
                 colItems.PushBack(std::move(subObj));
             }

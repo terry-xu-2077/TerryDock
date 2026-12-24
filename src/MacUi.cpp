@@ -1411,8 +1411,9 @@ private:
             }
         }
 
-        if (drag_.active && levels_[drag_.level].get() == &level
-            && drag_.rangeStart >= 0 && drag_.rangeEnd >= drag_.rangeStart)
+        if (drag_.active && options_.onReorder
+            && levels_[drag_.level].get() == &level
+            && drag_.rangeStart >= 0 && drag_.rangeEnd > drag_.rangeStart)
         {
             float lineY = 0.0f;
             if (drag_.insertIndex <= drag_.rangeStart)
@@ -1657,7 +1658,7 @@ private:
 
     bool IsReorderable(const MenuItem& item) const
     {
-        return options_.onReorder
+        return (options_.onReorder || options_.onDragOut)
             && options_.reorderIdMax >= options_.reorderIdMin
             && item.type == MenuItem::Type::Command
             && item.enabled
@@ -1708,7 +1709,7 @@ private:
 
     void CommitDrag()
     {
-        if (!drag_.active || drag_.level < 0
+        if (!drag_.active || !options_.onReorder || drag_.level < 0
             || drag_.level >= static_cast<int>(levels_.size()))
         {
             return;
@@ -1793,7 +1794,27 @@ private:
                 }
                 if (drag_.active)
                 {
-                    UpdateDragInsert(point);
+                    if (options_.onDragOut
+                        && drag_.level >= 0
+                        && drag_.level < static_cast<int>(levels_.size()))
+                    {
+                        Level& level = *levels_[drag_.level];
+                        RECT expanded = level.body;
+                        InflateRect(&expanded, 14, 14);
+                        if (!PtInRect(&expanded, point)
+                            && drag_.dragIndex >= 0
+                            && drag_.dragIndex < static_cast<int>(level.ownedItems.size()))
+                        {
+                            const UINT draggedId = level.ownedItems[drag_.dragIndex].id;
+                            options_.onDragOut(draggedId, point);
+                            Finish(0);
+                            break;
+                        }
+                    }
+                    if (options_.onReorder)
+                    {
+                        UpdateDragInsert(point);
+                    }
                     break;
                 }
             }
@@ -2086,7 +2107,7 @@ Form::Control& Form::NewControl(Kind kind, std::wstring label)
     control->label = std::move(label);
     Section& section = CurrentSection();
     control->page = static_cast<int>(pages_.size()) - 1;
-    if (kind == Kind::Header || kind == Kind::Paragraph)
+    if (kind == Kind::Header || kind == Kind::Paragraph || kind == Kind::DropZone)
     {
         section.plain = true;
     }
@@ -2217,6 +2238,17 @@ Form::Control& Form::AddIconGrid(std::wstring emptyText,
     control.gridProvider = std::move(provider);
     control.onGridSelect = std::move(onSelect);
     control.onGridRemove = std::move(onRemove);
+    return control;
+}
+
+Form::Control& Form::AddDropZone(std::wstring title,
+                                 std::wstring subtitle,
+                                 std::function<void()> onClick)
+{
+    Control& control = NewControl(Kind::DropZone, std::move(title));
+    control.sublabel = std::move(subtitle);
+    control.onButton = std::move(onClick);
+    control.acceptDropHighlight = true;
     return control;
 }
 
@@ -2493,6 +2525,20 @@ void Form::HandleDropPaths(std::vector<std::wstring> paths)
         onDropFiles(paths);
         Refresh();
     }
+}
+
+void Form::HandlePaste()
+{
+    if (!onPaste)
+    {
+        return;
+    }
+    if (canPaste && !canPaste())
+    {
+        return;
+    }
+    onPaste();
+    Refresh();
 }
 
 bool Form::Create(const Options& options)
@@ -2944,13 +2990,14 @@ void Form::LayoutPage(Page& page)
                 }
                 break;
             }
+            case Kind::DropZone: h = 104.0f; break;
             case Kind::Header: h = c.imageSize + 16.0f; break;
             case Kind::Paragraph:
                 h = MeasureHeight(c.label, wrap_.Get(), innerW - 8.0f) + 10.0f;
                 break;
             default: break;
             }
-            if (!c.sublabel.empty())
+            if (c.kind != Kind::DropZone && !c.sublabel.empty())
             {
                 h += 14.0f;
             }
@@ -3059,6 +3106,7 @@ void Form::LayoutPage(Page& page)
             }
             case Kind::ItemList:
             case Kind::IconGrid:
+            case Kind::DropZone:
                 c.box = c.row;
                 break;
             case Kind::Header:
@@ -3600,7 +3648,8 @@ void Form::DrawControl(Control& c)
 
     // --- label --------------------------------------------------------------
     if (c.kind != Kind::Header && c.kind != Kind::Paragraph
-        && c.kind != Kind::ItemList && c.kind != Kind::IconGrid)
+        && c.kind != Kind::ItemList && c.kind != Kind::IconGrid
+        && c.kind != Kind::DropZone)
     {
         const float labelLeft = c.row.left + kRowPadX + indentPx;
         const float labelRight = c.kind == Kind::Info
@@ -4297,6 +4346,57 @@ void Form::DrawControl(Control& c)
         break;
     }
 
+    case Kind::DropZone:
+    {
+        const D2D1_RECT_F box = Inflate(c.row, -1.0f, -2.0f);
+        const bool isDrag = dragHover_ && c.acceptDropHighlight;
+        const bool isHover = !isDrag && hover_.target == Target::Control
+            && hover_.index >= 0 && controls_[hover_.index].get() == &c;
+        const D2D1_COLOR_F fill = isDrag
+            ? Fade(p.accent, p.dark ? 0.16f : 0.10f)
+            : (pressed
+                   ? Fade(p.controlPressed, 0.85f)
+                   : (isHover
+                          ? Mix(Fade(p.card, 0.90f), p.accent, 0.08f)
+                          : Fade(p.card, p.dark ? 0.68f : 0.85f)));
+        FillRound(box, 10.0f, fill);
+
+        const D2D1_COLOR_F border = isDrag
+            ? Mix(p.controlBorder, p.accent, 0.85f)
+            : (isHover
+                   ? Mix(p.controlBorder, p.accent, 0.45f)
+                   : Fade(p.controlBorder, 0.85f));
+        brush_->SetColor(border);
+        target_->DrawRoundedRectangle(
+            D2D1::RoundedRect(box, 10.0f, 10.0f),
+            brush_.Get(), isDrag ? 1.75f : 1.25f, DashedStroke());
+
+        const float cx = (box.left + box.right) * 0.5f;
+        const float iconCenterY = box.top + 27.0f;
+        DrawDropIcon(target_.Get(), brush_.Get(), cx, iconCenterY, 22.0f,
+                     (isDrag || isHover) ? p.accent : p.secondaryText);
+
+        if (c.sublabel.empty())
+        {
+            Text(c.label, body_.Get(),
+                 D2D1::RectF(box.left + 16.0f, box.top + 48.0f,
+                             box.right - 16.0f, box.bottom - 10.0f),
+                 Fade(p.text, a), DWRITE_TEXT_ALIGNMENT_CENTER);
+        }
+        else
+        {
+            Text(c.label, body_.Get(),
+                 D2D1::RectF(box.left + 16.0f, box.top + 46.0f,
+                             box.right - 16.0f, box.top + 68.0f),
+                 Fade(p.text, a), DWRITE_TEXT_ALIGNMENT_CENTER);
+            Text(c.sublabel, small_.Get(),
+                 D2D1::RectF(box.left + 16.0f, box.top + 68.0f,
+                             box.right - 16.0f, box.bottom - 8.0f),
+                 Fade(p.secondaryText, a), DWRITE_TEXT_ALIGNMENT_CENTER);
+        }
+        break;
+    }
+
     case Kind::Info:
         if (c.caption)
         {
@@ -4584,6 +4684,16 @@ Form::Hit Form::HitTest(float x, float y) const
         }
         case Kind::IconGrid:
         {
+            if (c.gridCache.empty())
+            {
+                if (c.acceptDropHighlight && onPaste
+                    && (!canPaste || canPaste())
+                    && Contains(Inflate(c.row, -12.0f, -10.0f), px, py))
+                {
+                    return Hit{Target::Control, static_cast<int>(i)};
+                }
+                break;
+            }
             const float viewH = Height(Viewport());
             for (size_t r = 0; r < c.gridCache.size(); ++r)
             {
@@ -4609,6 +4719,12 @@ Form::Hit Form::HitTest(float x, float y) const
             }
             break;
         }
+        case Kind::DropZone:
+            if (Contains(c.row, px, py))
+            {
+                return Hit{Target::Control, static_cast<int>(i)};
+            }
+            break;
         default:
             break;
         }
@@ -5029,6 +5145,14 @@ void Form::OnKey(WPARAM key)
         }
         return;
 
+    case 'V':
+        if (control)
+        {
+            HandlePaste();
+            return;
+        }
+        return;
+
     case VK_RETURN:
         if (focusVisible_ && focus_.target == Target::Footer)
         {
@@ -5236,6 +5360,25 @@ void Form::Activate(const Hit& hit)
         }
         break;
 
+    case Kind::DropZone:
+        if (control.onButton)
+        {
+            control.onButton();
+            Invalidate();
+        }
+        else
+        {
+            HandlePaste();
+        }
+        break;
+
+    case Kind::IconGrid:
+        if (control.gridCache.empty())
+        {
+            HandlePaste();
+        }
+        break;
+
     case Kind::Switch:
         if (control.boolValue)
         {
@@ -5421,6 +5564,28 @@ LRESULT CALLBACK Form::EditSubclassProc(HWND hwnd, UINT message, WPARAM wParam,
                                         LPARAM lParam, UINT_PTR, DWORD_PTR data)
 {
     auto* self = reinterpret_cast<Form*>(data);
+    if (message == WM_KEYDOWN && wParam == 'V'
+        && (GetKeyState(VK_CONTROL) & 0x8000) != 0)
+    {
+        if (self && self->hwnd_ && self->onPaste
+            && (!self->canPaste || self->canPaste()))
+        {
+            const bool readOnly =
+                (GetWindowLongW(hwnd, GWL_STYLE) & ES_READONLY) != 0;
+            const UINT pngFmt = RegisterClipboardFormatW(L"PNG");
+            const bool hasMediaOrFiles =
+                IsClipboardFormatAvailable(CF_HDROP)
+                || IsClipboardFormatAvailable(CF_DIBV5)
+                || IsClipboardFormatAvailable(CF_DIB)
+                || IsClipboardFormatAvailable(CF_BITMAP)
+                || (pngFmt != 0 && IsClipboardFormatAvailable(pngFmt));
+            if (readOnly || hasMediaOrFiles)
+            {
+                self->HandlePaste();
+                return 0;
+            }
+        }
+    }
     if (message == WM_KEYDOWN
         && (wParam == VK_TAB || wParam == VK_RETURN || wParam == VK_ESCAPE))
     {

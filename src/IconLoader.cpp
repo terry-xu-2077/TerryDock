@@ -1095,60 +1095,17 @@ ComPtr<IWICBitmap> IconLoader::LoadFromCache(const std::wstring& file)
     return bitmap;
 }
 
-ComPtr<IWICBitmap> IconLoader::LoadImageFile(const std::wstring& path,
-                                             unsigned int targetSize)
+ComPtr<IWICBitmap> IconLoader::FitBitmapSource(IWICBitmapSource* source,
+                                               unsigned int targetSize)
 {
-    if (!wic_ || path.empty() || !FileExists(path))
+    if (!wic_ || !source)
     {
         return {};
     }
 
-    ComPtr<IWICBitmapDecoder> decoder;
-    if (FAILED(wic_->CreateDecoderFromFilename(
-            path.c_str(),
-            nullptr,
-            GENERIC_READ,
-            WICDecodeMetadataCacheOnLoad,
-            decoder.AddressOf())))
-    {
-        return {};
-    }
-
-    UINT frameCount = 0;
-    if (FAILED(decoder->GetFrameCount(&frameCount)) || frameCount == 0)
-    {
-        return {};
-    }
-
-    ComPtr<IWICBitmapFrameDecode> bestFrame;
-    unsigned int bestDim = 0;
     unsigned int bestW = 0;
     unsigned int bestH = 0;
-
-    for (UINT i = 0; i < frameCount; ++i)
-    {
-        ComPtr<IWICBitmapFrameDecode> frame;
-        if (FAILED(decoder->GetFrame(i, frame.AddressOf())) || !frame)
-        {
-            continue;
-        }
-        unsigned int fw = 0;
-        unsigned int fh = 0;
-        if (FAILED(frame->GetSize(&fw, &fh)) || fw == 0 || fh == 0)
-        {
-            continue;
-        }
-        const unsigned int dim = (std::max)(fw, fh);
-        if (!bestFrame || dim >= bestDim)
-        {
-            bestFrame = std::move(frame);
-            bestDim = dim;
-            bestW = fw;
-            bestH = fh;
-        }
-    }
-
-    if (!bestFrame)
+    if (FAILED(source->GetSize(&bestW, &bestH)) || bestW == 0 || bestH == 0)
     {
         return {};
     }
@@ -1160,7 +1117,7 @@ ComPtr<IWICBitmap> IconLoader::LoadImageFile(const std::wstring& path,
     }
 
     if (FAILED(converter->Initialize(
-            bestFrame.Get(),
+            source,
             GUID_WICPixelFormat32bppPBGRA,
             WICBitmapDitherTypeNone,
             nullptr,
@@ -1265,6 +1222,341 @@ ComPtr<IWICBitmap> IconLoader::LoadImageFile(const std::wstring& path,
     }
 
     return canvas;
+}
+
+ComPtr<IWICBitmap> IconLoader::LoadImageFile(const std::wstring& path,
+                                             unsigned int targetSize)
+{
+    if (!wic_ || path.empty() || !FileExists(path))
+    {
+        return {};
+    }
+
+    ComPtr<IWICBitmapDecoder> decoder;
+    if (FAILED(wic_->CreateDecoderFromFilename(
+            path.c_str(),
+            nullptr,
+            GENERIC_READ,
+            WICDecodeMetadataCacheOnLoad,
+            decoder.AddressOf())))
+    {
+        return {};
+    }
+
+    UINT frameCount = 0;
+    if (FAILED(decoder->GetFrameCount(&frameCount)) || frameCount == 0)
+    {
+        return {};
+    }
+
+    ComPtr<IWICBitmapFrameDecode> bestFrame;
+    unsigned int bestDim = 0;
+
+    for (UINT i = 0; i < frameCount; ++i)
+    {
+        ComPtr<IWICBitmapFrameDecode> frame;
+        if (FAILED(decoder->GetFrame(i, frame.AddressOf())) || !frame)
+        {
+            continue;
+        }
+        unsigned int fw = 0;
+        unsigned int fh = 0;
+        if (FAILED(frame->GetSize(&fw, &fh)) || fw == 0 || fh == 0)
+        {
+            continue;
+        }
+        const unsigned int dim = (std::max)(fw, fh);
+        if (!bestFrame || dim >= bestDim)
+        {
+            bestFrame = std::move(frame);
+            bestDim = dim;
+        }
+    }
+
+    return FitBitmapSource(bestFrame.Get(), targetSize);
+}
+
+ComPtr<IWICBitmap> IconLoader::LoadImageFromMemory(const void* data,
+                                                   size_t byteSize,
+                                                   unsigned int targetSize)
+{
+    if (!wic_ || !data || byteSize == 0 || byteSize > 64u * 1024u * 1024u)
+    {
+        return {};
+    }
+
+    ComPtr<IWICStream> stream;
+    if (FAILED(wic_->CreateStream(stream.AddressOf())) || !stream)
+    {
+        return {};
+    }
+
+    if (FAILED(stream->InitializeFromMemory(
+            static_cast<BYTE*>(const_cast<void*>(data)),
+            static_cast<DWORD>(byteSize))))
+    {
+        return {};
+    }
+
+    ComPtr<IWICBitmapDecoder> decoder;
+    if (FAILED(wic_->CreateDecoderFromStream(
+            stream.Get(),
+            nullptr,
+            WICDecodeMetadataCacheOnLoad,
+            decoder.AddressOf()))
+        || !decoder)
+    {
+        return {};
+    }
+
+    UINT frameCount = 0;
+    if (FAILED(decoder->GetFrameCount(&frameCount)) || frameCount == 0)
+    {
+        return {};
+    }
+
+    ComPtr<IWICBitmapFrameDecode> bestFrame;
+    unsigned int bestDim = 0;
+    for (UINT i = 0; i < frameCount; ++i)
+    {
+        ComPtr<IWICBitmapFrameDecode> frame;
+        if (FAILED(decoder->GetFrame(i, frame.AddressOf())) || !frame)
+        {
+            continue;
+        }
+        unsigned int fw = 0;
+        unsigned int fh = 0;
+        if (FAILED(frame->GetSize(&fw, &fh)) || fw == 0 || fh == 0)
+        {
+            continue;
+        }
+        const unsigned int dim = (std::max)(fw, fh);
+        if (!bestFrame || dim >= bestDim)
+        {
+            bestFrame = std::move(frame);
+            bestDim = dim;
+        }
+    }
+
+    return FitBitmapSource(bestFrame.Get(), targetSize);
+}
+
+ComPtr<IWICBitmap> IconLoader::LoadImageFromClipboard(
+    HWND owner,
+    unsigned int targetSize,
+    std::vector<std::wstring>* outFilePaths,
+    std::wstring* outLabel)
+{
+    if (!wic_ || !OpenClipboard(owner))
+    {
+        return {};
+    }
+
+    struct ClipboardGuard
+    {
+        ~ClipboardGuard() { CloseClipboard(); }
+    } guard;
+
+    // 1. Copied files from Explorer (CF_HDROP).
+    if (IsClipboardFormatAvailable(CF_HDROP))
+    {
+        HANDLE hDrop = GetClipboardData(CF_HDROP);
+        if (hDrop)
+        {
+            std::vector<std::wstring> paths;
+            const HDROP drop = static_cast<HDROP>(hDrop);
+            const UINT count = DragQueryFileW(drop, 0xFFFFFFFFu, nullptr, 0);
+            for (UINT i = 0; i < count; ++i)
+            {
+                const UINT len = DragQueryFileW(drop, i, nullptr, 0);
+                if (len > 0)
+                {
+                    std::wstring p(len + 1, L'\0');
+                    DragQueryFileW(drop, i, p.data(), len + 1);
+                    p.resize(len);
+                    paths.push_back(std::move(p));
+                }
+            }
+            if (!paths.empty())
+            {
+                if (outFilePaths)
+                {
+                    *outFilePaths = std::move(paths);
+                    return {};
+                }
+                for (const std::wstring& p : paths)
+                {
+                    ComPtr<IWICBitmap> bmp = LoadImageFile(p, targetSize);
+                    if (!bmp)
+                    {
+                        bmp = Inspect(p, targetSize).icon;
+                    }
+                    if (bmp)
+                    {
+                        if (outLabel)
+                        {
+                            *outLabel = GetFileName(p);
+                        }
+                        return bmp;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Registered "PNG" format (preserves alpha from browsers/design tools).
+    const UINT pngFmt = RegisterClipboardFormatW(L"PNG");
+    if (pngFmt != 0 && IsClipboardFormatAvailable(pngFmt))
+    {
+        HANDLE hMem = GetClipboardData(pngFmt);
+        if (hMem)
+        {
+            const SIZE_T bytes = GlobalSize(hMem);
+            const void* ptr = GlobalLock(hMem);
+            ComPtr<IWICBitmap> bmp;
+            if (ptr && bytes > 0)
+            {
+                bmp = LoadImageFromMemory(ptr, static_cast<size_t>(bytes), targetSize);
+            }
+            if (ptr)
+            {
+                GlobalUnlock(hMem);
+            }
+            if (bmp)
+            {
+                return bmp;
+            }
+        }
+    }
+
+    // 3. CF_DIBV5 / CF_DIB (Windows screenshots, Snipping Tool, browsers, Paint).
+    const UINT dibFormats[] = {CF_DIBV5, CF_DIB};
+    for (UINT fmt : dibFormats)
+    {
+        if (!IsClipboardFormatAvailable(fmt))
+        {
+            continue;
+        }
+        HANDLE hMem = GetClipboardData(fmt);
+        if (!hMem)
+        {
+            continue;
+        }
+        const SIZE_T bytes = GlobalSize(hMem);
+        const auto* raw = static_cast<const unsigned char*>(GlobalLock(hMem));
+        ComPtr<IWICBitmap> bmp;
+        if (raw && bytes >= sizeof(BITMAPINFOHEADER))
+        {
+            const auto* bih = reinterpret_cast<const BITMAPINFOHEADER*>(raw);
+            if (bih->biSize >= sizeof(BITMAPINFOHEADER)
+                && bih->biSize <= bytes
+                && bih->biWidth > 0
+                && bih->biHeight != 0)
+            {
+                DWORD colorTableBytes = 0;
+                if (bih->biBitCount <= 8)
+                {
+                    const DWORD used = bih->biClrUsed ? bih->biClrUsed : (1u << bih->biBitCount);
+                    colorTableBytes = used * sizeof(RGBQUAD);
+                }
+                else if (bih->biCompression == BI_BITFIELDS
+                         && bih->biSize == sizeof(BITMAPINFOHEADER))
+                {
+                    colorTableBytes = 3u * sizeof(DWORD);
+                }
+
+                const size_t pixelOffset = bih->biSize + colorTableBytes;
+                if (pixelOffset < bytes)
+                {
+                    // Wrap DIB in a BITMAPFILEHEADER so WIC decodes all bit depths
+                    // and BITMAPV5HEADER alpha masks cleanly.
+                    std::vector<unsigned char> fileBuf(sizeof(BITMAPFILEHEADER) + bytes);
+                    BITMAPFILEHEADER bfh{};
+                    bfh.bfType = 0x4D42; // 'BM'
+                    bfh.bfSize = static_cast<DWORD>(fileBuf.size());
+                    bfh.bfOffBits = static_cast<DWORD>(sizeof(BITMAPFILEHEADER) + pixelOffset);
+                    std::memcpy(fileBuf.data(), &bfh, sizeof(bfh));
+                    std::memcpy(fileBuf.data() + sizeof(bfh), raw, bytes);
+                    bmp = LoadImageFromMemory(fileBuf.data(), fileBuf.size(), targetSize);
+                }
+            }
+        }
+        if (raw)
+        {
+            GlobalUnlock(hMem);
+        }
+        if (bmp)
+        {
+            return bmp;
+        }
+    }
+
+    // 4. CF_BITMAP fallback.
+    if (IsClipboardFormatAvailable(CF_BITMAP))
+    {
+        HBITMAP hbmp = static_cast<HBITMAP>(GetClipboardData(CF_BITMAP));
+        if (hbmp)
+        {
+            ComPtr<IWICBitmap> raw = BitmapFromHBitmap(hbmp);
+            if (raw)
+            {
+                return FitBitmapSource(raw.Get(), targetSize);
+            }
+        }
+    }
+
+    // 5. Local file path copied as text.
+    if (IsClipboardFormatAvailable(CF_UNICODETEXT))
+    {
+        HANDLE hText = GetClipboardData(CF_UNICODETEXT);
+        if (hText)
+        {
+            const wchar_t* text = static_cast<const wchar_t*>(GlobalLock(hText));
+            std::wstring candidate;
+            if (text)
+            {
+                candidate = text;
+                GlobalUnlock(hText);
+            }
+            while (!candidate.empty()
+                   && (candidate.front() == L' ' || candidate.front() == L'\t'
+                       || candidate.front() == L'\r' || candidate.front() == L'\n'
+                       || candidate.front() == L'"'))
+            {
+                candidate.erase(candidate.begin());
+            }
+            while (!candidate.empty()
+                   && (candidate.back() == L' ' || candidate.back() == L'\t'
+                       || candidate.back() == L'\r' || candidate.back() == L'\n'
+                       || candidate.back() == L'"'))
+            {
+                candidate.pop_back();
+            }
+            if (!candidate.empty() && FileExists(candidate))
+            {
+                if (outFilePaths)
+                {
+                    outFilePaths->push_back(candidate);
+                    return {};
+                }
+                ComPtr<IWICBitmap> bmp = LoadImageFile(candidate, targetSize);
+                if (!bmp)
+                {
+                    bmp = Inspect(candidate, targetSize).icon;
+                }
+                if (bmp)
+                {
+                    if (outLabel)
+                    {
+                        *outLabel = GetFileName(candidate);
+                    }
+                    return bmp;
+                }
+            }
+        }
+    }
+
+    return {};
 }
 
 ComPtr<IWICBitmap> IconLoader::RenderEmojiIcon(const std::wstring& emoji,

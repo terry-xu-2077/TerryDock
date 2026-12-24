@@ -22,6 +22,7 @@ namespace ld
 {
 
 inline constexpr wchar_t kExternalDragPreviewId[] = L"__external_drag_preview__";
+inline constexpr wchar_t kCollectionDragOutId[] = L"__collection_drag_out__";
 inline constexpr D2D1_COLOR_F kDefaultPlateTop{1.0f, 1.0f, 1.0f, 1.0f};
 inline constexpr float kNameBubbleVisualBaseline = 1.25f;
 inline constexpr float kBubbleGap = 12.0f;

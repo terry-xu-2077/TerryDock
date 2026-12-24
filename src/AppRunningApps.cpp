@@ -119,12 +119,19 @@ void App::ApplyProcessQuery()
         }
         const size_t i = nextPin++;
 
+        const bool sharedHost =
+            AppLauncher::IsApplicationFrameHostPath(item.processName)
+            || AppLauncher::IsApplicationFrameHostPath(item.resolvedPath);
+
         // Keep the black-dot contract useful: if the process scanner says an
         // app is running but the strict taskbar-window pass found nothing,
         // make one more pass for a normal visible top-level HWND. This gives
         // single-window/running pinned apps a DWM preview whenever Windows
         // exposes an actual window for them.
-        if (running[i] && item.windows.empty())
+        // Shared UWP hosts (ApplicationFrameHost.exe) stay alive even after a
+        // specific app is closed, so their running state must come strictly
+        // from live uncloaked windows matched by AUMID.
+        if (!sharedHost && running[i] && item.windows.empty())
         {
             if (HWND hwnd = AppLauncher::FindRunningWindow(item.processName))
             {
@@ -142,7 +149,7 @@ void App::ApplyProcessQuery()
             }
         }
 
-        const bool isRunning = running[i] || !item.windows.empty();
+        const bool isRunning = (!sharedHost && running[i]) || !item.windows.empty();
 
         if (!isRunning && item.hasAttention)
         {
@@ -241,6 +248,8 @@ void App::RefreshRunningApplications(const std::vector<RunningWindowInfo>& windo
             }
         }
 
+        const bool windowIsFrameHost =
+            AppLauncher::IsApplicationFrameHostPath(window.path);
         const std::wstring id = MakeStableId(window.path);
         for (auto& item : items_)
         {
@@ -249,9 +258,10 @@ void App::RefreshRunningApplications(const std::vector<RunningWindowInfo>& windo
                 continue;
             }
 
-            const bool samePath = item->id == id
-                || EqualsIgnoreCase(item->targetPath, window.path)
-                || EqualsIgnoreCase(item->resolvedPath, window.path);
+            const bool samePath = !windowIsFrameHost
+                && (item->id == id
+                    || EqualsIgnoreCase(item->targetPath, window.path)
+                    || EqualsIgnoreCase(item->resolvedPath, window.path));
             const bool samePackageIdentity =
                 !window.appUserModelId.empty()
                 && AppLauncher::MatchesPackagedAppId(
@@ -747,10 +757,20 @@ void App::RefreshRunningApplications(const std::vector<RunningWindowInfo>& windo
     if (geometryChanged)
     {
         pressedIndex_ = -1;
-        // An external file drag keeps following its preview item.
-        draggingIndex_ = externalDragActive_
-            ? FindItemIndex(items_, kExternalDragPreviewId) : -1;
+        // An external file drag or collection drag-out keeps following its preview item.
         if (externalDragActive_)
+        {
+            draggingIndex_ = FindItemIndex(items_, kExternalDragPreviewId);
+        }
+        else if (collectionDragOutActive_)
+        {
+            draggingIndex_ = FindItemIndex(items_, kCollectionDragOutId);
+        }
+        else
+        {
+            draggingIndex_ = -1;
+        }
+        if (externalDragActive_ || collectionDragOutActive_)
         {
             dragTargetIndex_ = std::clamp(
                 dragTargetIndex_, 0,

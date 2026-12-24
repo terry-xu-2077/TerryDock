@@ -39,6 +39,7 @@ public:
     bool IsExternalDragActive() const override { return externalDragActive_; }
     void OnMouseMove(float x, float y) override;
     void OnMouseButton(int button, bool down, float x, float y) override;
+    void OnCaptureLost() override;
     void OnDpiChanged(int dpi) override;
     void OnDisplayConfigurationChanged() override;
     void OnAppBarChanged() override;
@@ -204,6 +205,10 @@ private:
                                   bool forceFolderRescan = false);
     void AddMenuColorControls(ui::Form& form, bool& custom, COLORREF& color);
     void OpenCollectionMenu(size_t index);
+    void BeginCollectionEntryDragOut(const std::wstring& collectionId,
+                                     size_t entryIndex,
+                                     POINT screenPos);
+    void CancelCollectionDragOut();
     void LaunchCollectionEntry(const CollectionEntry& entry);
     void FinishExternalDrag(bool commit, float x, float y);
     void RemoveApplication(size_t index);
@@ -486,6 +491,10 @@ private:
     void EnsureEmojiLibraryLoaded();
     void ReloadCustomIconLibrary();
     int ImportFilesToIconLibrary(const std::vector<std::wstring>& paths);
+    int ImportClipboardToIconLibrary(HWND owner);
+    bool SaveBitmapToIconLibrary(IWICBitmap* bitmap,
+                                 const std::wstring& preferredStem,
+                                 const std::wstring& sourcePath = {});
     void RemoveCustomLibraryIcon(size_t index);
     std::vector<std::wstring> PickIconLibraryFiles();
     bool ShowIconLibraryPicker(HWND parentOwner,
@@ -566,6 +575,13 @@ private:
     bool externalDragActive_ = false;
     std::vector<std::wstring> externalDragPaths_;
     std::chrono::steady_clock::time_point lastExternalDragFrame_{};
+
+    bool collectionDragOutActive_ = false;
+    bool finishingDrag_ = false;
+    std::wstring dragOutCollectionId_;
+    size_t dragOutEntryIndex_ = 0;
+    CollectionEntry dragOutEntry_;
+    bool dragOutFromFolder_ = false;
     float tooltipPresence_ = 0.0f;
     std::wstring tooltipItemId_;
     float tooltipOpacity_ = 0.0f;

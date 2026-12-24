@@ -1081,6 +1081,13 @@ LRESULT DockWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
         // Never steal focus from the application the user is working in.
         return MA_NOACTIVATE;
 
+    case WM_CAPTURECHANGED:
+        if (host_ && reinterpret_cast<HWND>(lParam) != hwnd_)
+        {
+            host_->OnCaptureLost();
+        }
+        return 0;
+
     case WM_COMMAND:
         if (host_)
         {
