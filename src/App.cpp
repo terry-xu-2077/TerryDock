@@ -2402,30 +2402,8 @@ void App::CheckFullscreen()
 
                     if (coversMonitor)
                     {
-                        if (config_.settings.autoHide)
-                        {
-                            // In auto-hide mode rcWork often equals rcMonitor,
-                            // so frameless desktop apps (e.g. DingTalk/Qt/
-                            // WeChat) that maximize by sizing to rcWork without
-                            // WS_MAXIMIZE/WS_CAPTION/WS_THICKFRAME are
-                            // geometrically identical to borderless fullscreen.
-                            // Since the dock is already hidden, only suppress
-                            // the indicator bar and edge-reveal for exclusive
-                            // D3D fullscreen apps.
-                            QUERY_USER_NOTIFICATION_STATE quns =
-                                QUNS_ACCEPTS_NOTIFICATIONS;
-                            fullscreenCandidate =
-                                SUCCEEDED(SHQueryUserNotificationState(&quns))
-                                && quns == QUNS_RUNNING_D3D_FULL_SCREEN;
-                        }
-                        else
-                        {
-                            // A regular maximized desktop window is not
-                            // fullscreen, even on an auto-hidden taskbar setup
-                            // where rcWork can nearly equal rcMonitor.
-                            fullscreenCandidate =
-                                !IsOrdinaryMaximizedWindow(root);
-                        }
+                        fullscreenCandidate = IsFullscreenWindow(
+                            root, monitorInfo, config_.settings.autoHide);
                     }
                 }
             }

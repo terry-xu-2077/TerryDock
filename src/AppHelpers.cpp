@@ -48,42 +48,120 @@ bool RectCovers(const RECT& outer, const RECT& inner, LONG tolerance)
         && outer.bottom >= inner.bottom - tolerance;
 }
 
-bool IsOrdinaryMaximizedWindow(HWND hwnd)
+namespace
 {
-    // Respect exclusive D3D fullscreen (games/media players) even if the
-    // window also happens to carry WS_MAXIMIZE.
-    QUERY_USER_NOTIFICATION_STATE notificationState = QUNS_ACCEPTS_NOTIFICATIONS;
-    if (SUCCEEDED(SHQueryUserNotificationState(&notificationState))
-        && notificationState == QUNS_RUNNING_D3D_FULL_SCREEN)
+
+bool IsBrowserWindow(HWND hwnd)
+{
+    const std::wstring exeName = WindowProcessName(hwnd);
+    if (exeName.empty())
     {
         return false;
     }
 
+    static constexpr const wchar_t* kBrowserExecutables[] = {
+        L"chrome.exe",
+        L"msedge.exe",
+        L"firefox.exe",
+        L"brave.exe",
+        L"opera.exe",
+        L"vivaldi.exe",
+        L"arc.exe",
+        L"waterfox.exe",
+        L"zen.exe",
+        L"librewolf.exe",
+        L"floorp.exe",
+        L"thorium.exe",
+        L"chromium.exe",
+        L"360chrome.exe",
+        L"360chromex.exe",
+        L"360se.exe",
+        L"qqbrowser.exe",
+        L"sogouexplorer.exe",
+        L"ucbrowser.exe",
+        L"browser.exe",
+        L"whale.exe",
+    };
+
+    for (const wchar_t* browser : kBrowserExecutables)
+    {
+        if (_wcsicmp(exeName.c_str(), browser) == 0)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+bool IsFullscreenWindow(HWND hwnd, const MONITORINFO& monitorInfo,
+                        bool autoHide)
+{
+    // Exclusive D3D fullscreen (games/media players) is always fullscreen,
+    // even if the window also happens to carry WS_MAXIMIZE or runs while
+    // auto-hide is enabled.
+    QUERY_USER_NOTIFICATION_STATE notificationState = QUNS_ACCEPTS_NOTIFICATIONS;
+    if (SUCCEEDED(SHQueryUserNotificationState(&notificationState))
+        && notificationState == QUNS_RUNNING_D3D_FULL_SCREEN)
+    {
+        return true;
+    }
+
+    const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    const bool hasCaption = (style & WS_CAPTION) == WS_CAPTION;
+    const bool hasThickFrame = (style & WS_THICKFRAME) != 0;
+
+    // A window that still carries both a standard title bar and resize frame
+    // is a normal desktop window rather than fullscreen (for example, normal
+    // maximized Chrome/Electron/Win32 apps when rcWork nearly equals rcMonitor).
+    if (hasCaption && hasThickFrame)
+    {
+        return false;
+    }
+
+    // Mainstream browsers keep WS_CAPTION | WS_THICKFRAME when normally
+    // maximized and strip both when entering HTML5 video fullscreen or F11
+    // fullscreen (while often retaining WS_MAXIMIZE). Recognize this in both
+    // docked and auto-hide modes.
+    if (!hasCaption && !hasThickFrame && IsBrowserWindow(hwnd))
+    {
+        return true;
+    }
+
+    // In auto-hide mode rcWork often equals rcMonitor, so frameless desktop
+    // apps (e.g. DingTalk/Qt/WeChat) that maximize by sizing to rcWork without
+    // WS_MAXIMIZE/WS_CAPTION/WS_THICKFRAME are geometrically identical to
+    // borderless fullscreen. Since the dock is already hidden, only suppress
+    // the indicator bar and edge-reveal for D3D fullscreen or browser
+    // fullscreen handled above.
+    if (autoHide)
+    {
+        return false;
+    }
+
+    // In docked mode, when rcWork is strictly smaller than rcMonitor (the
+    // normal AppBar-reserved layout), ordinary maximized desktop windows are
+    // constrained to rcWork and never cover rcMonitor. A window covering
+    // rcMonitor without a full caption+thickframe is genuinely fullscreen,
+    // even if it retains WS_MAXIMIZE (e.g. Chromium or video players).
+    constexpr LONG kWorkTolerance = 2;
+    const bool workCoversMonitor = RectCovers(
+        monitorInfo.rcWork, monitorInfo.rcMonitor, kWorkTolerance);
+    if (!workCoversMonitor)
+    {
+        return true;
+    }
+
+    // Fallback when rcWork happens to equal rcMonitor in docked mode:
+    // reject zoomed windows to avoid misclassifying frameless maximized apps.
     WINDOWPLACEMENT placement{};
     placement.length = sizeof(placement);
     const bool maximized =
         IsZoomed(hwnd) != FALSE
         || (GetWindowPlacement(hwnd, &placement)
             && placement.showCmd == SW_SHOWMAXIMIZED);
-
-    if (maximized)
-    {
-        // True fullscreen apps (F11 browsers, video players, borderless games)
-        // intentionally clear WS_MAXIMIZE and size to rcMonitor, because
-        // SW_SHOWMAXIMIZED constrains windows to rcWork. Any zoomed window
-        // (including borderless / custom-titlebar Electron, Chromium, Qt, or
-        // UWP apps that omit WS_CAPTION or WS_THICKFRAME) is maximized, not
-        // fullscreen.
-        return true;
-    }
-
-    const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-
-    // A non-zoomed window that still has a standard title bar and resize frame
-    // (for example, a custom-chrome window sized to rcWork while the taskbar
-    // is auto-hidden) is also a normal desktop window rather than fullscreen.
-    return (style & WS_THICKFRAME) != 0
-        && (style & WS_CAPTION) == WS_CAPTION;
+    return !maximized;
 }
 
 std::wstring WindowProcessPath(HWND hwnd)

@@ -144,7 +144,8 @@ ComPtr<IWICBitmapSource> AsBitmapSource(IWICBitmap* bitmap);
 void SendShellShortcut(bool search);
 bool GetVisibleWindowBounds(HWND hwnd, RECT& bounds);
 bool RectCovers(const RECT& outer, const RECT& inner, LONG tolerance);
-bool IsOrdinaryMaximizedWindow(HWND hwnd);
+bool IsFullscreenWindow(HWND hwnd, const MONITORINFO& monitorInfo,
+                        bool autoHide);
 std::vector<HWND> FindBottomTaskbarsOnMonitor(HMONITOR targetMonitor);
 HWND ActiveDialogOwner(HWND fallback);
 bool SyncLaunchAtStartup(bool enabled);
