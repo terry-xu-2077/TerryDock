@@ -1945,14 +1945,13 @@ std::vector<CollectionEntry> EnumerateFolderCollectionEntries(
 
         const bool isDir =
             (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-        if (downloads)
+        if (downloads && !isDir)
         {
             const auto ext = GetFileExtension(fileName);
             if (ext == L".crdownload" || ext == L".part" || ext == L".tmp"
                 || ext == L".downloading" || ext == L".download" || ext == L".td"
                 || ext == L".xltd" || ext == L".aria2" || ext == L".bc!") continue;
         }
-        if (downloads && isDir) continue;
         std::wstring fullPath = base;
         if (!fullPath.empty() && fullPath.back() != L'\\')
         {

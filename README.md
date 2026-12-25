@@ -2,7 +2,7 @@
 
 面向 Windows 10 / Windows 11 的轻量级仿 macOS 风格桌面 Dock，纯 C++20 + Win32 + Direct2D 编写，单文件绿色运行，无需安装额外运行库。
 
-- **下载最新版（v1.0.0）**：[Releases · TerryDock v1.0.0](https://github.com/terry-xu-2077/TerryDock/releases/tag/v1.0.0)（[直接下载 `LightDock.exe`](https://github.com/terry-xu-2077/TerryDock/releases/download/v1.0.0/LightDock.exe)）
+- **下载最新版（v1.1.0）**：[Releases · TerryDock v1.1.0](https://github.com/terry-xu-2077/TerryDock/releases/tag/v1.1.0)（[直接下载 `LightDock.exe`](https://github.com/terry-xu-2077/TerryDock/releases/download/v1.1.0/LightDock.exe)）
 
 ---
 
@@ -37,7 +37,7 @@
 
 ## 快速使用
 
-1. 前往 [Releases](https://github.com/terry-xu-2077/TerryDock/releases/tag/v1.0.0) 下载 `LightDock.exe`。
+1. 前往 [Releases](https://github.com/terry-xu-2077/TerryDock/releases/tag/v1.1.0) 下载 `LightDock.exe`。
 2. 双击直接运行，无需安装。
 3. 常用交互：
 
