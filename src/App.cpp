@@ -425,11 +425,19 @@ int App::Run(HINSTANCE instance)
         CheckPointer();
         UpdateShellPopupPlacement();
         ApplyProcessQuery();
+        ApplyToastQuery();
 
         if (now - lastPoll_ >= std::chrono::duration<double>(kPollIntervalSeconds))
         {
             lastPoll_ = now;
             PollProcesses();
+        }
+
+        if (config_.settings.showUnreadBadges
+            && now - lastToastPoll_ >= std::chrono::seconds(3))
+        {
+            lastToastPoll_ = now;
+            PollToasts();
         }
 
         if (displayResyncPending_
@@ -522,6 +530,11 @@ bool App::Initialize(HINSTANCE instance)
     RebuildMetrics();
     UpdateBottomTaskbarBlocking();
     PollProcesses();
+    if (config_.settings.showUnreadBadges)
+    {
+        toastSeen_.Load();
+        PollToasts();
+    }
 
     window_.AddTrayIcon(MakeTrayIcon(GetSystemMetrics(SM_CXSMICON)), L"LightDock");
     trayService_.Initialize(instance_, icons_.Factory(), &icons_);

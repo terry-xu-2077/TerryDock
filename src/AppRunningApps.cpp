@@ -1,5 +1,6 @@
 #include "AppInternal.h"
 #include "GenieEffect.h"
+#include "NotificationBadges.h"
 
 namespace ld
 {
@@ -757,96 +758,7 @@ void App::RefreshRunningApplications(const std::vector<RunningWindowInfo>& windo
         items_.push_back(std::move(item));
     }
 
-    auto parseUnreadCount = [](const std::wstring& title) -> int
-    {
-        if (title.empty())
-        {
-            return 0;
-        }
-        auto extractBracketed = [](const std::wstring& s, size_t openPos,
-                                   wchar_t closeCh) -> int
-        {
-            size_t pos = openPos + 1;
-            int val = 0;
-            bool hasDigit = false;
-            while (pos < s.size() && s[pos] >= L'0' && s[pos] <= L'9')
-            {
-                val = (std::min)(999, val * 10 + (s[pos] - L'0'));
-                hasDigit = true;
-                ++pos;
-            }
-            if (!hasDigit)
-            {
-                return 0;
-            }
-            if (pos < s.size() && s[pos] == L'+')
-            {
-                ++pos;
-            }
-            if (pos < s.size() && s[pos] == closeCh)
-            {
-                return val;
-            }
-            return 0;
-        };
-
-        // Leading "(3) ..." or "[5] ..." (Chrome, Gmail, Slack, Discord, Teams).
-        size_t first = 0;
-        while (first < title.size() && title[first] == L' ')
-        {
-            ++first;
-        }
-        if (first < title.size())
-        {
-            if (title[first] == L'(')
-            {
-                const int n = extractBracketed(title, first, L')');
-                if (n > 0) return n;
-            }
-            else if (title[first] == L'[')
-            {
-                const int n = extractBracketed(title, first, L']');
-                if (n > 0) return n;
-            }
-        }
-
-        // Trailing "... (3)" or "...（5）" (WeChat, DingTalk, QQ, etc.).
-        size_t end = title.size();
-        while (end > 0 && title[end - 1] == L' ')
-        {
-            --end;
-        }
-        if (end >= 3)
-        {
-            const wchar_t last = title[end - 1];
-            const wchar_t openCh = last == L')' ? L'('
-                : (last == L'\uFF09' ? L'\uFF08' : L'\0');
-            if (openCh != L'\0')
-            {
-                const size_t openPos = title.rfind(openCh, end - 2);
-                if (openPos != std::wstring::npos && end - openPos <= 7)
-                {
-                    const int n = extractBracketed(title, openPos, last);
-                    if (n > 0) return n;
-                }
-            }
-        }
-        return 0;
-    };
-
-    for (auto& item : items_)
-    {
-        int unread = 0;
-        for (const DockWindowEntry& w : item->windows)
-        {
-            unread = (std::max)(unread, parseUnreadCount(w.title));
-        }
-        if (item->unreadCount != unread)
-        {
-            item->unreadCount = unread;
-            contentChanged = true;
-        }
-    }
+    UpdateUnreadBadges();
 
     RebuildItemPointers();
     if (restoredPinnedIdentity)
@@ -1116,6 +1028,142 @@ void App::OnWindowFlashed(HWND hwnd)
     }
 }
 
+void App::PollToasts()
+{
+    if (toastQuery_.valid() || exitRequested_ || !config_.settings.showUnreadBadges)
+    {
+        return;
+    }
+    toastQuery_ = QueueShellQuery<std::vector<ToastRecord>>(
+        []()
+        {
+            return QueryActionCenterToasts();
+        });
+}
+
+void App::ApplyToastQuery()
+{
+    if (!toastQuery_.valid() || exitRequested_)
+    {
+        return;
+    }
+    if (toastQuery_.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+    {
+        return;
+    }
+    activeToasts_ = toastQuery_.get();
+    UpdateUnreadBadges();
+}
+
+void App::UpdateUnreadBadges()
+{
+    if (!config_.settings.showUnreadBadges)
+    {
+        bool changed = false;
+        for (auto& item : items_)
+        {
+            if (item->unreadCount != 0)
+            {
+                item->unreadCount = 0;
+                changed = true;
+            }
+        }
+        if (changed)
+        {
+            needsRender_ = true;
+            WakeAnimation();
+        }
+        return;
+    }
+
+    if (!toastSeen_.IsLoaded())
+    {
+        toastSeen_.Load();
+    }
+
+    HWND fg = GetForegroundWindow();
+    if (fg)
+    {
+        HWND fgRoot = GetAncestor(fg, GA_ROOTOWNER);
+        if (fgRoot)
+        {
+            fg = fgRoot;
+        }
+    }
+
+    bool changed = false;
+    for (auto& item : items_)
+    {
+        int unread = 0;
+        const bool isAppItem = item->kind == DockItemKind::Pinned
+            || item->kind == DockItemKind::RunningTransient;
+        if (isAppItem && !IsBrowserApp(item->processName, item->appUserModelId))
+        {
+            if (IsMessagingApp(item->processName, item->appUserModelId))
+            {
+                for (const DockWindowEntry& w : item->windows)
+                {
+                    unread = (std::max)(unread, ParseImUnreadCountFromTitle(w.title));
+                }
+            }
+
+            if (!activeToasts_.empty())
+            {
+                const bool inFront = fg && std::any_of(
+                    item->windows.begin(), item->windows.end(),
+                    [fg](const DockWindowEntry& w)
+                    {
+                        HWND root = GetAncestor(w.hwnd, GA_ROOTOWNER);
+                        return w.hwnd == fg || root == fg;
+                    });
+
+                int freshToasts = 0;
+                std::vector<std::wstring> toMarkSeen;
+                for (const ToastRecord& toast : activeToasts_)
+                {
+                    if (!ToastMatchesApp(toast.primaryId, item->processName,
+                                         item->appUserModelId))
+                    {
+                        continue;
+                    }
+                    if (toast.arrivalTime > toastSeen_.SeenAt(toast.primaryId))
+                    {
+                        ++freshToasts;
+                        if (inFront
+                            && std::find(toMarkSeen.begin(), toMarkSeen.end(), toast.primaryId) == toMarkSeen.end())
+                        {
+                            toMarkSeen.push_back(toast.primaryId);
+                        }
+                    }
+                }
+
+                if (inFront && !toMarkSeen.empty())
+                {
+                    for (const std::wstring& id : toMarkSeen)
+                    {
+                        toastSeen_.MarkSeen(id);
+                    }
+                    freshToasts = 0;
+                }
+
+                unread = (std::max)(unread, freshToasts);
+            }
+        }
+
+        if (item->unreadCount != unread)
+        {
+            item->unreadCount = unread;
+            changed = true;
+        }
+    }
+
+    if (changed)
+    {
+        needsRender_ = true;
+        WakeAnimation();
+    }
+}
+
 void App::OnWindowActivated(HWND hwnd)
 {
     if (!hwnd)
@@ -1128,6 +1176,10 @@ void App::OnWindowActivated(HWND hwnd)
         if (item->hasAttention)
         {
             ClearItemAttention(*item);
+        }
+        if (config_.settings.showUnreadBadges && !activeToasts_.empty())
+        {
+            UpdateUnreadBadges();
         }
     }
 }

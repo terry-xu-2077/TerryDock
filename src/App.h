@@ -12,6 +12,7 @@
 #include "WindowPreview.h"
 #include "IconLoader.h"
 #include "Launcher.h"
+#include "NotificationBadges.h"
 #include "MacUi.h"
 #include "ProcessMonitor.h"
 #include "TrayService.h"
@@ -300,6 +301,9 @@ private:
     void Tick(double dt);
     void Render();
     void PollProcesses();
+    void PollToasts();
+    void ApplyToastQuery();
+    void UpdateUnreadBadges();
     void CheckPointer();
     float HoverStrength() const;
     void WakeAnimation();
@@ -691,6 +695,10 @@ private:
 
     std::chrono::steady_clock::time_point lastFrame_;
     std::chrono::steady_clock::time_point lastPoll_;
+    ToastSeenStore toastSeen_;
+    std::vector<ToastRecord> activeToasts_;
+    std::future<std::vector<ToastRecord>> toastQuery_;
+    std::chrono::steady_clock::time_point lastToastPoll_{};
     std::chrono::steady_clock::time_point lastDisplayCheck_;
     std::chrono::steady_clock::time_point lastFullscreenCheck_;
     int clockHour_ = -1;

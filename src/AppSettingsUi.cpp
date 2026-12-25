@@ -889,7 +889,17 @@ void App::PreviewSettings()
     s.hideIndicatorColor = HexOf(m.hideIndicatorColor);
     s.hideIndicatorOpacity = static_cast<float>(m.hideIndicatorOpacity) / 100.0f;
     s.notifyAttention = m.notifyAttention;
+    const bool unreadChanged = (s.showUnreadBadges != m.showUnreadBadges);
     s.showUnreadBadges = m.showUnreadBadges;
+    if (unreadChanged)
+    {
+        UpdateUnreadBadges();
+        if (s.showUnreadBadges)
+        {
+            lastToastPoll_ = std::chrono::steady_clock::now();
+            PollToasts();
+        }
+    }
     s.multiWindowDots = m.multiWindowDots;
     s.liquidGlassRim = m.liquidGlassRim;
     s.showOverFullscreen = m.showOverFullscreen;
@@ -1247,7 +1257,7 @@ bool App::ShowSettings(int initialPage)
     form.AddSwitch(UiText(L"消息提醒"), &m.notifyAttention,
                    UiText(L"有新消息时图标弹跳并显示未读红点"));
     form.AddSwitch(UiText(L"未读数字角标"), &m.showUnreadBadges,
-                   UiText(L"自动识别窗口标题中的未读数并显示在图标右上角"));
+                   UiText(L"显示即时通讯软件及系统通知未读数（忽略浏览器网页未读）"));
     form.AddSwitch(UiText(L"多窗口指示点"), &m.multiWindowDots,
                    UiText(L"同一应用打开多个窗口时在图标下方显示多个圆点"));
     form.AddSwitch(UiText(L"液态玻璃边缘高光"), &m.liquidGlassRim,

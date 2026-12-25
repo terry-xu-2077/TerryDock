@@ -389,7 +389,7 @@ const wchar_t* App::UiText(const wchar_t* chinese) const
         {L"也支持按 Ctrl+V 或点击此处粘贴剪贴板图片", L"Or press Ctrl+V / click here to paste from clipboard"},
         {L"移出合集", L"Remove from Collection"},
         {L"未读数字角标", L"Unread count badges"},
-        {L"自动识别窗口标题中的未读数并显示在图标右上角", L"Show unread counts from window titles on icon corners"},
+        {L"显示即时通讯软件及系统通知未读数（忽略浏览器网页未读）", L"Show unread counts from IM apps and Windows notifications (ignores browser tabs)"},
         {L"多窗口指示点", L"Multi-window indicator dots"},
         {L"同一应用打开多个窗口时在图标下方显示多个圆点", L"Show multiple dots under icons with multiple open windows"},
         {L"液态玻璃边缘高光", L"Liquid Glass rim highlight"},
