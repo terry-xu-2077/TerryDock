@@ -95,6 +95,8 @@ constexpr DWORD kShellTraySignature = 0x34753423u;
 constexpr wchar_t kTrayPopupClass[] = L"LightDockTrayPopup";
 constexpr UINT_PTR kTimerRefreshIcons = 1;
 constexpr UINT_PTR kTimerMenuWatch = 2;
+constexpr UINT_PTR kTimerOpenAnim = 3;
+constexpr UINT_PTR kTimerMediaPoll = 4;
 
 // Standard Windows SndVolSSO tray icon GUID: {7820AE73-23E3-4229-82C1-E41CB67D5B9C}
 constexpr GUID kWindowsVolumeTrayGuid = {
@@ -956,6 +958,9 @@ struct TrayPopupState
     int hoveredAction = -1;
     bool trackingMouse = false;
     bool closing = false;
+    ULONGLONG openedTick = 0;
+    POINT targetWinPos{};
+    BYTE openAlpha = 255;
     std::wstring statusNotice;
 
     // Context menu / click guard: keep popup open while an app's right-click menu
@@ -1882,7 +1887,7 @@ void PaintTrayPopup(TrayPopupState& s)
     SIZE winSz{s.width, s.height};
     BLENDFUNCTION blend{};
     blend.BlendOp = AC_SRC_OVER;
-    blend.SourceConstantAlpha = 255;
+    blend.SourceConstantAlpha = s.openAlpha;
     blend.AlphaFormat = AC_SRC_ALPHA;
     HDC screen = GetDC(nullptr);
     UpdateLayeredWindow(s.hwnd, screen, &s.winPos, &winSz, s.memDc, &srcPt, 0, &blend, ULW_ALPHA);
@@ -2117,7 +2122,8 @@ LRESULT CALLBACK TrayPopupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
                 SendMediaKey(VK_MEDIA_PLAY_PAUSE);
                 s->mediaStatus.playing = !s->mediaStatus.playing;
                 PaintTrayPopup(*s);
-                SetTimer(hwnd, kTimerRefreshIcons, 300, nullptr);
+                // Give players (e.g. NetEase Cloud Music) enough time to update GSMTC.
+                SetTimer(hwnd, kTimerRefreshIcons, 550, nullptr);
                 return 0;
             }
             if (PtInRectF(s->mediaNextBtn, x, y))
@@ -2192,6 +2198,53 @@ LRESULT CALLBACK TrayPopupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
     }
 
     case WM_TIMER:
+        if (wParam == kTimerOpenAnim)
+        {
+            const float t = (std::min)(
+                1.0f, static_cast<float>(GetTickCount64() - s->openedTick) / 210.0f);
+            const float inv = 1.0f - t;
+            const float easeAlpha = 1.0f - inv * inv * inv;
+            constexpr float c1 = 1.6f;
+            constexpr float c3 = c1 + 1.0f;
+            const float easeMove = 1.0f + c3 * (-inv * inv * inv) + c1 * (inv * inv);
+            if (t >= 1.0f)
+            {
+                KillTimer(hwnd, kTimerOpenAnim);
+                s->openAlpha = 255;
+                s->winPos = s->targetWinPos;
+            }
+            else
+            {
+                s->openAlpha = static_cast<BYTE>(std::lround(easeAlpha * 255.0f));
+                s->winPos.x = s->targetWinPos.x;
+                s->winPos.y = s->targetWinPos.y
+                    + static_cast<LONG>(std::lround((1.0f - easeMove) * 16.0f));
+            }
+            BLENDFUNCTION blend{AC_SRC_OVER, 0, s->openAlpha, AC_SRC_ALPHA};
+            UpdateLayeredWindow(hwnd, nullptr, &s->winPos, nullptr, nullptr, nullptr, 0,
+                                &blend, ULW_ALPHA);
+            return 0;
+        }
+        if (wParam == kTimerMediaPoll)
+        {
+            if (s->closing)
+            {
+                KillTimer(hwnd, kTimerMediaPoll);
+                return 0;
+            }
+            MediaPlaybackStatus fresh =
+                QueryActiveMediaStatus(s->service ? s->service->WicFactory() : nullptr);
+            if (fresh.playing != s->mediaStatus.playing
+                || fresh.title != s->mediaStatus.title
+                || fresh.artist != s->mediaStatus.artist
+                || fresh.hasSession != s->mediaStatus.hasSession)
+            {
+                s->mediaStatus = std::move(fresh);
+                s->mediaThumbDirty = true;
+                PaintTrayPopup(*s);
+            }
+            return 0;
+        }
         if (wParam == kTimerRefreshIcons)
         {
             KillTimer(hwnd, kTimerRefreshIcons);
@@ -2770,9 +2823,15 @@ void TrayService::TogglePopup(HWND owner,
     }
 
     popupHwnd_ = popup;
+    state->targetWinPos = state->winPos;
+    state->openedTick = GetTickCount64();
+    state->openAlpha = 0;
+    state->winPos.y = state->targetWinPos.y + 16;
     PaintTrayPopup(*state);
     ShowWindow(popup, SW_SHOW);
     SetForegroundWindow(popup);
+    SetTimer(popup, kTimerOpenAnim, 16, nullptr);
+    SetTimer(popup, kTimerMediaPoll, 1200, nullptr);
 
     // If Explorer temporarily reclaimed #1 Z-order since last check, reclaim it
     // and trigger a quiet background re-sync so any newly launched apps appear.

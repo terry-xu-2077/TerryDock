@@ -860,6 +860,9 @@ private:
         int childFor = -1;
         ULONGLONG shownAt = 0;
         BYTE alpha = 0;
+        float animScale = 0.91f;
+        float animOffsetY = 10.0f;
+        bool animDone = false;
         Surface surface;
         ComPtr<ID2D1DCRenderTarget> target;
         ComPtr<ID2D1SolidColorBrush> brush;
@@ -1200,7 +1203,20 @@ private:
 
         const float s = level.scale;
         const float m = level.margin / s;
-        rt->SetTransform(D2D1::Matrix3x2F::Translation(m, m));
+        if (std::abs(level.animScale - 1.0f) > 0.0005f
+            || std::abs(level.animOffsetY) > 0.05f)
+        {
+            const float cx = level.bodyW * 0.5f;
+            const float cy = level.bodyH * 0.5f;
+            rt->SetTransform(
+                D2D1::Matrix3x2F::Scale(level.animScale, level.animScale,
+                                        D2D1::Point2F(cx, cy))
+                * D2D1::Matrix3x2F::Translation(m, m + level.animOffsetY));
+        }
+        else
+        {
+            rt->SetTransform(D2D1::Matrix3x2F::Translation(m, m));
+        }
 
         const D2D1_RECT_F body = D2D1::RectF(0, 0, level.bodyW, level.bodyH);
         if (options_.bubbleTip)
@@ -1484,17 +1500,35 @@ private:
         const ULONGLONG now = GetTickCount64();
         for (auto& level : levels_)
         {
-            if (level->alpha == 255)
+            if (level->animDone)
             {
                 continue;
             }
+            // Gentle elastic pop-in: noticeably springy, still softer than Search.
             const float t = std::min(
-                1.0f, static_cast<float>(now - level->shownAt) / 110.0f);
-            const float eased = 1.0f - (1.0f - t) * (1.0f - t);
-            level->alpha = static_cast<BYTE>(std::lround(eased * 255.0f));
-            BLENDFUNCTION blend{AC_SRC_OVER, 0, level->alpha, AC_SRC_ALPHA};
-            UpdateLayeredWindow(level->hwnd, nullptr, nullptr, nullptr,
-                                nullptr, nullptr, 0, &blend, ULW_ALPHA);
+                1.0f, static_cast<float>(now - level->shownAt) / 210.0f);
+            const float inv = 1.0f - t;
+            const float easeAlpha = 1.0f - inv * inv * inv;
+            // Mild ease-out-back (c1=1.75 -> clean subtle overshoot ~1.015).
+            constexpr float c1 = 1.75f;
+            constexpr float c3 = c1 + 1.0f;
+            const float easeScale = 1.0f + c3 * (-inv * inv * inv)
+                + c1 * (inv * inv);
+
+            level->alpha = static_cast<BYTE>(std::lround(easeAlpha * 255.0f));
+            if (t >= 1.0f)
+            {
+                level->alpha = 255;
+                level->animScale = 1.0f;
+                level->animOffsetY = 0.0f;
+                level->animDone = true;
+            }
+            else
+            {
+                level->animScale = 0.91f + 0.09f * easeScale;
+                level->animOffsetY = (1.0f - easeScale) * 10.0f;
+            }
+            Render(*level);
         }
     }
 

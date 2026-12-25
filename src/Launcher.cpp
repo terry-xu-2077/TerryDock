@@ -1218,9 +1218,11 @@ void Launcher::Show(Mode mode, const RECT& icon, DockEdge edge)
     }
     else
     {
-        scaleSpring_.Reset(1.0f);
-        animScale_ = 1.0f;
-        animOffsetY_ = 0.0f;
+        scaleSpring_.value = 0.91f;
+        scaleSpring_.target = 1.0f;
+        scaleSpring_.velocity = 1.1f;
+        animScale_ = scaleSpring_.value;
+        animOffsetY_ = (1.0f - animScale_) * 38.0f;
     }
     visible_ = true;
     caretOn_ = true;
@@ -2396,8 +2398,8 @@ void Launcher::Render()
     iconBudget_ = 10;
 
     D2D1::Matrix3x2F animMatrix = D2D1::Matrix3x2F::Identity();
-    if (search && (std::abs(animScale_ - 1.0f) > 0.0005f
-                   || std::abs(animOffsetY_) > 0.05f))
+    if (std::abs(animScale_ - 1.0f) > 0.0005f
+        || std::abs(animOffsetY_) > 0.05f)
     {
         const float cx = (body_.left + body_.right) * 0.5f;
         const float cy = (body_.top + body_.bottom) * 0.5f;
@@ -4091,20 +4093,38 @@ LRESULT Launcher::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
             }
             else
             {
+                constexpr SpringParams kStartPopSpring{4.6f, 0.66f, 0.0008f, 0.008f};
+                const ULONGLONG now = GetTickCount64();
+                const double dt = std::clamp(
+                    static_cast<double>(now - animTick_) / 1000.0, 0.001, 0.05);
+                animTick_ = now;
+
+                scaleSpring_.Update(dt, kStartPopSpring);
+                animScale_ = scaleSpring_.value;
+                animOffsetY_ = (1.0f - animScale_) * 38.0f;
+
                 const float t = (std::min)(
-                    1.0f, static_cast<float>(GetTickCount64() - shownAt_) / 120.0f);
+                    1.0f, static_cast<float>(now - shownAt_) / 130.0f);
+                const float inv = 1.0f - t;
                 const BYTE alpha = static_cast<BYTE>(std::lround(
-                    (1.0f - (1.0f - t) * (1.0f - t)) * 255.0f));
-                const bool fading = alpha != alpha_;
+                    (1.0f - inv * inv * inv) * 255.0f));
+                const bool settled = alpha == 255
+                    && scaleSpring_.Settled(kStartPopSpring);
+                const bool fading = alpha != alpha_ || !settled;
                 alpha_ = alpha;
+                if (settled)
+                {
+                    animScale_ = 1.0f;
+                    animOffsetY_ = 0.0f;
+                    animState_ = AnimState::Open;
+                    if (!iconsPending_)
+                    {
+                        KillTimer(hwnd_, kFrameTimer);
+                    }
+                }
                 if (fading || iconsPending_)
                 {
                     Render();
-                }
-                if (alpha_ == 255 && !iconsPending_)
-                {
-                    animState_ = AnimState::Open;
-                    KillTimer(hwnd_, kFrameTimer);
                 }
             }
         }
