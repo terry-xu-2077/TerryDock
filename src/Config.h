@@ -230,6 +230,7 @@ struct DockSettings
     bool liquidGlassRim = true;
     bool showOverFullscreen = false;
     bool genieMinimize = true;
+    std::wstring searchHotkey = L"Win+Space";
     bool blockBottomTaskbar = true;
     bool trayCornerHotzone = true;
     bool launchAtStartup = true;

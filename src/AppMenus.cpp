@@ -1,4 +1,5 @@
 #include "AppInternal.h"
+#include "GenieEffect.h"
 
 namespace ld
 {
@@ -25,8 +26,25 @@ const wchar_t* App::UiText(const wchar_t* chinese) const
         {L"添加应用", L"Add application"},
         {L"没有可添加的运行应用", L"No running apps to add"},
         {L"添加正在运行的应用", L"Add running applications"},
-        {L"添加Dock应用", L"Add Dock apps"},
-        {L"开始（Win 图标）", L"Start (Win icon)"},
+        {L"内置应用", L"Built-in apps"},
+        {L"新建集合", L"New collection"},
+        {L"开始菜单", L"Start Menu"},
+        {L"启用隐藏", L"Turn Hiding On"},
+        {L"关闭隐藏", L"Turn Hiding Off"},
+        {L"启用放大", L"Turn Magnification On"},
+        {L"关闭放大", L"Turn Magnification Off"},
+        {L"置于屏幕上的位置", L"Position on Screen"},
+        {L"左侧", L"Left"},
+        {L"底部", L"Bottom"},
+        {L"右侧", L"Right"},
+        {L"顶部", L"Top"},
+        {L"最小化时使用", L"Minimize windows using"},
+        {L"神奇效果", L"Genie Effect"},
+        {L"缩放效果", L"Scale Effect"},
+        {L"Dock设置…", L"Dock Settings..."},
+        {L"退出Dock", L"Quit Dock"},
+        {L"退出 Dock", L"Quit Dock"},
+        {L"确定要退出 LightDock 吗？退出后将恢复系统任务栏。", L"Are you sure you want to quit LightDock? The Windows taskbar will be restored."},
         {L"计算机管理", L"Computer Management"},
         {L"终端", L"Terminal"},
         {L"终端（管理员）", L"Terminal (Admin)"},
@@ -380,6 +398,12 @@ const wchar_t* App::UiText(const wchar_t* chinese) const
         {L"全屏播放或游戏时，鼠标在屏幕边缘短暂停留可临时呼出 Dock", L"Briefly rest the pointer at the screen edge to reveal the Dock over full-screen apps"},
         {L"窗口最小化神奇效果", L"Genie minimize animation"},
         {L"最小化窗口时播放吸入对应 Dock 图标的 Genie 动画", L"Play a curved Genie funnel animation into the Dock icon when minimizing"},
+        {L"搜索快捷键", L"Search shortcut"},
+        {L"修改…", L"Change..."},
+        {L"清除", L"Clear"},
+        {L"未设置", L"Not set"},
+        {L"设置搜索快捷键", L"Set search shortcut"},
+        {L"请按下新的组合键（如 Win+Space、Alt+Space、Ctrl+K）", L"Press a new shortcut (e.g. Win+Space, Alt+Space, Ctrl+K)"},
         {L"暂无 Emoji 图标", L"No Emoji icons"},
         {L"打开图标库", L"Open library"},
         {L"支持 PNG、ICO、JPG、BMP、WebP，可直接拖入添加；悬停图标右上角可删除。", L"Supports PNG, ICO, JPG, BMP, WebP. Drop to add; hover top-right to remove."},
@@ -671,32 +695,35 @@ void App::ShowContextMenu(int index, float x, float y)
     }
     else
     {
-        menu.push_back(MenuItem::Command(kMenuAdd, UiText(L"添加应用…")));
+        menu.push_back(MenuItem::Command(
+            kMenuToggleAutoHide,
+            UiText(config_.settings.autoHide ? L"关闭隐藏" : L"启用隐藏")));
+        const bool zoomOn = config_.settings.panelMode != PanelMode::Static;
+        menu.push_back(MenuItem::Command(
+            kMenuToggleZoom,
+            UiText(zoomOn ? L"关闭放大" : L"启用放大")));
 
-        std::vector<MenuItem> running;
-        menuRunningCandidates_ = FindRunningTaskbarApplications();
-        for (size_t i = 0; i < menuRunningCandidates_.size(); ++i)
-        {
-            const std::wstring& path = menuRunningCandidates_[i];
-            AppInfo info = icons_.Inspect(path, 32);
-            std::wstring label = info.name.empty()
-                ? GetShellDisplayName(path) : info.name;
-            if (label.empty())
+        menu.push_back(MenuItem::Submenu(UiText(L"置于屏幕上的位置"),
             {
-                label = path;
-            }
-            MenuItem entry = MenuItem::Command(
-                kMenuAddRunningBase + static_cast<UINT>(i), label);
-            entry.icon = AsBitmapSource(info.icon.Get());
-            running.push_back(std::move(entry));
-        }
-        if (running.empty())
-        {
-            running.push_back(MenuItem::Command(
-                kMenuAddRunningBase, UiText(L"没有可添加的运行应用"), false));
-        }
-        menu.push_back(MenuItem::Submenu(UiText(L"添加正在运行的应用"),
-                                         std::move(running)));
+                MenuItem::Command(kMenuEdgeLeft, UiText(L"左侧"), true,
+                                  config_.settings.dockEdge == DockEdge::Left),
+                MenuItem::Command(kMenuEdgeBottom, UiText(L"底部"), true,
+                                  config_.settings.dockEdge == DockEdge::Bottom),
+                MenuItem::Command(kMenuEdgeRight, UiText(L"右侧"), true,
+                                  config_.settings.dockEdge == DockEdge::Right),
+                MenuItem::Command(kMenuEdgeTop, UiText(L"顶部"), true,
+                                  config_.settings.dockEdge == DockEdge::Top),
+            }));
+
+        menu.push_back(MenuItem::Submenu(UiText(L"最小化时使用"),
+            {
+                MenuItem::Command(kMenuMinimizeGenie, UiText(L"神奇效果"), true,
+                                  config_.settings.genieMinimize),
+                MenuItem::Command(kMenuMinimizeScale, UiText(L"缩放效果"), true,
+                                  !config_.settings.genieMinimize),
+            }));
+
+        menu.push_back(MenuItem::Separator());
 
         std::vector<MenuItem> dockApps;
         auto addBuiltInMenu = [&](UINT cmdId, const wchar_t* label,
@@ -709,7 +736,7 @@ void App::ShowContextMenu(int index, float x, float y)
             entry.icon = AsBitmapSource(bmp.Get());
             dockApps.push_back(std::move(entry));
         };
-        addBuiltInMenu(kMenuToggleDockStart, L"开始（Win 图标）",
+        addBuiltInMenu(kMenuToggleDockStart, L"开始菜单",
                        DockItemKind::StartButton, SystemDockGlyph::Start);
         addBuiltInMenu(kMenuToggleDockSearch, L"搜索",
                        DockItemKind::SearchButton, SystemDockGlyph::Search);
@@ -745,12 +772,12 @@ void App::ShowContextMenu(int index, float x, float y)
             trashEntry.icon = AsBitmapSource(trashBmp.Get());
             dockApps.push_back(std::move(trashEntry));
         }
-        menu.push_back(MenuItem::Submenu(UiText(L"添加Dock应用"),
+        menu.push_back(MenuItem::Submenu(UiText(L"内置应用"),
                                          std::move(dockApps)));
 
         {
             MenuItem addCol = MenuItem::Command(
-                kMenuAddCollection, UiText(L"添加合集…"));
+                kMenuAddCollection, UiText(L"新建集合"));
             ComPtr<IWICBitmap> colBmp = CreateSystemDockGlyph(
                 icons_.Factory(), SystemDockGlyph::Collection);
             addCol.icon = AsBitmapSource(colBmp.Get());
@@ -758,9 +785,8 @@ void App::ShowContextMenu(int index, float x, float y)
         }
 
         menu.push_back(MenuItem::Separator());
-        menu.push_back(MenuItem::Command(kMenuSettings, UiText(L"Dock 设置…")));
-        menu.push_back(MenuItem::Separator());
-        menu.push_back(MenuItem::Command(kMenuExit, UiText(L"退出")));
+        menu.push_back(MenuItem::Command(kMenuSettings, UiText(L"Dock设置…")));
+        menu.push_back(MenuItem::Command(kMenuExit, UiText(L"退出Dock")));
     }
 
     menuIndex_ = index;
@@ -800,7 +826,7 @@ void App::ShowTrayMenu()
     menu.push_back(MenuItem::Separator());
     menu.push_back(MenuItem::Command(kMenuAbout, UiText(L"关于")));
     menu.push_back(MenuItem::Separator());
-    menu.push_back(MenuItem::Command(kMenuExit, UiText(L"退出")));
+    menu.push_back(MenuItem::Command(kMenuExit, UiText(L"退出Dock")));
 
     POINT cursor{};
     GetCursorPos(&cursor);
@@ -1157,12 +1183,77 @@ void App::HandleMenuCommand(UINT id)
         break;
     }
 
-    case kMenuExit:
-        if (window_.Handle())
+    case kMenuToggleAutoHide:
+        config_.settings.autoHide = !config_.settings.autoHide;
+        SaveConfiguration();
+        if (config_.settings.autoHide)
         {
-            PostMessageW(window_.Handle(), WM_CLOSE, 0, 0);
+            window_.RemoveAppBarReservation();
         }
+        Render();
+        WakeAnimation();
+        break;
 
+    case kMenuToggleZoom:
+        config_.settings.panelMode =
+            (config_.settings.panelMode == PanelMode::Static)
+                ? PanelMode::Elastic : PanelMode::Static;
+        SaveConfiguration();
+        Render();
+        WakeAnimation();
+        break;
+
+    case kMenuEdgeLeft:
+    case kMenuEdgeBottom:
+    case kMenuEdgeRight:
+    case kMenuEdgeTop:
+    {
+        const DockEdge nextEdge = id == kMenuEdgeLeft ? DockEdge::Left
+            : id == kMenuEdgeRight ? DockEdge::Right
+            : id == kMenuEdgeTop ? DockEdge::Top : DockEdge::Bottom;
+        if (config_.settings.dockEdge != nextEdge)
+        {
+            window_.RemoveAppBarReservation();
+            config_.settings.dockEdge = nextEdge;
+            SaveConfiguration();
+            UpdateBottomTaskbarBlocking();
+            Render();
+            WakeAnimation();
+        }
+        break;
+    }
+
+    case kMenuMinimizeGenie:
+    case kMenuMinimizeScale:
+    {
+        const bool genie = (id == kMenuMinimizeGenie);
+        config_.settings.genieMinimize = genie;
+        if (genie)
+        {
+            GenieEffect::SetSystemMinimizeAnimation(false);
+            GenieEffect::SetMinimizeInterceptHook(
+                true, window_.Handle(), DockWindow::kGenieMinimizeRequest);
+        }
+        else
+        {
+            GenieEffect::SetMinimizeInterceptHook(false, nullptr, 0);
+            GenieEffect::ClearCache();
+            GenieEffect::RestoreSystemMinimizeAnimation();
+        }
+        SaveConfiguration();
+        break;
+    }
+
+    case kMenuExit:
+        if (ShowAlert(UiText(L"退出 Dock"),
+                      UiText(L"确定要退出 LightDock 吗？退出后将恢复系统任务栏。"),
+                      UiText(L"退出"), UiText(L"取消")))
+        {
+            if (window_.Handle())
+            {
+                PostMessageW(window_.Handle(), WM_CLOSE, 0, 0);
+            }
+        }
         break;
 
     default:

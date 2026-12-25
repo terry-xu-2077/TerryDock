@@ -1,4 +1,5 @@
 #include "Launcher.h"
+#include "Pinyin.h"
 
 #include "AppLauncher.h"
 #include "Utils.h"
@@ -50,16 +51,69 @@ constexpr float kCellH = 106.0f;
 constexpr float kGridTitleH = 28.0f;
 constexpr float kGroupHeaderH = 40.0f;
 
-// Search layout
-constexpr float kSearchWidth = 640.0f;
-constexpr float kSearchFieldH = 38.0f;
+// Search layout (+10% overall scale; font sizes stay unchanged)
+constexpr float kSearchWidth = 704.0f;
+constexpr float kSearchFieldH = 44.0f;
 constexpr float kSearchBarH = kSearchFieldH + 20.0f;
-constexpr float kSearchInset = 8.0f;
-constexpr float kSearchAppH = 30.0f;
-constexpr float kSearchHeadingH = 27.0f;
-constexpr float kSearchMaxH = 432.0f;
-constexpr float kRowH = 44.0f;
+constexpr float kSearchInset = 9.0f;
+constexpr float kSearchAppH = 33.0f;
+constexpr float kSearchHeadingH = 30.0f;
+constexpr float kSearchMaxH = 475.0f;
+constexpr float kRowH = 48.0f;
 constexpr int kSearchRows = 8;
+
+inline float SearchCornerRadius(const D2D1_RECT_F& body)
+{
+    const float h = body.bottom - body.top;
+    // Fully rounded capsule (pill) when collapsed; generous pill-matched
+    // corners when expanded with search results.
+    return (std::min)(kSearchBarH * 0.5f, h * 0.5f);
+}
+
+void DrawDockStyleSearchGlyph(ID2D1RenderTarget* rt,
+                              ID2D1SolidColorBrush* brush,
+                              const D2D1_RECT_F& bounds,
+                              float scale)
+{
+    if (!rt || !brush) return;
+    const float bw = bounds.right - bounds.left;
+    const float bh = bounds.bottom - bounds.top;
+    const float s = (std::min)(bw, bh);
+    if (s <= 2.0f) return;
+
+    const float ox = bounds.left + (bw - s) * 0.5f;
+    const float oy = bounds.top + (bh - s) * 0.5f;
+    const float k = s / 256.0f;
+
+    const float cx = ox + 112.0f * k;
+    const float cy = oy + 110.0f * k;
+    const float midR = 62.0f * k;   // average of outerR=74 and innerR=50
+    const float ringW = 24.0f * k;
+    const float innerR = 51.5f * k;
+
+    // Subtle dark translucent lens interior (matching SystemDockGlyph::Search).
+    brush->SetColor(D2D1::ColorF(62.0f / 255.0f, 66.0f / 255.0f, 74.0f / 255.0f, 0.22f));
+    rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), innerR, innerR), brush);
+
+    // Bold dark ring.
+    brush->SetColor(D2D1::ColorF(0.24f, 0.26f, 0.30f, 0.92f));
+    rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), midR, midR), brush, ringW);
+
+    // Rounded diagonal handle.
+    ComPtr<ID2D1StrokeStyle> roundCap;
+    if (ui::Direct2D())
+    {
+        D2D1_STROKE_STYLE_PROPERTIES sp{};
+        sp.startCap = D2D1_CAP_STYLE_ROUND;
+        sp.endCap = D2D1_CAP_STYLE_ROUND;
+        ui::Direct2D()->CreateStrokeStyle(sp, nullptr, 0, roundCap.AddressOf());
+    }
+    rt->DrawLine(
+        D2D1::Point2F(ox + 158.0f * k, oy + 156.0f * k),
+        D2D1::Point2F(ox + 212.0f * k, oy + 210.0f * k),
+        brush, ringW, roundCap.Get());
+    (void)scale;
+}
 
 std::wstring Lower(const std::wstring& text)
 {
@@ -1023,24 +1077,10 @@ void Launcher::RefreshTheme()
 {
     if (mode_ == Mode::Search)
     {
-        dockStyle_ = host_ ? host_->LauncherDockStyle() : DockStyle{};
-        const float lumaTop = 0.2126f * dockStyle_.top.r
-            + 0.7152f * dockStyle_.top.g + 0.0722f * dockStyle_.top.b;
-        const float lumaBottom = 0.2126f * dockStyle_.bottom.r
-            + 0.7152f * dockStyle_.bottom.g + 0.0722f * dockStyle_.bottom.b;
-        const float tintLuminance = dockStyle_.gradient
-            ? 0.5f * (lumaTop + lumaBottom) : lumaTop;
-        const bool glassReady = dockStyle_.backgroundOpacity < 1.0f
-            && !backdrop_.Unavailable();
-        const float fillAlpha = glassReady
-            ? dockStyle_.backgroundOpacity
-            : (std::max)(dockStyle_.backgroundOpacity, 0.88f);
-        // Perceived background brightness = dock tint blended over the sampled
-        // screen region behind the search window.
-        const float effectiveLuminance =
-            tintLuminance * fillAlpha + backdropLuminance_ * (1.0f - fillAlpha);
-        dark_ = effectiveLuminance < 0.52f;
-        palette_ = &ui::GetPalette(dark_);
+        // Always translucent white frosted capsule with dark text; independent
+        // of dock colour and screen background luminance.
+        dark_ = false;
+        palette_ = &ui::GetPalette(false);
     }
     else
     {
@@ -1096,12 +1136,6 @@ void Launcher::SyncBackdrop()
     {
         return;
     }
-    const bool glassEnabled = dockStyle_.backgroundOpacity < 1.0f;
-    if (!glassEnabled)
-    {
-        backdrop_.Update(hwnd_, false, false, {}, 0);
-        return;
-    }
     const bool showGlass =
         (animState_ == AnimState::Open && visible_)
         || (animState_ == AnimState::Showing && alpha_ >= 36)
@@ -1115,12 +1149,16 @@ void Launcher::SyncBackdrop()
     const float cy = (body_.top + body_.bottom) * 0.5f;
     const float halfW = (body_.right - body_.left) * 0.5f * animScale_;
     const float halfH = (body_.bottom - body_.top) * 0.5f * animScale_;
+    const float radiusPx = SearchCornerRadius(body_) * animScale_ * scale_;
+    // Inset slightly inside the anti-aliased D2D pill outline so the binary
+    // GDI HRGN behind the acrylic layer never causes jagged corner edges.
+    const float insetPx = 1.5f;
     const D2D1_RECT_F glassRect = D2D1::RectF(
-        (cx - halfW) * scale_,
-        (cy - halfH + animOffsetY_) * scale_,
-        (cx + halfW) * scale_,
-        (cy + halfH + animOffsetY_) * scale_);
-    backdrop_.Update(hwnd_, true, true, glassRect, kRadius * animScale_ * scale_);
+        (cx - halfW) * scale_ + insetPx,
+        (cy - halfH + animOffsetY_) * scale_ + insetPx,
+        (cx + halfW) * scale_ - insetPx,
+        (cy + halfH + animOffsetY_) * scale_ - insetPx);
+    backdrop_.Update(hwnd_, true, true, glassRect, (std::max)(0.0f, radiusPx - insetPx));
 }
 
 void Launcher::Show(Mode mode, const RECT& icon, DockEdge edge)
@@ -1194,11 +1232,6 @@ void Launcher::Show(Mode mode, const RECT& icon, DockEdge edge)
             backdrop_.Update(hwnd_, false, false, {}, 0);
             ShowWindow(hwnd_, SW_HIDE);
         }
-        const int sx = windowPos_.x + static_cast<int>(std::lround(body_.left * scale_));
-        const int sy = windowPos_.y + static_cast<int>(std::lround(body_.top * scale_));
-        const int sw = static_cast<int>(std::lround((body_.right - body_.left) * scale_));
-        const int sh = static_cast<int>(std::lround((body_.bottom - body_.top) * scale_));
-        backdropLuminance_ = SampleScreenLuminance(sx, sy, sw, sh);
         RefreshTheme();
     }
     Render();
@@ -1570,6 +1603,11 @@ void Launcher::UpdateResults()
             else if (allowGaps && matchesWord(name))
             {
                 score = 6;
+            }
+            else if (const int pyRank = pinyin::MatchRank(name, q); pyRank >= 0)
+            {
+                static constexpr int kPyScore[] = {2, 2, 3, 4, 6};
+                score = kPyScore[pyRank];
             }
         }
 
@@ -2372,93 +2410,137 @@ void Launcher::Render()
     target_->SetTransform(D2D1::Matrix3x2F::Identity());
     target_->Clear(D2D1::ColorF(0, 0, 0, 0));
 
+    target_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     target_->SetTransform(animMatrix);
     if (search)
     {
-        const auto panel = D2D1::RoundedRect(body_, kRadius, kRadius);
+        const float searchRadius = SearchCornerRadius(body_);
+        const auto panel = D2D1::RoundedRect(body_, searchRadius, searchRadius);
 
-        // Clip the drop shadow strictly outside the rounded panel so it never
-        // darkens the translucent frosted-glass interior.
-        ComPtr<ID2D1RectangleGeometry> outerGeom;
-        ComPtr<ID2D1RoundedRectangleGeometry> innerGeom;
-        ComPtr<ID2D1PathGeometry> shadowClip;
-        ComPtr<ID2D1GeometrySink> sink;
-        if (ID2D1Factory* factory = ui::Direct2D(); factory
-            && SUCCEEDED(factory->CreateRectangleGeometry(
-                D2D1::RectF(0.0f, 0.0f, windowSize_.cx / scale_,
-                            windowSize_.cy / scale_), &outerGeom))
-            && SUCCEEDED(factory->CreateRoundedRectangleGeometry(panel, &innerGeom))
-            && SUCCEEDED(factory->CreatePathGeometry(&shadowClip))
-            && SUCCEEDED(shadowClip->Open(&sink))
-            && SUCCEEDED(outerGeom->CombineWithGeometry(
-                innerGeom.Get(), D2D1_COMBINE_MODE_EXCLUDE, nullptr, sink.Get()))
-            && SUCCEEDED(sink->Close()))
+        // Clip the drop shadow strictly outside the rounded capsule so it never
+        // darkens the translucent frosted-white interior. Cache the geometry
+        // because CombineWithGeometry on every glow frame causes stutter.
+        struct ShadowClipKey
+        {
+            float left, top, right, bottom, radius, winW, winH;
+            bool operator==(const ShadowClipKey& o) const
+            {
+                return left == o.left && top == o.top && right == o.right
+                    && bottom == o.bottom && radius == o.radius
+                    && winW == o.winW && winH == o.winH;
+            }
+        };
+        static ShadowClipKey cachedClipKey{};
+        static ComPtr<ID2D1PathGeometry> cachedShadowClip;
+        const ShadowClipKey curKey{
+            body_.left, body_.top, body_.right, body_.bottom,
+            searchRadius, windowSize_.cx / scale_, windowSize_.cy / scale_};
+        if (!cachedShadowClip || !(cachedClipKey == curKey))
+        {
+            cachedShadowClip.Reset();
+            ComPtr<ID2D1RectangleGeometry> outerGeom;
+            ComPtr<ID2D1RoundedRectangleGeometry> innerGeom;
+            ComPtr<ID2D1PathGeometry> nextClip;
+            ComPtr<ID2D1GeometrySink> sink;
+            if (ID2D1Factory* factory = ui::Direct2D(); factory
+                && SUCCEEDED(factory->CreateRectangleGeometry(
+                    D2D1::RectF(0.0f, 0.0f, curKey.winW, curKey.winH), &outerGeom))
+                && SUCCEEDED(factory->CreateRoundedRectangleGeometry(panel, &innerGeom))
+                && SUCCEEDED(factory->CreatePathGeometry(&nextClip))
+                && SUCCEEDED(nextClip->Open(&sink))
+                && SUCCEEDED(outerGeom->CombineWithGeometry(
+                    innerGeom.Get(), D2D1_COMBINE_MODE_EXCLUDE, nullptr, sink.Get()))
+                && SUCCEEDED(sink->Close()))
+            {
+                cachedShadowClip = nextClip;
+                cachedClipKey = curKey;
+            }
+        }
+        if (cachedShadowClip)
         {
             target_->PushLayer(
-                D2D1::LayerParameters(D2D1::InfiniteRect(), shadowClip.Get()),
+                D2D1::LayerParameters(D2D1::InfiniteRect(), cachedShadowClip.Get()),
                 nullptr);
-            ui::FillSoftShadow(target_.Get(), brush_.Get(), body_, kRadius,
-                               14.0f, 4.0f, dark_ ? 0.22f : 0.15f);
+            ui::FillSoftShadow(target_.Get(), brush_.Get(), body_, searchRadius,
+                               16.0f, 7.0f, 0.16f);
             target_->PopLayer();
         }
         else
         {
-            ui::FillSoftShadow(target_.Get(), brush_.Get(), body_, kRadius,
-                               14.0f, 4.0f, dark_ ? 0.22f : 0.15f);
+            ui::FillSoftShadow(target_.Get(), brush_.Get(), body_, searchRadius,
+                               16.0f, 7.0f, 0.16f);
         }
 
-        const bool glassReady = dockStyle_.backgroundOpacity < 1.0f
-            && !backdrop_.Unavailable();
-        const float fillAlpha = glassReady
-            ? dockStyle_.backgroundOpacity
-            : (std::max)(dockStyle_.backgroundOpacity, 0.88f);
-        if (dockStyle_.gradient)
+        // Translucent bright-white frosted glass capsule (-10% opacity).
+        const bool glassReady = !backdrop_.Unavailable();
+        const float topAlpha = glassReady ? 0.68f : 0.84f;
+        const float botAlpha = glassReady ? 0.56f : 0.80f;
+        const D2D1_GRADIENT_STOP fillStops[] =
         {
-            const D2D1_GRADIENT_STOP stops[] =
-            {
-                {0.0f, D2D1::ColorF(dockStyle_.top.r, dockStyle_.top.g,
-                                    dockStyle_.top.b, fillAlpha)},
-                {1.0f, D2D1::ColorF(dockStyle_.bottom.r, dockStyle_.bottom.g,
-                                    dockStyle_.bottom.b, fillAlpha)},
-            };
-            ComPtr<ID2D1GradientStopCollection> collection;
-            ComPtr<ID2D1LinearGradientBrush> gradient;
-            if (SUCCEEDED(target_->CreateGradientStopCollection(
-                    stops, 2, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP,
-                    &collection))
-                && SUCCEEDED(target_->CreateLinearGradientBrush(
-                    D2D1::LinearGradientBrushProperties(
-                        D2D1::Point2F(0.0f, body_.top),
-                        D2D1::Point2F(0.0f, body_.bottom)),
-                    collection.Get(), &gradient)))
-            {
-                target_->FillRoundedRectangle(panel, gradient.Get());
-            }
-            else
-            {
-                brush_->SetColor(D2D1::ColorF(dockStyle_.top.r, dockStyle_.top.g,
-                                              dockStyle_.top.b, fillAlpha));
-                target_->FillRoundedRectangle(panel, brush_.Get());
-            }
+            {0.00f, D2D1::ColorF(1.00f, 1.00f, 1.00f, topAlpha)},
+            {0.55f, D2D1::ColorF(0.97f, 0.98f, 1.00f, (topAlpha + botAlpha) * 0.5f)},
+            {1.00f, D2D1::ColorF(0.93f, 0.95f, 0.98f, botAlpha)},
+        };
+        ComPtr<ID2D1GradientStopCollection> fillColl;
+        ComPtr<ID2D1LinearGradientBrush> fillGrad;
+        if (SUCCEEDED(target_->CreateGradientStopCollection(
+                fillStops, ARRAYSIZE(fillStops),
+                D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP, &fillColl))
+            && SUCCEEDED(target_->CreateLinearGradientBrush(
+                D2D1::LinearGradientBrushProperties(
+                    D2D1::Point2F(0.0f, body_.top),
+                    D2D1::Point2F(0.0f, body_.bottom)),
+                fillColl.Get(), &fillGrad)))
+        {
+            target_->FillRoundedRectangle(panel, fillGrad.Get());
         }
         else
         {
-            brush_->SetColor(D2D1::ColorF(dockStyle_.top.r, dockStyle_.top.g,
-                                          dockStyle_.top.b, fillAlpha));
+            brush_->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, topAlpha));
             target_->FillRoundedRectangle(panel, brush_.Get());
         }
 
-        const float borderWidth = 1.0f / scale_;
-        const float inset = borderWidth * 0.5f;
-        const auto strokePanel = D2D1::RoundedRect(
-            Inset(body_, inset, inset),
-            (std::max)(kRadius - inset, 0.0f),
-            (std::max)(kRadius - inset, 0.0f));
-        brush_->SetColor(dark_
-            ? D2D1::ColorF(1.0f, 1.0f, 1.0f, dockStyle_.borderOpacity)
-            : D2D1::ColorF(0.0f, 0.0f, 0.0f,
-                           (std::min)(dockStyle_.borderOpacity, 0.18f)));
-        target_->DrawRoundedRectangle(strokePanel, brush_.Get(), borderWidth);
+        // Soft inner luminous glass rim (broad frosted sheen along the curve).
+        const float innerRimW = 2.6f / scale_;
+        const float innerInset = innerRimW * 0.5f + 0.5f / scale_;
+        const auto innerRimPanel = D2D1::RoundedRect(
+            Inset(body_, innerInset, innerInset),
+            (std::max)(searchRadius - innerInset, 0.0f),
+            (std::max)(searchRadius - innerInset, 0.0f));
+        brush_->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.42f));
+        target_->DrawRoundedRectangle(innerRimPanel, brush_.Get(), innerRimW);
+
+        // Crisp anti-aliased white outer rim highlight.
+        const float outerRimW = 1.5f / scale_;
+        const float outerInset = outerRimW * 0.5f;
+        const auto outerRimPanel = D2D1::RoundedRect(
+            Inset(body_, outerInset, outerInset),
+            (std::max)(searchRadius - outerInset, 0.0f),
+            (std::max)(searchRadius - outerInset, 0.0f));
+        const D2D1_GRADIENT_STOP rimStops[] =
+        {
+            {0.00f, D2D1::ColorF(1.00f, 1.00f, 1.00f, 0.98f)},
+            {0.45f, D2D1::ColorF(1.00f, 1.00f, 1.00f, 0.82f)},
+            {1.00f, D2D1::ColorF(0.92f, 0.94f, 0.98f, 0.88f)},
+        };
+        ComPtr<ID2D1GradientStopCollection> rimColl;
+        ComPtr<ID2D1LinearGradientBrush> rimGrad;
+        if (SUCCEEDED(target_->CreateGradientStopCollection(
+                rimStops, ARRAYSIZE(rimStops),
+                D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP, &rimColl))
+            && SUCCEEDED(target_->CreateLinearGradientBrush(
+                D2D1::LinearGradientBrushProperties(
+                    D2D1::Point2F(0.0f, body_.top),
+                    D2D1::Point2F(0.0f, body_.bottom)),
+                rimColl.Get(), &rimGrad)))
+        {
+            target_->DrawRoundedRectangle(outerRimPanel, rimGrad.Get(), outerRimW);
+        }
+        else
+        {
+            brush_->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.00f, 0.92f));
+            target_->DrawRoundedRectangle(outerRimPanel, brush_.Get(), outerRimW);
+        }
     }
     else
     {
@@ -2483,10 +2565,11 @@ void Launcher::Render()
         if (search || scroll_ > 0.5f)
         {
             const float line = search ? kSearchBarH : content.top;
+            const float padX = search ? 20.0f : 0.0f;
             brush_->SetColor(search
-                ? WithAlpha(p.menuText, dark_ ? 0.16f : 0.12f)
+                ? D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.08f)
                 : p.menuSeparator);
-            target_->FillRectangle(D2D1::RectF(0, line - 1.0f / scale_, bodyW_, line),
+            target_->FillRectangle(D2D1::RectF(padX, line - 1.0f / scale_, bodyW_ - padX, line),
                                    brush_.Get());
         }
 
@@ -2544,9 +2627,9 @@ void Launcher::DrawField()
     float textLeft;
     if (big)
     {
-        field = D2D1::RectF(14.0f, 10.0f, bodyW_ - 14.0f, 10.0f + kSearchFieldH);
-        glyph = D2D1::RectF(field.left, field.top, field.left + 24.0f, field.bottom);
-        textLeft = field.left + 32.0f;
+        field = D2D1::RectF(20.0f, 10.0f, bodyW_ - 22.0f, 10.0f + kSearchFieldH);
+        glyph = D2D1::RectF(field.left, field.top, field.left + 32.0f, field.bottom);
+        textLeft = field.left + 40.0f;
     }
     else
     {
@@ -2559,11 +2642,22 @@ void Launcher::DrawField()
         textLeft = field.left + 34.0f;
     }
 
-    const wchar_t magnifier[2] = {0xE721, 0};
-    brush_->SetColor(big ? WithAlpha(p.menuText, 0.72f) : p.secondaryText);
-    target_->DrawText(magnifier, 1, big ? bigGlyphFormat_.Get()
-                                        : glyphFormat_.Get(),
-                      glyph, brush_.Get());
+    if (big)
+    {
+        const float gSize = 31.0f;
+        const float gCy = (field.top + field.bottom) * 0.5f;
+        DrawDockStyleSearchGlyph(
+            target_.Get(), brush_.Get(),
+            D2D1::RectF(field.left, gCy - gSize * 0.5f,
+                        field.left + gSize, gCy + gSize * 0.5f),
+            scale_);
+    }
+    else
+    {
+        const wchar_t magnifier[2] = {0xE721, 0};
+        brush_->SetColor(p.secondaryText);
+        target_->DrawText(magnifier, 1, glyphFormat_.Get(), glyph, brush_.Get());
+    }
 
     IDWriteTextFormat* format = big ? bigFieldFormat_.Get() : fieldFormat_.Get();
     const bool preview = big && !ime_.active && selected_ >= 0 && selected_ < VisibleCount();
@@ -3522,6 +3616,7 @@ void Launcher::LaunchSelected(bool elevated)
     if (index < 0 && mode_ == Mode::Search)
     {
         const auto path = files_[FileAt(selected_)].path;
+        search_.RecordOpen(path);
         Hide();
         ShellOpen(path.c_str());
         return;
@@ -3566,6 +3661,7 @@ void Launcher::ShowItemMenu(int index, POINT screen)
         menuOpen_ = false;
         if (action == 1 || action == 2)
         {
+            search_.RecordOpen(path);
             Hide();
             if (action == 2) AppLauncher::RevealInExplorer(path);
             else ShellOpen(path.c_str());
@@ -3957,26 +4053,38 @@ LRESULT Launcher::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
                 const double dt = std::clamp(
                     static_cast<double>(now - animTick_) / 1000.0, 0.001, 0.05);
                 animTick_ = now;
-                scaleSpring_.Update(dt, kSearchPopSpring);
-                animScale_ = scaleSpring_.value;
-                animOffsetY_ = (1.0f - animScale_) * 56.0f;
 
-                const float t = (std::min)(
-                    1.0f, static_cast<float>(now - shownAt_) / 110.0f);
-                const float inv = 1.0f - t;
-                const BYTE alpha = static_cast<BYTE>(std::lround(
-                    (1.0f - inv * inv * inv) * 255.0f));
-                const bool settled = alpha == 255
-                    && scaleSpring_.Settled(kSearchPopSpring);
-                alpha_ = alpha;
-                if (settled)
+                if (animState_ != AnimState::Open)
                 {
-                    animScale_ = 1.0f;
-                    animOffsetY_ = 0.0f;
-                    animState_ = AnimState::Open;
+                    scaleSpring_.Update(dt, kSearchPopSpring);
+                    animScale_ = scaleSpring_.value;
+                    animOffsetY_ = (1.0f - animScale_) * 56.0f;
+
+                    const float t = (std::min)(
+                        1.0f, static_cast<float>(now - shownAt_) / 110.0f);
+                    const float inv = 1.0f - t;
+                    const BYTE alpha = static_cast<BYTE>(std::lround(
+                        (1.0f - inv * inv * inv) * 255.0f));
+                    const bool settled = alpha == 255
+                        && scaleSpring_.Settled(kSearchPopSpring);
+                    alpha_ = alpha;
+                    if (settled)
+                    {
+                        animScale_ = 1.0f;
+                        animOffsetY_ = 0.0f;
+                        animState_ = AnimState::Open;
+                        if (!iconsPending_)
+                        {
+                            KillTimer(hwnd_, kFrameTimer);
+                        }
+                    }
+                    Render();
                 }
-                Render();
-                if (settled && !iconsPending_)
+                else if (iconsPending_)
+                {
+                    Render();
+                }
+                else
                 {
                     KillTimer(hwnd_, kFrameTimer);
                 }
@@ -4194,6 +4302,7 @@ LRESULT Launcher::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
             if (control && FileAt(selected_) >= 0)
             {
                 const auto path = files_[FileAt(selected_)].path;
+                search_.RecordOpen(path);
                 Hide();
                 AppLauncher::RevealInExplorer(path);
                 return 0;

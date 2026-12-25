@@ -7,6 +7,135 @@ namespace ld
 namespace
 {
 
+// ---------------------------------------------------------------------------
+// Global search hotkey hook (WH_KEYBOARD_LL so even reserved Win+Space works)
+// ---------------------------------------------------------------------------
+struct ParsedHotkey
+{
+    bool valid = false;
+    bool needWin = false;
+    bool needCtrl = false;
+    bool needAlt = false;
+    bool needShift = false;
+    UINT vk = 0;
+};
+
+ParsedHotkey ParseHotkeyString(const std::wstring& raw)
+{
+    ParsedHotkey hk;
+    if (raw.empty())
+    {
+        return hk;
+    }
+    size_t start = 0;
+    while (start < raw.size())
+    {
+        size_t plus = raw.find(L'+', start);
+        std::wstring tok = (plus == std::wstring::npos)
+            ? raw.substr(start) : raw.substr(start, plus - start);
+        start = (plus == std::wstring::npos) ? raw.size() : plus + 1;
+        while (!tok.empty() && tok.front() == L' ') tok.erase(tok.begin());
+        while (!tok.empty() && tok.back() == L' ') tok.pop_back();
+        if (tok.empty()) continue;
+
+        if (EqualsIgnoreCase(tok, L"Win")) hk.needWin = true;
+        else if (EqualsIgnoreCase(tok, L"Ctrl")) hk.needCtrl = true;
+        else if (EqualsIgnoreCase(tok, L"Alt")) hk.needAlt = true;
+        else if (EqualsIgnoreCase(tok, L"Shift")) hk.needShift = true;
+        else if (EqualsIgnoreCase(tok, L"Space")) hk.vk = VK_SPACE;
+        else if (EqualsIgnoreCase(tok, L"Tab")) hk.vk = VK_TAB;
+        else if (EqualsIgnoreCase(tok, L"Enter")) hk.vk = VK_RETURN;
+        else if (tok.size() == 1)
+        {
+            const wchar_t c = towupper(tok[0]);
+            if ((c >= L'A' && c <= L'Z') || (c >= L'0' && c <= L'9'))
+            {
+                hk.vk = static_cast<UINT>(c);
+            }
+        }
+        else if ((tok[0] == L'F' || tok[0] == L'f') && tok.size() <= 3)
+        {
+            const int n = _wtoi(tok.c_str() + 1);
+            if (n >= 1 && n <= 12) hk.vk = static_cast<UINT>(VK_F1 + n - 1);
+        }
+    }
+    hk.valid = (hk.vk != 0) && (hk.needWin || hk.needCtrl || hk.needAlt || hk.needShift);
+    return hk;
+}
+
+HHOOK gSearchHotkeyHook = nullptr;
+HWND gSearchHotkeyNotifyHwnd = nullptr;
+ParsedHotkey gSearchHotkey;
+bool gSearchHotkeyWinUsed = false;
+
+LRESULT CALLBACK SearchHotkeyHookProc(int code, WPARAM wParam, LPARAM lParam)
+{
+    if (code == HC_ACTION && lParam && gSearchHotkey.valid && gSearchHotkeyNotifyHwnd)
+    {
+        const auto* kb = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
+        const bool isDown = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
+        const bool isUp = (wParam == WM_KEYUP || wParam == WM_SYSKEYUP);
+
+        if ((kb->flags & LLKHF_INJECTED) == 0)
+        {
+            // Suppress Start menu popup when releasing Win after triggering Win+key.
+            if (isUp && gSearchHotkeyWinUsed
+                && (kb->vkCode == VK_LWIN || kb->vkCode == VK_RWIN))
+            {
+                gSearchHotkeyWinUsed = false;
+                keybd_event(0xE8, 0, 0, 0);
+                keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
+            }
+
+            if (isDown && kb->vkCode == gSearchHotkey.vk)
+            {
+                const bool winDown = (GetAsyncKeyState(VK_LWIN) & 0x8000) != 0
+                    || (GetAsyncKeyState(VK_RWIN) & 0x8000) != 0;
+                const bool ctrlDown = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+                const bool altDown = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+                const bool shiftDown = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+
+                if (winDown == gSearchHotkey.needWin
+                    && ctrlDown == gSearchHotkey.needCtrl
+                    && altDown == gSearchHotkey.needAlt
+                    && shiftDown == gSearchHotkey.needShift)
+                {
+                    if (gSearchHotkey.needWin)
+                    {
+                        gSearchHotkeyWinUsed = true;
+                        keybd_event(0xE8, 0, 0, 0);
+                        keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
+                    }
+                    PostMessageW(gSearchHotkeyNotifyHwnd,
+                                 DockWindow::kSearchHotkeyRequest, 0, 0);
+                    return 1;
+                }
+            }
+        }
+    }
+    return CallNextHookEx(gSearchHotkeyHook, code, wParam, lParam);
+}
+
+void UpdateSearchHotkeyHook(HWND notifyHwnd, const std::wstring& hotkeyStr)
+{
+    gSearchHotkey = ParseHotkeyString(hotkeyStr);
+    gSearchHotkeyNotifyHwnd = notifyHwnd;
+    if (!gSearchHotkey.valid || !notifyHwnd)
+    {
+        if (gSearchHotkeyHook)
+        {
+            UnhookWindowsHookEx(gSearchHotkeyHook);
+            gSearchHotkeyHook = nullptr;
+        }
+        gSearchHotkeyWinUsed = false;
+        return;
+    }
+    if (!gSearchHotkeyHook)
+    {
+        gSearchHotkeyHook = SetWindowsHookExW(
+            WH_KEYBOARD_LL, SearchHotkeyHookProc, GetModuleHandleW(nullptr), 0);
+    }
+}
 
 /// Rapid tracking without ringing when the pointer stops or reverses.
 const SpringParams kScaleSpring{9.0f, 1.0f, 0.0002f, 0.01f};
@@ -407,6 +536,7 @@ bool App::Initialize(HINSTANCE instance)
         GenieEffect::SetMinimizeInterceptHook(
             true, window_.Handle(), DockWindow::kGenieMinimizeRequest);
     }
+    UpdateSearchHotkeyHook(window_.Handle(), config_.settings.searchHotkey);
 
     // Give Explorer time to clean up stale reservations from older updaters
     // before validating our AppBar against the actual desktop work area.
@@ -424,6 +554,7 @@ void App::Shutdown()
         UnhookWinEvent(minimizeHook_);
         minimizeHook_ = nullptr;
     }
+    UpdateSearchHotkeyHook(nullptr, {});
     GenieEffect::SetMinimizeInterceptHook(false, nullptr, 0);
     GenieEffect::ClearCache();
     GenieEffect::RestoreSystemMinimizeAnimation();
@@ -1589,10 +1720,30 @@ void App::LaunchApplication(size_t index, bool forceNewInstance)
         return;
     }
 
+    auto pickWindowToActivate = [](const std::vector<DockWindowEntry>& windows) -> HWND
+    {
+        if (windows.empty())
+        {
+            return nullptr;
+        }
+        if (windows.size() > 1)
+        {
+            const HWND fg = GetForegroundWindow();
+            for (size_t i = 0; i < windows.size(); ++i)
+            {
+                if (windows[i].hwnd == fg || windows[i].active)
+                {
+                    return windows[(i + 1) % windows.size()].hwnd;
+                }
+            }
+        }
+        return windows.front().hwnd;
+    };
+
     if (item.kind == DockItemKind::SystemSettings)
     {
         if (!forceNewInstance && !item.windows.empty()
-            && AppLauncher::ActivateWindow(item.windows.front().hwnd))
+            && ActivateWindowWithGenie(item, pickWindowToActivate(item.windows)))
         {
             return;
         }
@@ -1608,7 +1759,7 @@ void App::LaunchApplication(size_t index, bool forceNewInstance)
     if (item.kind == DockItemKind::FileExplorer)
     {
         if (!forceNewInstance && !item.windows.empty()
-            && AppLauncher::ActivateWindow(item.windows.front().hwnd))
+            && ActivateWindowWithGenie(item, pickWindowToActivate(item.windows)))
         {
             return;
         }
@@ -1635,30 +1786,10 @@ void App::LaunchApplication(size_t index, bool forceNewInstance)
             ? item.targetPath : item.resolvedPath;
         if (HWND main = AppLauncher::FindWeChatMainWindow(executable))
         {
-            AppLauncher::ActivateWindow(main);
+            ActivateWindowWithGenie(item, main);
             return;
         }
     }
-
-    auto pickWindowToActivate = [](const std::vector<DockWindowEntry>& windows) -> HWND
-    {
-        if (windows.empty())
-        {
-            return nullptr;
-        }
-        if (windows.size() > 1)
-        {
-            const HWND fg = GetForegroundWindow();
-            for (size_t i = 0; i < windows.size(); ++i)
-            {
-                if (windows[i].hwnd == fg || windows[i].active)
-                {
-                    return windows[(i + 1) % windows.size()].hwnd;
-                }
-            }
-        }
-        return windows.front().hwnd;
-    };
 
     if (item.kind == DockItemKind::RunningTransient)
     {
@@ -2874,11 +3005,12 @@ void App::RestoreTaskbarWindow(const HiddenTaskbarState& state,
 
     const LONG_PTR exStyle = GetWindowLongPtrW(state.hwnd, GWL_EXSTYLE);
     LONG_PTR restoredExStyle = exStyle;
-    if (state.addedLayered)
+    const bool ghostInvisible = state.savedAlpha && state.originalAlpha == 0;
+    if (state.addedLayered || ghostInvisible)
     {
         restoredExStyle &= ~WS_EX_LAYERED;
     }
-    if (state.addedTransparent)
+    if (state.addedTransparent || ghostInvisible)
     {
         restoredExStyle &= ~WS_EX_TRANSPARENT;
     }
@@ -2886,7 +3018,7 @@ void App::RestoreTaskbarWindow(const HiddenTaskbarState& state,
     {
         SetWindowLongPtrW(state.hwnd, GWL_EXSTYLE, restoredExStyle);
     }
-    if (!state.addedLayered && (restoredExStyle & WS_EX_LAYERED) != 0)
+    if (!state.addedLayered && !ghostInvisible && (restoredExStyle & WS_EX_LAYERED) != 0)
     {
         if (state.savedAlpha)
         {
@@ -3061,6 +3193,16 @@ void App::UpdateBottomTaskbarBlocking()
                 entry.savedAlpha = GetLayeredWindowAttributes(
                     hwnd, &entry.originalColorKey, &entry.originalAlpha,
                     &entry.originalLayeredFlags) != FALSE;
+                // A previous crashed/killed LightDock instance can leave
+                // Shell_TrayWnd layered with alpha=0 and click-through. Treat
+                // that ghost state as ours so exiting always restores it.
+                if (entry.savedAlpha && (entry.originalLayeredFlags & LWA_ALPHA) != 0
+                    && entry.originalAlpha == 0)
+                {
+                    entry.addedLayered = true;
+                    entry.addedTransparent = true;
+                    entry.savedAlpha = false;
+                }
             }
         }
         SuppressTaskbarWindow(entry);
@@ -4218,7 +4360,7 @@ void App::Render()
 
         if (item->IsDownloads())
         {
-            const float dlSize = size * 1.02f;
+            const float dlSize = size * 1.08f;
             const float cy = bottom - size * 0.5f;
             if (config_.settings.downloadDisplay && item->collectionPreviewSources[0])
             {
@@ -5799,7 +5941,8 @@ bool App::ActivateWindowWithGenie(const DockItem& item, HWND target)
         return false;
     }
 
-    if (config_.settings.genieMinimize && IsIconic(target))
+    if (config_.settings.genieMinimize
+        && (IsIconic(target) || !IsWindowVisible(target)))
     {
         const RECT iconScreen = ScreenRectForItem(&item);
         if (GenieEffect::PlayRestore(
@@ -5848,6 +5991,34 @@ void App::OnWindowMinimizeStart(HWND hwnd)
     const RECT iconScreen = ScreenRectForItem(FindItemForWindow(hwnd));
     GenieEffect::PlayMinimize(instance_, hwnd, iconScreen,
                               config_.settings.dockEdge, false);
+}
+
+void App::ApplySearchHotkeySetting()
+{
+    UpdateSearchHotkeyHook(window_.Handle(), config_.settings.searchHotkey);
+}
+
+void App::OnSearchHotkey()
+{
+    if (exitRequested_ || modal_)
+    {
+        return;
+    }
+    if (launcher_.Visible() && launcher_.CurrentMode() == Launcher::Mode::Search)
+    {
+        launcher_.Hide();
+        return;
+    }
+    RECT anchor{};
+    for (const auto& item : items_)
+    {
+        if (item->kind == DockItemKind::SearchButton)
+        {
+            anchor = ScreenRectForItem(item.get());
+            break;
+        }
+    }
+    launcher_.Show(Launcher::Mode::Search, anchor, config_.settings.dockEdge);
 }
 
 int App::CollectionTargetAt(float x, float y)

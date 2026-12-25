@@ -997,6 +997,10 @@ LRESULT DockWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
         if (host_) host_->OnGenieMinimizeRequested(reinterpret_cast<HWND>(wParam));
         return 0;
 
+    case kSearchHotkeyRequest:
+        if (host_) host_->OnSearchHotkey();
+        return 0;
+
     case kTrashChanged:
     {
         if (wParam == 0 && lParam == 0)

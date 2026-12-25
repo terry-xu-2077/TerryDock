@@ -159,6 +159,11 @@ DockConfig Config::Load()
         config.settings.genieMinimize = v->AsBool(config.settings.genieMinimize);
     }
 
+    if (const json::Value* v = root.Find("searchHotkey"))
+    {
+        config.settings.searchHotkey = Utf8ToWide(v->AsString());
+    }
+
     if (const json::Value* v = root.Find("blockBottomTaskbar"))
     {
         config.settings.blockBottomTaskbar = v->AsBool(config.settings.blockBottomTaskbar);
@@ -834,6 +839,8 @@ bool Config::Save(const DockConfig& config)
              json::Value(config.settings.showOverFullscreen));
     root.Set("genieMinimize",
              json::Value(config.settings.genieMinimize));
+    root.Set("searchHotkey",
+             json::Value(WideToUtf8(config.settings.searchHotkey)));
     root.Set("blockBottomTaskbar",
              json::Value(config.settings.blockBottomTaskbar));
     root.Set("trayCornerHotzone",

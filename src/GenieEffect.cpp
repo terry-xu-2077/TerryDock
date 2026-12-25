@@ -4,6 +4,7 @@
 #include <uiautomation.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -90,142 +91,161 @@ UINT gHookNotifyMsg = 0;
 HWND gArmedMinHwnd = nullptr;
 HWND gLastInterceptedHwnd = nullptr;
 ULONGLONG gLastInterceptedAt = 0;
-ComPtr<IUIAutomation> gUia;
 
-bool MatchesMinimizeText(BSTR bstr)
+struct CachedMinButton
 {
-    if (!bstr || bstr[0] == L'\0')
-    {
-        return false;
-    }
-    std::wstring s(bstr);
-    // Trim whitespace.
-    while (!s.empty() && (s.front() == L' ' || s.front() == L'\t')) s.erase(s.begin());
-    while (!s.empty() && (s.back() == L' ' || s.back() == L'\t')) s.pop_back();
-    if (s.empty())
-    {
-        return false;
-    }
+    HWND hwnd = nullptr;
+    RECT winRect{};
+    RECT btnRect{};
+    bool hasBtn = false;
+    ULONGLONG queriedAt = 0;
+};
+std::mutex gMinBtnMutex;
+CachedMinButton gCachedMinBtn;
+std::atomic<bool> gUiaWorkerBusy{false};
 
-    // Lowercase ASCII for case-insensitive comparison.
-    std::wstring low = s;
-    for (wchar_t& ch : low)
-    {
-        if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
-    }
-
-    if (low == L"minimize" || low == L"minimise"
-        || low == L"minimizebutton" || low == L"minimize-button"
-        || low == L"titlebar-minimize" || low == L"minbutton"
-        || low == L"minbtn" || low == L"btn_min" || low == L"btnmin")
-    {
-        return true;
-    }
-    if (s == L"最小化" || s == L"最小化窗口")
-    {
-        return true;
-    }
-    // Some apps label it "Minimize Window" or "最小化 钉钉".
-    if ((low.rfind(L"minimize ", 0) == 0 || s.rfind(L"最小化", 0) == 0)
-        && low.find(L"maximize") == std::wstring::npos
-        && s.find(L"最大化") == std::wstring::npos
-        && s.find(L"还原") == std::wstring::npos)
-    {
-        return true;
-    }
-    return false;
-}
-
-bool IsUiaElementMinimizeButton(IUIAutomationElement* elem)
+struct UiaQueryRequest
 {
-    if (!elem)
-    {
-        return false;
-    }
-    BSTR name = nullptr;
-    if (SUCCEEDED(elem->get_CurrentName(&name)) && name)
-    {
-        const bool ok = MatchesMinimizeText(name);
-        SysFreeString(name);
-        if (ok) return true;
-    }
-    BSTR autoId = nullptr;
-    if (SUCCEEDED(elem->get_CurrentAutomationId(&autoId)) && autoId)
-    {
-        const bool ok = MatchesMinimizeText(autoId);
-        SysFreeString(autoId);
-        if (ok) return true;
-    }
-    return false;
-}
+    HWND root = nullptr;
+    RECT winRect{};
+};
 
-bool IsPointOnUiaMinimizeButton(HWND root, POINT pt)
+DWORD WINAPI UiaMinButtonWorker(LPVOID param)
 {
-    // Fast geometry pre-filter: only invoke UIA if the click is in the
-    // top-right titlebar strip of the window (~240x72 px).
-    RECT r{};
-    if (FAILED(DwmGetWindowAttribute(root, DWMWA_EXTENDED_FRAME_BOUNDS, &r, sizeof(r))))
+    std::unique_ptr<UiaQueryRequest> req(static_cast<UiaQueryRequest*>(param));
+    struct BusyReset { ~BusyReset() { gUiaWorkerBusy.store(false, std::memory_order_release); } } reset;
+
+    if (!req || !req->root || !IsWindow(req->root))
     {
-        if (!GetWindowRect(root, &r))
+        return 0;
+    }
+
+    const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    RECT foundRect{};
+    bool foundBtn = false;
+
+    {
+        ComPtr<IUIAutomation> uia;
+        if (SUCCEEDED(CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER,
+                                       IID_PPV_ARGS(uia.AddressOf()))) && uia)
         {
-            return false;
-        }
-    }
-    if (pt.y < r.top - 4 || pt.y > r.top + 76
-        || pt.x < r.right - 260 || pt.x > r.right + 4)
-    {
-        return false;
-    }
-
-    if (!gUia)
-    {
-        CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER,
-                         IID_PPV_ARGS(gUia.AddressOf()));
-        if (!gUia)
-        {
-            return false;
-        }
-    }
-
-    ComPtr<IUIAutomationElement> elem;
-    if (FAILED(gUia->ElementFromPoint(pt, elem.AddressOf())) || !elem)
-    {
-        return false;
-    }
-
-    CONTROLTYPEID ctrlType = 0;
-    elem->get_CurrentControlType(&ctrlType);
-    if (ctrlType == UIA_ButtonControlTypeId && IsUiaElementMinimizeButton(elem.Get()))
-    {
-        return true;
-    }
-
-    // In Electron/Chromium/Qt, ElementFromPoint may hit an inner SVG/Text node
-    // inside the minimize <button>. Walk up one parent in the control tree.
-    ComPtr<IUIAutomationTreeWalker> walker;
-    if (SUCCEEDED(gUia->get_ControlViewWalker(walker.AddressOf())) && walker)
-    {
-        ComPtr<IUIAutomationElement> parent;
-        if (SUCCEEDED(walker->GetParentElement(elem.Get(), parent.AddressOf())) && parent)
-        {
-            CONTROLTYPEID parentType = 0;
-            parent->get_CurrentControlType(&parentType);
-            if (parentType == UIA_ButtonControlTypeId
-                && IsUiaElementMinimizeButton(parent.Get()))
+            ComPtr<IUIAutomationElement> winElem;
+            if (SUCCEEDED(uia->ElementFromHandle(req->root, winElem.AddressOf())) && winElem)
             {
-                return true;
+                VARIANT vBtn{};
+                vBtn.vt = VT_I4;
+                vBtn.lVal = UIA_ButtonControlTypeId;
+                ComPtr<IUIAutomationCondition> condBtn;
+                if (SUCCEEDED(uia->CreatePropertyCondition(
+                        UIA_ControlTypePropertyId, vBtn, condBtn.AddressOf())) && condBtn)
+                {
+                    auto makeNameCond = [&](const wchar_t* text) -> ComPtr<IUIAutomationCondition>
+                    {
+                        VARIANT v{};
+                        v.vt = VT_BSTR;
+                        v.bstrVal = SysAllocString(text);
+                        ComPtr<IUIAutomationCondition> c;
+                        if (v.bstrVal)
+                        {
+                            uia->CreatePropertyCondition(UIA_NamePropertyId, v, c.AddressOf());
+                            SysFreeString(v.bstrVal);
+                        }
+                        return c;
+                    };
+                    ComPtr<IUIAutomationCondition> cZh = makeNameCond(L"最小化");
+                    ComPtr<IUIAutomationCondition> cEn = makeNameCond(L"Minimize");
+                    ComPtr<IUIAutomationCondition> cNameOr;
+                    ComPtr<IUIAutomationCondition> condAll;
+                    if (cZh && cEn
+                        && SUCCEEDED(uia->CreateOrCondition(cZh.Get(), cEn.Get(), cNameOr.AddressOf()))
+                        && cNameOr
+                        && SUCCEEDED(uia->CreateAndCondition(condBtn.Get(), cNameOr.Get(), condAll.AddressOf()))
+                        && condAll)
+                    {
+                        ComPtr<IUIAutomationElement> found;
+                        if (SUCCEEDED(winElem->FindFirst(TreeScope_Descendants, condAll.Get(), found.AddressOf()))
+                            && found)
+                        {
+                            RECT br{};
+                            if (SUCCEEDED(found->get_CurrentBoundingRectangle(&br)))
+                            {
+                                const int bw = br.right - br.left;
+                                const int bh = br.bottom - br.top;
+                                if (bw >= 12 && bw <= 120 && bh >= 12 && bh <= 90
+                                    && br.top >= req->winRect.top - 8
+                                    && br.bottom <= req->winRect.top + 100
+                                    && br.left >= req->winRect.right - 360
+                                    && br.right <= req->winRect.right + 8)
+                                {
+                                    foundRect = br;
+                                    foundBtn = true;
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
 
-    // Some Qt/CEF widgets expose the minimize button as Custom/Image with Name="最小化".
-    if (ctrlType != UIA_WindowControlTypeId
-        && ctrlType != UIA_DocumentControlTypeId
-        && IsUiaElementMinimizeButton(elem.Get()))
+    if (SUCCEEDED(comHr))
     {
-        return true;
+        CoUninitialize();
     }
-    return false;
+
+    std::lock_guard<std::mutex> lock(gMinBtnMutex);
+    gCachedMinBtn.hwnd = req->root;
+    gCachedMinBtn.winRect = req->winRect;
+    gCachedMinBtn.btnRect = foundRect;
+    gCachedMinBtn.hasBtn = foundBtn;
+    gCachedMinBtn.queriedAt = GetTickCount64();
+    return 0;
+}
+
+// Schedules UIA lookup on a background thread so the main UI thread and
+// WH_MOUSE_LL hook are NEVER blocked (even on huge File Explorer trees).
+void RefreshCachedUiaMinButton(HWND root, const RECT& winRect)
+{
+    if (!root || !IsWindow(root))
+    {
+        return;
+    }
+
+    // Standard Win32 / Explorer windows already return HTMINBUTTON via
+    // WM_NCHITTEST; skip UIA completely so large folder views are never walked.
+    wchar_t cls[64]{};
+    if (GetClassNameW(root, cls, ARRAYSIZE(cls)) > 0)
+    {
+        if (wcscmp(cls, L"CabinetWClass") == 0
+            || wcscmp(cls, L"ExploreWClass") == 0
+            || wcscmp(cls, L"Notepad") == 0)
+        {
+            return;
+        }
+    }
+
+    const ULONGLONG now = GetTickCount64();
+    {
+        std::lock_guard<std::mutex> lock(gMinBtnMutex);
+        if (gCachedMinBtn.hwnd == root && EqualRect(&gCachedMinBtn.winRect, &winRect)
+            && (gCachedMinBtn.hasBtn || (now - gCachedMinBtn.queriedAt) < 4000))
+        {
+            return;
+        }
+    }
+
+    bool expected = false;
+    if (!gUiaWorkerBusy.compare_exchange_strong(expected, true, std::memory_order_acq_rel))
+    {
+        return;
+    }
+
+    auto* req = new (std::nothrow) UiaQueryRequest{root, winRect};
+    if (!req || !QueueUserWorkItem(UiaMinButtonWorker, req, WT_EXECUTELONGFUNCTION))
+    {
+        delete req;
+        gUiaWorkerBusy.store(false, std::memory_order_release);
+    }
 }
 
 bool IsPointOnMinButton(HWND root, HWND child, POINT pt)
@@ -234,10 +254,37 @@ bool IsPointOnMinButton(HWND root, HWND child, POINT pt)
     {
         return false;
     }
+
+    // Fast geometry pre-filter: 99.9% of clicks are outside the top-right
+    // titlebar corner; reject immediately with zero cross-process messages.
+    RECT wr{};
+    if (!GetWindowRect(root, &wr)
+        || pt.y < wr.top - 8 || pt.y > wr.top + 96
+        || pt.x < wr.right - 340 || pt.x > wr.right + 8)
+    {
+        return false;
+    }
+
+    // 1. Pure-memory cached UIA minimize button hit test (try_lock so
+    //    WH_MOUSE_LL never waits on the background UIA worker).
+    {
+        std::unique_lock<std::mutex> lock(gMinBtnMutex, std::try_to_lock);
+        if (lock.owns_lock() && gCachedMinBtn.hasBtn && gCachedMinBtn.hwnd == root)
+        {
+            RECT r = gCachedMinBtn.btnRect;
+            InflateRect(&r, 2, 2);
+            if (PtInRect(&r, pt))
+            {
+                return true;
+            }
+        }
+    }
+
+    // 2. Standard Win32 / Explorer / Chrome HTMINBUTTON check.
     DWORD_PTR hit = HTNOWHERE;
     if (SendMessageTimeoutW(
             root, WM_NCHITTEST, 0, MAKELPARAM(pt.x, pt.y),
-            SMTO_ABORTIFHUNG | SMTO_NOTIMEOUTIFNOTHUNG, 25, &hit) != 0
+            SMTO_ABORTIFHUNG | SMTO_NOTIMEOUTIFNOTHUNG, 15, &hit) != 0
         && hit == HTMINBUTTON)
     {
         return true;
@@ -247,13 +294,13 @@ bool IsPointOnMinButton(HWND root, HWND child, POINT pt)
         hit = HTNOWHERE;
         if (SendMessageTimeoutW(
                 child, WM_NCHITTEST, 0, MAKELPARAM(pt.x, pt.y),
-                SMTO_ABORTIFHUNG | SMTO_NOTIMEOUTIFNOTHUNG, 25, &hit) != 0
+                SMTO_ABORTIFHUNG | SMTO_NOTIMEOUTIFNOTHUNG, 15, &hit) != 0
             && hit == HTMINBUTTON)
         {
             return true;
         }
     }
-    return IsPointOnUiaMinimizeButton(root, pt);
+    return false;
 }
 
 LRESULT CALLBACK GenieMouseHookProc(int code, WPARAM wParam, LPARAM lParam)
@@ -386,9 +433,35 @@ bool CaptureBitmapToPixels(HWND hwnd,
     BOOL captured = FALSE;
 
     // For the active foreground window (uncovered on screen), BitBlt directly
-    // from the desktop DC at extRect — but ONLY when `allowScreenBlt` is true
-    // (never during post-minimize fallback when the window may already be gone).
-    if (allowScreenBlt && hwnd == GetForegroundWindow() && !IsIconic(hwnd))
+    // from the desktop DC at extRect — but ONLY when `allowScreenBlt` is true,
+    // the window is uncloaked, and WindowFromPoint at its center confirms it is
+    // actually composited on top (never grabbing a window behind it).
+    bool canScreenBlt = allowScreenBlt && hwnd == GetForegroundWindow()
+        && !IsIconic(hwnd) && IsWindowVisible(hwnd);
+    if (canScreenBlt)
+    {
+        DWORD cloaked = 0;
+        if (SUCCEEDED(DwmGetWindowAttribute(
+                hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked)))
+            && cloaked != 0)
+        {
+            canScreenBlt = false;
+        }
+        else
+        {
+            const POINT center{
+                (extRect.left + extRect.right) / 2,
+                (extRect.top + extRect.bottom) / 2,
+            };
+            HWND atCenter = WindowFromPoint(center);
+            if (!atCenter || GetAncestor(atCenter, GA_ROOT) != hwnd)
+            {
+                canScreenBlt = false;
+            }
+        }
+    }
+
+    if (canScreenBlt)
     {
         captured = BitBlt(rawDc, 0, 0, extW, extH,
                           screenDc, extRect.left, extRect.top, SRCCOPY);
@@ -426,7 +499,7 @@ bool CaptureBitmapToPixels(HWND hwnd,
         }
     }
 
-    if (!captured && allowScreenBlt)
+    if (!captured && canScreenBlt)
     {
         srcX = 0;
         srcY = 0;
@@ -1027,6 +1100,10 @@ void GenieEffect::CaptureWindow(HWND hwnd)
         return;
     }
 
+    // Refresh cached UIA minimize-button rect for custom-titlebar apps
+    // (runs safely on the normal UI thread, outside WH_MOUSE_LL).
+    RefreshCachedUiaMinButton(hwnd, rect);
+
     const ULONGLONG now = GetTickCount64();
     {
         std::lock_guard<std::mutex> lock(gCacheMutex);
@@ -1121,7 +1198,10 @@ void GenieEffect::SetMinimizeInterceptHook(bool enabled,
         gHookNotifyWindow = nullptr;
         gHookNotifyMsg = 0;
         gArmedMinHwnd = nullptr;
-        gUia.Reset();
+        {
+            std::lock_guard<std::mutex> lock(gMinBtnMutex);
+            gCachedMinBtn = {};
+        }
         return;
     }
 

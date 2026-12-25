@@ -51,6 +51,7 @@ public:
         virtual void OnDestroy() = 0;
         virtual void OnTrashChanged() = 0;
         virtual void OnGenieMinimizeRequested(HWND) {}
+        virtual void OnSearchHotkey() {}
     };
 
     DockWindow() = default;
@@ -105,6 +106,7 @@ public:
     /// Notification message used by the taskbar icon.
     static constexpr UINT kTrayCallback = WM_APP + 7;
     static constexpr UINT kGenieMinimizeRequest = WM_APP + 10;
+    static constexpr UINT kSearchHotkeyRequest = WM_APP + 11;
 
     bool AddTrayIcon(HICON icon, const wchar_t* tip);
     void RemoveTrayIcon();

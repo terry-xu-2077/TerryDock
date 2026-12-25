@@ -67,6 +67,8 @@ public:
     void OnDestroy() override;
     void OnTrashChanged() override;
     void OnGenieMinimizeRequested(HWND target) override;
+    void OnSearchHotkey() override;
+    void ApplySearchHotkeySetting();
     void OnCloseRequested() override;
 
     // --- WindowPreview::Host -----------------------------------------------
@@ -133,6 +135,14 @@ private:
         kMenuToggleDockTray = 44,
         kMenuStartActionDock = 45,
         kMenuStartActionSystem = 46,
+        kMenuToggleAutoHide = 47,
+        kMenuToggleZoom = 48,
+        kMenuEdgeLeft = 49,
+        kMenuEdgeBottom = 50,
+        kMenuEdgeRight = 51,
+        kMenuEdgeTop = 52,
+        kMenuMinimizeGenie = 53,
+        kMenuMinimizeScale = 54,
         kMenuRecentFolderBase = 200,
         kMenuAddRunningBase = 1000,
         kMenuCollectionRemoveEntryBase = 20000,
@@ -443,6 +453,7 @@ private:
         bool liquidGlassRim = true;
         bool showOverFullscreen = false;
         bool genieMinimize = true;
+        std::wstring searchHotkey = L"Win+Space";
         bool blockBottomTaskbar = false;
         bool trayCornerHotzone = true;
         bool launchAtStartup = true;

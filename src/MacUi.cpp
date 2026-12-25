@@ -1386,10 +1386,31 @@ private:
                     const float top = std::round((cy - drawH * 0.5f) * s) / s;
                     const float right = std::round((left + drawW) * s) / s;
                     const float bottom = std::round((top + drawH) * s) / s;
+                    const D2D1_RECT_F iconRect = D2D1::RectF(left, top, right, bottom);
+                    bool pushedClip = false;
+                    if (options_.dockIconSize > 0.0f && D2DFactory())
+                    {
+                        const float iconR = (std::max)(2.0f, (std::min)(drawW, drawH) * 0.24f);
+                        ComPtr<ID2D1RoundedRectangleGeometry> clipGeo;
+                        if (SUCCEEDED(D2DFactory()->CreateRoundedRectangleGeometry(
+                                D2D1::RoundedRect(iconRect, iconR, iconR),
+                                clipGeo.AddressOf()))
+                            && clipGeo)
+                        {
+                            rt->PushLayer(
+                                D2D1::LayerParameters(iconRect, clipGeo.Get()),
+                                nullptr);
+                            pushedClip = true;
+                        }
+                    }
                     rt->DrawBitmap(level.icons[i].Get(),
-                                   D2D1::RectF(left, top, right, bottom),
+                                   iconRect,
                                    item.enabled ? 1.0f : 0.4f,
                                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                    if (pushedClip)
+                    {
+                        rt->PopLayer();
+                    }
                 }
                 x += iconSlot;
             }

@@ -67,6 +67,7 @@ set(LIGHTDOCK_SOURCES
     src/ColorPicker.cpp
     src/Launcher.cpp
     src/FileSearch.cpp
+    src/Pinyin.cpp
     src/GenieEffect.cpp
     src/SearchOptions.cpp
     src/SearchOptions.h

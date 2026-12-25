@@ -1,5 +1,6 @@
 #include "FileSearch.h"
 
+#include "Pinyin.h"
 #include "Utils.h"
 
 #include <atomic>
@@ -9,9 +10,12 @@
 #include <deque>
 #include <map>
 #include <mutex>
+#include <objbase.h>
 #include <set>
 #include <shared_mutex>
+#include <shobjidl.h>
 #include <thread>
+#include <unordered_map>
 
 namespace ld
 {
@@ -138,8 +142,200 @@ uint64_t FileTimeValue(const FILETIME& ft)
     return (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
 }
 
+uint64_t NowFileTime()
+{
+    FILETIME ft{};
+    GetSystemTimeAsFileTime(&ft);
+    return FileTimeValue(ft);
+}
+
+std::wstring NormalizeAffinityPath(const std::wstring& raw)
+{
+    std::wstring path = raw;
+    std::replace(path.begin(), path.end(), L'/', L'\\');
+    while (path.size() > 3 && path.back() == L'\\') path.pop_back();
+    if (path.empty()) return path;
+    std::wstring lower(path.size(), L'\0');
+    const int written = LCMapStringEx(
+        LOCALE_NAME_USER_DEFAULT, LCMAP_LOWERCASE,
+        path.c_str(), static_cast<int>(path.size()),
+        lower.data(), static_cast<int>(lower.size()),
+        nullptr, nullptr, 0);
+    return written > 0 ? lower : path;
+}
+
+std::wstring ParentOfNormalized(const std::wstring& path)
+{
+    const size_t slash = path.find_last_of(L'\\');
+    if (slash == std::wstring::npos || slash < 2) return {};
+    if (slash == 2 && path.size() >= 3 && path[1] == L':') return path.substr(0, 3);
+    return path.substr(0, slash);
+}
+
+double RecencyPoints(uint64_t nowFt, uint64_t ft, double maxPts)
+{
+    if (ft == 0) return 0.0;
+    if (ft >= nowFt) return maxPts;
+    const double days = static_cast<double>(nowFt - ft) / 864000000000.0;
+    if (days < 1.0)  return maxPts;
+    if (days < 3.0)  return maxPts * 0.80;
+    if (days < 7.0)  return maxPts * 0.58;
+    if (days < 30.0) return maxPts * 0.35;
+    if (days < 90.0) return maxPts * 0.16;
+    return maxPts * 0.04;
+}
+
+struct AffinityEntry
+{
+    uint64_t lastUsed = 0;
+    uint32_t count = 0;
+};
+
+struct AffinityData
+{
+    std::unordered_map<std::wstring, AffinityEntry> items;
+    std::unordered_map<std::wstring, uint64_t> parents;
+    std::unordered_map<std::wstring, uint64_t> ancestors;
+    std::vector<std::wstring> userRoots;
+
+    static void Bump(std::unordered_map<std::wstring, uint64_t>& map,
+                     const std::wstring& key, uint64_t ts)
+    {
+        if (key.empty() || ts == 0) return;
+        auto& cur = map[key];
+        if (ts > cur) cur = ts;
+    }
+
+    void Register(const std::wstring& normalizedPath, uint64_t ts, uint32_t clicks)
+    {
+        if (normalizedPath.empty() || ts == 0) return;
+        auto& e = items[normalizedPath];
+        if (ts > e.lastUsed) e.lastUsed = ts;
+        if (clicks > e.count) e.count = clicks;
+
+        // Direct folder & parent folder affinity.
+        std::wstring parent = ParentOfNormalized(normalizedPath);
+        Bump(parents, normalizedPath, ts);
+        Bump(parents, parent, ts);
+
+        // Up to 2 ancestor levels above the parent (project/workspace affinity).
+        std::wstring anc = parent;
+        for (int depth = 0; depth < 2 && !anc.empty(); ++depth)
+        {
+            anc = ParentOfNormalized(anc);
+            if (anc.size() <= 3) break;
+            Bump(ancestors, anc, ts);
+        }
+    }
+
+    double ScoreFor(const std::wstring& fullPathNorm,
+                    const std::wstring& parentNoSlashNorm,
+                    uint64_t nowFt) const
+    {
+        double pts = 0.0;
+        if (auto it = items.find(fullPathNorm); it != items.end())
+        {
+            pts += RecencyPoints(nowFt, it->second.lastUsed, 40.0);
+            pts += (std::min)(it->second.count, 10u) * 2.5;
+        }
+        if (auto it = parents.find(parentNoSlashNorm); it != parents.end())
+        {
+            pts += RecencyPoints(nowFt, it->second, 24.0);
+        }
+        else
+        {
+            // Check up to 2 ancestor folders for active-project affinity.
+            std::wstring anc = parentNoSlashNorm;
+            for (int depth = 0; depth < 2 && !anc.empty(); ++depth)
+            {
+                anc = ParentOfNormalized(anc);
+                if (anc.size() <= 3) break;
+                if (auto ait = ancestors.find(anc); ait != ancestors.end())
+                {
+                    pts += RecencyPoints(nowFt, ait->second, depth == 0 ? 13.0 : 8.0);
+                    break;
+                }
+            }
+        }
+        for (const auto& root : userRoots)
+        {
+            if (fullPathNorm.starts_with(root))
+            {
+                pts += 2.0;
+                break;
+            }
+        }
+        return pts;
+    }
+};
+
+std::wstring ResolveShellLinkTarget(const std::wstring& lnkPath)
+{
+    IShellLinkW* link = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_IShellLinkW, reinterpret_cast<void**>(&link)))
+        || !link)
+    {
+        return {};
+    }
+    std::wstring result;
+    IPersistFile* pf = nullptr;
+    if (SUCCEEDED(link->QueryInterface(IID_IPersistFile, reinterpret_cast<void**>(&pf))) && pf)
+    {
+        if (SUCCEEDED(pf->Load(lnkPath.c_str(), STGM_READ)))
+        {
+            wchar_t target[MAX_PATH * 2]{};
+            // Never trigger UI, network search, or link repair dialogs.
+            if (SUCCEEDED(link->GetPath(target, ARRAYSIZE(target), nullptr, SLGP_RAWPATH))
+                && target[0] != L'\0'
+                && !(target[0] == L'\\' && target[1] == L'\\'))
+            {
+                result = target;
+            }
+        }
+        pf->Release();
+    }
+    link->Release();
+    return result;
+}
+
+std::vector<std::pair<std::wstring, uint64_t>> LoadWindowsRecentItems()
+{
+    std::vector<std::pair<std::wstring, uint64_t>> out;
+    wchar_t appData[MAX_PATH]{};
+    if (GetEnvironmentVariableW(L"APPDATA", appData, ARRAYSIZE(appData)) == 0)
+        return out;
+    std::wstring dir = std::wstring(appData) + L"\\Microsoft\\Windows\\Recent\\";
+    WIN32_FIND_DATAW fd{};
+    HANDLE find = FindFirstFileW((dir + L"*.lnk").c_str(), &fd);
+    if (find == INVALID_HANDLE_VALUE) return out;
+
+    struct LnkMeta { std::wstring path; uint64_t time; };
+    std::vector<LnkMeta> links;
+    do
+    {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        links.push_back({dir + fd.cFileName, FileTimeValue(fd.ftLastWriteTime)});
+    } while (FindNextFileW(find, &fd));
+    FindClose(find);
+
+    std::sort(links.begin(), links.end(),
+              [](const LnkMeta& a, const LnkMeta& b) { return a.time > b.time; });
+    if (links.size() > 150) links.resize(150);
+
+    out.reserve(links.size());
+    for (const auto& lnk : links)
+    {
+        std::wstring target = ResolveShellLinkTarget(lnk.path);
+        if (target.empty()) continue;
+        out.emplace_back(NormalizeAffinityPath(target), lnk.time);
+    }
+    return out;
+}
+
 struct Candidate
 {
+    double score;
     uint64_t modified;
     int rank;
     size_t length;
@@ -148,13 +344,16 @@ struct Candidate
     bool directory;
     bool operator<(const Candidate& other) const
     {
+        if (score != other.score) return score > other.score;
         if (modified != other.modified) return modified > other.modified;
         if (rank != other.rank) return rank < other.rank;
         return length < other.length;
     }
 };
 
-std::vector<FileSearch::Hit> Search(const Index& index, std::wstring query,
+std::vector<FileSearch::Hit> Search(const Index& index,
+                                    const AffinityData& affinity,
+                                    std::wstring query,
                                     const std::atomic<uint64_t>& generation, uint64_t id,
                                     const FileTypes& types)
 {
@@ -178,6 +377,10 @@ std::vector<FileSearch::Hit> Search(const Index& index, std::wstring query,
     const auto needle = *std::max_element(words.begin(), words.end(),
         [](auto a, auto b) { return a.size() < b.size(); });
 
+    const bool tryPinyin = !extension && words.size() == 1
+        && needle.size() >= 2 && pinyin::IsAsciiQueryUtf8(needle);
+
+    const uint64_t nowFt = NowFileTime();
     std::vector<Candidate> best;
     best.reserve(kLimit + 1);
     for (const auto& [parent, listing] : index)
@@ -187,21 +390,20 @@ std::vector<FileSearch::Hit> Search(const Index& index, std::wstring query,
             _wcsnicmp(parent.c_str() + parent.size() - scope.size(),
                       scope.c_str(), scope.size()) != 0)) continue;
 
+        // Pre-normalize parent once per directory instead of per file.
+        std::wstring parentNoSlashNorm;
+        bool parentNormReady = false;
+
         const std::string_view keys(listing.keys.empty() ? listing.names : listing.keys);
         size_t entryIndex = 0;
         size_t countedTo = 0;
-        for (size_t i = 0;;)
+
+        auto considerEntry = [&](size_t start, size_t end, int overrideRank)
         {
-            const auto hit = keys.find(needle, i);
-            if (hit == std::string_view::npos) break;
-            const auto end = keys.find('\0', hit);
-            if (end == std::string_view::npos) break;
-            i = end + 1;
-            const size_t start = keys.rfind('\0', hit) + 1;
             const auto name = keys.substr(start + 1, end - start - 1);
-            if (words.size() > 1 && std::any_of(words.begin(), words.end(),
+            if (overrideRank < 0 && words.size() > 1 && std::any_of(words.begin(), words.end(),
                     [&](auto word) { return name.find(word) == std::string_view::npos; }))
-                continue;
+                return;
 
             const bool folder = keys[start] == 1;
             // Apply result preferences before the top-30 cutoff.
@@ -215,23 +417,80 @@ std::vector<FileSearch::Hit> Search(const Index& index, std::wstring query,
                         ? std::wstring{} : Utf8ToWide(name.substr(dot + 1));
                     kind = ClassifyFile(ext, false);
                 }
-                if (!types[static_cast<size_t>(kind)]) continue;
+                if (!types[static_cast<size_t>(kind)]) return;
             }
-            if (extension && (folder || !name.ends_with(pattern))) continue;
+            if (extension && (folder || !name.ends_with(pattern))) return;
             entryIndex += static_cast<size_t>(
                 std::count(keys.begin() + countedTo, keys.begin() + start, '\0'));
             countedTo = start;
             const uint64_t mtime = entryIndex < listing.modified.size()
                 ? listing.modified[entryIndex] : 0;
-            const bool prefix = name.starts_with(pattern);
-            int rank = name == pattern ? 0
-                : prefix && name.size() > pattern.size() && name[pattern.size()] == '.' ? 1
-                : prefix ? 2 : name.starts_with(words.front()) ? 3 : 4;
-            Candidate candidate{mtime, rank * 2 + !folder, name.size() + parent.size() / 3, &parent,
+            int rank = overrideRank;
+            if (rank < 0)
+            {
+                const bool prefix = name.starts_with(pattern);
+                rank = name == pattern ? 0
+                    : prefix && name.size() > pattern.size() && name[pattern.size()] == '.' ? 1
+                    : prefix ? 2 : name.starts_with(words.front()) ? 3 : 4;
+            }
+
+            static constexpr double kRankPoints[] = {45.0, 35.0, 22.0, 14.0, 6.0};
+            if (!parentNormReady)
+            {
+                parentNoSlashNorm = NormalizeAffinityPath(parent);
+                parentNormReady = true;
+            }
+            const std::wstring fullNorm =
+                NormalizeAffinityPath(parent + Utf8ToWide(name));
+            const size_t conciseLen = name.size() + parent.size() / 3;
+            const double score = kRankPoints[rank]
+                + (folder ? 5.0 : 0.0)
+                + RecencyPoints(nowFt, mtime, 18.0)
+                + affinity.ScoreFor(fullNorm, parentNoSlashNorm, nowFt)
+                - 0.04 * static_cast<double>((std::min)(conciseLen, size_t{200}));
+
+            Candidate candidate{score, mtime, rank * 2 + !folder, conciseLen, &parent,
                 std::string_view(listing.names).substr(start + 1, name.size()), folder};
-            if (best.size() == kLimit && !(candidate < best.back())) continue;
+            if (best.size() == kLimit && !(candidate < best.back())) return;
             best.insert(std::upper_bound(best.begin(), best.end(), candidate), candidate);
             if (best.size() > kLimit) best.pop_back();
+        };
+
+        if (!tryPinyin)
+        {
+            for (size_t i = 0;;)
+            {
+                const auto hit = keys.find(needle, i);
+                if (hit == std::string_view::npos) break;
+                const auto end = keys.find('\0', hit);
+                if (end == std::string_view::npos) break;
+                i = end + 1;
+                const size_t start = keys.rfind('\0', hit) + 1;
+                considerEntry(start, end, -1);
+            }
+        }
+        else
+        {
+            for (size_t start = 0; start < keys.size();)
+            {
+                const size_t end = keys.find('\0', start);
+                if (end == std::string_view::npos) break;
+                const auto name = keys.substr(start + 1, end - start - 1);
+                if (name.find(needle) != std::string_view::npos)
+                {
+                    considerEntry(start, end, -1);
+                }
+                else
+                {
+                    const int pyRank = pinyin::MatchRankUtf8(name, needle);
+                    if (pyRank >= 0)
+                    {
+                        static constexpr int kPyToRank[] = {0, 2, 2, 3, 4};
+                        considerEntry(start, end, kPyToRank[pyRank]);
+                    }
+                }
+                start = end + 1;
+            }
         }
     }
     std::vector<FileSearch::Hit> results;
@@ -249,6 +508,15 @@ struct FileSearch::State
     std::thread scanner, searcher;
     std::shared_mutex indexMutex;
     Index index;
+    std::mutex affinityMutex;
+    std::unordered_map<std::wstring, AffinityEntry> ownHistory;
+    std::vector<std::pair<std::wstring, uint64_t>> recentSnapshot;
+    AffinityData affinity;
+    std::wstring affinityFile;
+    std::vector<std::wstring> userRoots;
+    ULONGLONG lastRecentRefresh = 0;
+    bool affinityDirty = true;
+    bool ownHistoryDirty = false;
     std::atomic<bool> building{true};
     std::atomic<uint64_t> generation{0};
     std::mutex mutex;
@@ -277,24 +545,143 @@ struct FileSearch::State
         wake.notify_one();
     }
 
+    void LoadOwnHistory()
+    {
+        if (affinityFile.empty()) return;
+        std::unique_ptr<FILE, decltype(&fclose)> file(_wfopen(affinityFile.c_str(), L"rb"), fclose);
+        if (!file) return;
+        char line[2048]{};
+        while (fgets(line, sizeof(line), file.get()))
+        {
+            uint64_t ts = 0;
+            uint32_t count = 0;
+            const char* tab1 = strchr(line, '\t');
+            if (!tab1) continue;
+            const char* tab2 = strchr(tab1 + 1, '\t');
+            if (!tab2) continue;
+            ts = _strtoui64(line, nullptr, 10);
+            count = static_cast<uint32_t>(strtoul(tab1 + 1, nullptr, 10));
+            std::string pathUtf8(tab2 + 1);
+            while (!pathUtf8.empty() && (pathUtf8.back() == '\r' || pathUtf8.back() == '\n'))
+                pathUtf8.pop_back();
+            if (ts == 0 || pathUtf8.empty()) continue;
+            std::wstring path = NormalizeAffinityPath(Utf8ToWide(pathUtf8));
+            if (path.empty()) continue;
+            auto& e = ownHistory[path];
+            if (ts > e.lastUsed) e.lastUsed = ts;
+            if (count > e.count) e.count = count;
+        }
+    }
+
+    void SaveOwnHistoryLocked()
+    {
+        if (affinityFile.empty()) return;
+        struct Row { std::wstring path; uint64_t ts; uint32_t count; };
+        std::vector<Row> rows;
+        rows.reserve(ownHistory.size());
+        for (const auto& [path, e] : ownHistory)
+            rows.push_back({path, e.lastUsed, e.count});
+        std::sort(rows.begin(), rows.end(),
+                  [](const Row& a, const Row& b) { return a.ts > b.ts; });
+        if (rows.size() > 300) rows.resize(300);
+
+        const std::wstring temp = affinityFile + L".tmp";
+        std::unique_ptr<FILE, decltype(&fclose)> file(_wfopen(temp.c_str(), L"wb"), fclose);
+        if (!file) return;
+        for (const auto& r : rows)
+        {
+            const std::string line = std::to_string(r.ts) + "\t"
+                + std::to_string(r.count) + "\t" + WideToUtf8(r.path) + "\n";
+            fwrite(line.data(), 1, line.size(), file.get());
+        }
+        file.reset();
+        MoveFileExW(temp.c_str(), affinityFile.c_str(), MOVEFILE_REPLACE_EXISTING);
+    }
+
+    void RefreshAffinityIfNeeded(bool forceRecent)
+    {
+        const ULONGLONG nowTick = GetTickCount64();
+        const bool refreshRecent = forceRecent
+            || lastRecentRefresh == 0
+            || (nowTick - lastRecentRefresh) >= 60000;
+        std::vector<std::pair<std::wstring, uint64_t>> recent;
+        if (refreshRecent)
+        {
+            recent = LoadWindowsRecentItems();
+        }
+
+        std::lock_guard guard(affinityMutex);
+        if (refreshRecent)
+        {
+            recentSnapshot = std::move(recent);
+            lastRecentRefresh = nowTick;
+            affinityDirty = true;
+        }
+        if (ownHistoryDirty)
+        {
+            SaveOwnHistoryLocked();
+            ownHistoryDirty = false;
+        }
+        if (affinityDirty)
+        {
+            AffinityData rebuilt;
+            rebuilt.userRoots = userRoots;
+            for (const auto& [path, ts] : recentSnapshot)
+                rebuilt.Register(path, ts, 0);
+            for (const auto& [path, entry] : ownHistory)
+                rebuilt.Register(path, entry.lastUsed, entry.count);
+            affinity = std::move(rebuilt);
+            affinityDirty = false;
+        }
+    }
+
     void RunSearch()
     {
+        const HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        {
+            const auto local = KnownFolder(FOLDERID_LocalAppData);
+            std::vector<std::wstring> roots;
+            for (const auto& fid : {FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads})
+            {
+                auto folder = KnownFolder(fid);
+                if (!folder.empty())
+                {
+                    folder = NormalizeAffinityPath(folder);
+                    if (folder.back() != L'\\') folder += L'\\';
+                    roots.push_back(std::move(folder));
+                }
+            }
+            std::lock_guard guard(affinityMutex);
+            if (!local.empty() && EnsureDirectoryExists(local + L"\\LightDock"))
+                affinityFile = local + L"\\LightDock\\search-affinity.tsv";
+            userRoots = std::move(roots);
+            LoadOwnHistory();
+            affinityDirty = true;
+        }
+        RefreshAffinityIfNeeded(true);
+
         std::unique_lock lock(mutex);
         for (;;)
         {
             wake.wait(lock, [&] { return pending || Stopped(); });
-            if (Stopped()) return;
+            if (Stopped()) break;
             pending = false;
             if (query.empty()) continue;
             const uint64_t id = generation;
             const auto text = query;
             const auto types = enabled;
             lock.unlock();
+            RefreshAffinityIfNeeded(false);
+            AffinityData localAffinity;
+            {
+                std::lock_guard guard(affinityMutex);
+                localAffinity = affinity;
+            }
             std::vector<Hit> found;
             const bool incomplete = building;
             {
                 std::shared_lock read(indexMutex);
-                found = Search(index, text, generation, id, types);
+                found = Search(index, localAffinity, text, generation, id, types);
             }
             lock.lock();
             if (id != generation || !notify) continue;
@@ -303,6 +690,7 @@ struct FileSearch::State
             partial = incomplete;
             PostMessageW(notify, kReady, 0, 0);
         }
+        if (SUCCEEDED(comHr)) CoUninitialize();
     }
 
     // Local, disposable cache. A version/volume mismatch or incomplete write
@@ -660,6 +1048,22 @@ bool FileSearch::Take(std::vector<Hit>& results, bool& indexing)
     results = std::move(state_->hits);
     indexing = state_->partial;
     return true;
+}
+
+void FileSearch::RecordOpen(const std::wstring& path)
+{
+    if (!state_ || path.empty()) return;
+    const std::wstring norm = NormalizeAffinityPath(path);
+    if (norm.empty()) return;
+    const uint64_t now = NowFileTime();
+    {
+        std::lock_guard guard(state_->affinityMutex);
+        auto& e = state_->ownHistory[norm];
+        e.lastUsed = now;
+        ++e.count;
+        state_->affinity.Register(norm, e.lastUsed, e.count);
+        state_->ownHistoryDirty = true;
+    }
 }
 
 } // namespace ld

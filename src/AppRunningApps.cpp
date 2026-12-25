@@ -907,7 +907,9 @@ DockItem* App::FindItemForWindow(HWND hwnd) const
 
     auto eligible = [](const DockItem& item)
     {
-        return !IsBuiltInDockKind(item.kind)
+        return (!IsBuiltInDockKind(item.kind)
+                || item.kind == DockItemKind::FileExplorer
+                || item.kind == DockItemKind::SystemSettings)
             && item.kind != DockItemKind::Collection;
     };
 
@@ -1119,12 +1121,6 @@ void App::OnWindowActivated(HWND hwnd)
     if (!hwnd)
     {
         return;
-    }
-
-    if (config_.settings.genieMinimize && !exitRequested_
-        && hwnd != window_.Handle())
-    {
-        GenieEffect::CaptureWindow(hwnd);
     }
 
     if (DockItem* item = FindItemForWindow(hwnd))

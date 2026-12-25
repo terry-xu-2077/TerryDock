@@ -797,6 +797,7 @@ void App::LoadSettingsModel(const DockSettings& s)
     m.liquidGlassRim = s.liquidGlassRim;
     m.showOverFullscreen = s.showOverFullscreen;
     m.genieMinimize = s.genieMinimize;
+    m.searchHotkey = s.searchHotkey;
     m.blockBottomTaskbar = s.blockBottomTaskbar;
     m.trayCornerHotzone = s.trayCornerHotzone;
     m.launchAtStartup = s.launchAtStartup;
@@ -893,6 +894,8 @@ void App::PreviewSettings()
     s.liquidGlassRim = m.liquidGlassRim;
     s.showOverFullscreen = m.showOverFullscreen;
     s.genieMinimize = m.genieMinimize;
+    s.searchHotkey = m.searchHotkey;
+    ApplySearchHotkeySetting();
     if (s.genieMinimize)
     {
         GenieEffect::SetSystemMinimizeAnimation(false);
@@ -1253,6 +1256,163 @@ bool App::ShowSettings(int initialPage)
                    UiText(L"全屏播放或游戏时，鼠标在屏幕边缘短暂停留可临时呼出 Dock"));
     form.AddSwitch(UiText(L"窗口最小化神奇效果"), &m.genieMinimize,
                    UiText(L"最小化窗口时播放吸入对应 Dock 图标的 Genie 动画"));
+    auto& hotkeyCtrl = form.AddAction(
+        UiText(L"搜索快捷键"), UiText(L"修改…"),
+        [this]()
+        {
+            // Capture a global shortcut combo using a tiny keyboard hook.
+            std::wstring captured = settings_.searchHotkey;
+            bool done = false;
+            bool saved = false;
+
+            struct CaptureState
+            {
+                std::wstring* out = nullptr;
+                bool* done = nullptr;
+                bool* saved = nullptr;
+                ui::Form* form = nullptr;
+                HWND hwnd = nullptr;
+            };
+            static CaptureState sCap;
+            sCap = {&captured, &done, &saved, nullptr, nullptr};
+
+            auto vkName = [](DWORD vk) -> std::wstring
+            {
+                if (vk == VK_SPACE) return L"Space";
+                if (vk == VK_TAB) return L"Tab";
+                if (vk == VK_RETURN) return L"Enter";
+                if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9'))
+                {
+                    return std::wstring(1, static_cast<wchar_t>(vk));
+                }
+                if (vk >= VK_F1 && vk <= VK_F12)
+                {
+                    return L"F" + std::to_wstring(vk - VK_F1 + 1);
+                }
+                return {};
+            };
+
+            static auto capProc = +[](int code, WPARAM wParam, LPARAM lParam) -> LRESULT
+            {
+                if (code == HC_ACTION && lParam && sCap.out && sCap.done
+                    && !*sCap.done && (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN))
+                {
+                    const auto* kb = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
+                    if (kb->vkCode == VK_ESCAPE)
+                    {
+                        *sCap.done = true;
+                        return 1;
+                    }
+                    if (kb->vkCode == VK_LWIN || kb->vkCode == VK_RWIN
+                        || kb->vkCode == VK_CONTROL || kb->vkCode == VK_LCONTROL || kb->vkCode == VK_RCONTROL
+                        || kb->vkCode == VK_MENU || kb->vkCode == VK_LMENU || kb->vkCode == VK_RMENU
+                        || kb->vkCode == VK_SHIFT || kb->vkCode == VK_LSHIFT || kb->vkCode == VK_RSHIFT)
+                    {
+                        return 1;
+                    }
+                    const bool winDown = (GetAsyncKeyState(VK_LWIN) & 0x8000) != 0
+                        || (GetAsyncKeyState(VK_RWIN) & 0x8000) != 0;
+                    const bool ctrlDown = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+                    const bool altDown = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+                    const bool shiftDown = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+                    if (!winDown && !ctrlDown && !altDown && !shiftDown)
+                    {
+                        return 1;
+                    }
+                    std::wstring keyName;
+                    const DWORD vk = kb->vkCode;
+                    if (vk == VK_SPACE) keyName = L"Space";
+                    else if (vk == VK_TAB) keyName = L"Tab";
+                    else if (vk == VK_RETURN) keyName = L"Enter";
+                    else if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9'))
+                        keyName = std::wstring(1, static_cast<wchar_t>(vk));
+                    else if (vk >= VK_F1 && vk <= VK_F12)
+                        keyName = L"F" + std::to_wstring(vk - VK_F1 + 1);
+                    if (!keyName.empty())
+                    {
+                        std::wstring combo;
+                        if (winDown) combo += L"Win+";
+                        if (ctrlDown) combo += L"Ctrl+";
+                        if (altDown) combo += L"Alt+";
+                        if (shiftDown) combo += L"Shift+";
+                        combo += keyName;
+                        *sCap.out = combo;
+                        *sCap.saved = true;
+                        *sCap.done = true;
+                        if (winDown)
+                        {
+                            keybd_event(0xE8, 0, 0, 0);
+                            keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
+                        }
+                        return 1;
+                    }
+                }
+                return CallNextHookEx(nullptr, code, wParam, lParam);
+            };
+            (void)vkName;
+
+            ui::Form capForm;
+            capForm.AddPage(UiText(L"设置搜索快捷键"));
+            capForm.AddSection();
+            capForm.AddParagraph(UiText(L"请按下新的组合键（如 Win+Space、Alt+Space、Ctrl+K）"));
+            capForm.AddButton(1, UiText(L"取消"));
+            capForm.onClose = [&]() { done = true; };
+            capForm.onButton = [&](int) { done = true; };
+
+            ui::Form::Options opts;
+            opts.owner = settings_.form ? settings_.form->Handle() : window_.Handle();
+            opts.instance = instance_;
+            opts.title = UiText(L"设置搜索快捷键");
+            opts.width = 400.0f;
+            opts.height = 175.0f;
+            opts.icon = AppIconHandle();
+            opts.center = CurrentWorkArea();
+
+            // Temporarily pause the active hotkey hook during capture.
+            config_.settings.searchHotkey.clear();
+            ApplySearchHotkeySetting();
+
+            if (capForm.Create(opts))
+            {
+                sCap.form = &capForm;
+                sCap.hwnd = capForm.Handle();
+                HHOOK hook = SetWindowsHookExW(
+                    WH_KEYBOARD_LL, capProc, GetModuleHandleW(nullptr), 0);
+                RunModal(capForm.Handle(), done);
+                if (hook) UnhookWindowsHookEx(hook);
+                capForm.Destroy();
+            }
+
+            if (saved)
+            {
+                settings_.searchHotkey = captured;
+            }
+            config_.settings.searchHotkey = settings_.searchHotkey;
+            ApplySearchHotkeySetting();
+            if (settings_.form)
+            {
+                settings_.form->Refresh();
+            }
+        });
+    hotkeyCtrl.secondaryButtonText = UiText(L"清除");
+    hotkeyCtrl.onSecondaryButton = [this]()
+    {
+        settings_.searchHotkey.clear();
+        config_.settings.searchHotkey.clear();
+        ApplySearchHotkeySetting();
+        if (settings_.form)
+        {
+            settings_.form->Refresh();
+        }
+    };
+    hotkeyCtrl.dynamicLabel = [this]() -> std::wstring
+    {
+        const std::wstring base = UiText(L"搜索快捷键");
+        const std::wstring val = settings_.searchHotkey.empty()
+            ? std::wstring(UiText(L"未设置"))
+            : settings_.searchHotkey;
+        return base + L"  (" + val + L")";
+    };
     form.AddSwitch(UiText(L"隐藏系统任务栏"), &m.blockBottomTaskbar,
                    UiText(L"隐藏当前屏幕底部的 Windows 任务栏，退出后自动恢复"));
     form.AddSwitch(UiText(L"右下角呼出托盘"), &m.trayCornerHotzone,

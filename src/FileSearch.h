@@ -23,6 +23,7 @@ public:
     void Stop();
     void Request(HWND notify, const std::wstring& query, FileTypes types = kAllTypes);
     bool Take(std::vector<Hit>& results, bool& indexing);
+    void RecordOpen(const std::wstring& path);
 
 private:
     struct State;
