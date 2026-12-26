@@ -161,6 +161,9 @@ endif()
 # ---------------------------------------------------------------------------
 target_link_libraries(LightDock PRIVATE
     d2d1
+    d3d11
+    dxgi
+    dcomp
     dwrite
     dwmapi
     windowscodecs
