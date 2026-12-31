@@ -749,6 +749,7 @@ private:
     bool modal_ = false;
 
     /// Eased pointer influence actually applied this frame (0..1).
+    Spring hoverPresenceSpring_;
     float hoverPresence_ = 0.0f;
 
     /// Cursor X that shapes the row (magnification centre and row drift).
@@ -783,6 +784,7 @@ private:
 
     std::chrono::steady_clock::time_point lastFrame_;
     std::chrono::steady_clock::time_point lastPoll_;
+    std::chrono::steady_clock::time_point lastHoverWatchCheck_{};
     ToastSeenStore toastSeen_;
     std::vector<ToastRecord> activeToasts_;
     std::future<std::vector<ToastRecord>> toastQuery_;

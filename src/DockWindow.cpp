@@ -1001,7 +1001,13 @@ LRESULT DockWindow::HandleSensorMessage(HWND sensor, UINT message,
                 hitGateTrackingLeave_ = false;
             }
             SetClickThrough(false);
-            ArmMouseLeaveTracking();
+            // Only arm TrackMouseEvent on hwnd_ if win32k already maps the
+            // cursor to hwnd_; otherwise TrackMouseEvent fires an immediate
+            // spurious WM_MOUSELEAVE while the cursor is still over the dock.
+            if (WindowFromPoint(pt) == hwnd_)
+            {
+                ArmMouseLeaveTracking();
+            }
 
             if (host_)
             {

@@ -11,8 +11,41 @@ namespace ld
 namespace
 {
 
-/// Rapid tracking without ringing when the pointer stops or reverses.
-const SpringParams kScaleSpring{9.0f, 1.0f, 0.0002f, 0.01f};
+/// Smooth critically-damped enter/exit envelope for hover presence so entering
+/// and leaving the dock feels cushioned without a long viscous tail.
+const SpringParams kHoverEnterSpring{10.5f, 1.0f, 0.001f, 0.02f};
+const SpringParams kHoverExitSpring{8.5f, 1.0f, 0.001f, 0.02f};
+
+/// Crisp first-order exponential tracking for horizontal cursor sweeps across
+/// icons (zero second-order inertia lag once hovered).
+constexpr double kScaleTrackTauSeconds = 0.020;
+constexpr float kScaleSnapEpsilon = 0.0005f;
+constexpr double kPanelTrackTauSeconds = 0.020;
+constexpr float kPanelSnapEpsilon = 0.15f;
+
+bool StepExponential(float& value, float target, double dt, double tau,
+                     float epsilon)
+{
+    const float diff = target - value;
+    if (std::fabs(diff) <= epsilon)
+    {
+        value = target;
+        return false;
+    }
+    if (dt <= 0.0 || tau <= 0.0)
+    {
+        return true;
+    }
+    const float alpha = 1.0f - static_cast<float>(std::exp(-dt / tau));
+    value += diff * alpha;
+    if (std::fabs(target - value) <= epsilon)
+    {
+        value = target;
+        return false;
+    }
+    return true;
+}
+
 const SpringParams kDropFeedback{5.4f, 1.0f, 0.002f, 0.06f};
 
 /// Launch bounce: slow, springy, clearly visible.
@@ -51,14 +84,8 @@ float AttentionBounceHeight(double elapsed)
     return 2.4f * 4.0f * u * (1.0f - u);
 }
 
-/// The wider panel travels farther than a single icon.
-const SpringParams kPanelSpring{4.4f, 1.0f, 0.03f, 0.75f};
 const SpringParams kFullscreenSlideSpring{5.2f, 0.92f, 0.001f, 0.03f};
 constexpr float kTooltipScaleBaseline = 0.8f;
-
-// The springs smooth the release too. Keep the input tail short.
-constexpr double kReleaseSeconds = 0.023;
-constexpr float kReleaseCutoff = 0.001f;
 
 /// Process polling period.
 constexpr double kPollIntervalSeconds = 1.0;
@@ -372,8 +399,17 @@ int App::Run(HINSTANCE instance)
             UpdateShellPopupPlacement();
         }
 
+        const bool activeHoverWatch = !modal_ && !collectionMenuOpen_
+            && !externalDragActive_ && draggingIndex_ < 0 && pressedIndex_ < 0
+            && diagMouseX_ < 0.0f
+            && (mouseActive_ || !window_.IsClickThrough() || windowMenuVisible_);
+        const bool hoverWatchDue = activeHoverWatch
+            && (lastHoverWatchCheck_.time_since_epoch().count() == 0
+                || (now - lastHoverWatchCheck_) >= std::chrono::milliseconds(40));
+
         const bool pointerDeadlineFired =
-            (autoHideHidePending_ && now >= hideDeadline_)
+            hoverWatchDue
+            || (autoHideHidePending_ && now >= hideDeadline_)
             || (fullscreenActive_ && fullscreenVisibility_.target > 0.0f
                 && !config_.settings.showOverFullscreen && now >= hideDeadline_)
             || (fullscreenEdgeDwellActive_
@@ -393,6 +429,7 @@ int App::Run(HINSTANCE instance)
                 attentionPeekUntil_ = {};
             }
             CheckPointer();
+            lastHoverWatchCheck_ = now;
         }
 
         if (HasBuiltInDockItem(DockItemKind::ClockWidget))
@@ -405,6 +442,13 @@ int App::Run(HINSTANCE instance)
         // changes and advance the frame clock only when the frame is due.
         if ((animating_ || needsRender_) && now >= nextFrame)
         {
+            // Verify live cursor bounds before integrating a hover frame so a
+            // fast swipe across hitGate_ never latches a stale magnified state.
+            if (activeHoverWatch && !pointerDeadlineFired)
+            {
+                CheckPointer();
+                lastHoverWatchCheck_ = now;
+            }
             // The first frame after idle belongs to the new animation.
             // Time spent asleep must not skip its fade, bounce or slide.
             const double maxStep = animating_ ? 0.05
@@ -465,6 +509,15 @@ std::chrono::steady_clock::time_point App::ComputeNextWakeDeadline(
     if (trayPeekActive_)
     {
         consider(now + milliseconds(80));
+    }
+    if (!modal_ && !collectionMenuOpen_
+        && !externalDragActive_ && draggingIndex_ < 0 && pressedIndex_ < 0
+        && diagMouseX_ < 0.0f
+        && (mouseActive_ || !window_.IsClickThrough() || windowMenuVisible_))
+    {
+        consider(lastHoverWatchCheck_.time_since_epoch().count() == 0
+                     ? now + milliseconds(40)
+                     : lastHoverWatchCheck_ + milliseconds(40));
     }
     if (initialAppBarRecoveryPending_)
     {
@@ -4447,25 +4500,18 @@ void App::Tick(double dt)
                                   0.0f, 1.0f);
     dragLift_ += (wantedLift - dragLift_) * liftStep;
 
-    if (wanted >= hoverPresence_)
-    {
-        hoverPresence_ = wanted;
-    }
-    else
-    {
-        hoverPresence_ = wanted
-            + (hoverPresence_ - wanted)
-              * static_cast<float>(std::exp(-hoverDt / kReleaseSeconds));
-
-        if (hoverPresence_ - wanted < kReleaseCutoff)
-        {
-            hoverPresence_ = wanted;
-        }
-    }
+    // Smooth the enter/exit envelope with a fast critically-damped spring so
+    // entering and leaving feels cushioned, while horizontal icon sweeps track
+    // the cursor crisply via first-order smoothing without inertia lag.
+    hoverPresenceSpring_.target = wanted;
+    const SpringParams& presenceParams =
+        wanted >= hoverPresenceSpring_.value ? kHoverEnterSpring : kHoverExitSpring;
+    hoverPresenceSpring_.Update(hoverDt, presenceParams);
+    hoverPresence_ = ClampF(hoverPresenceSpring_.value, 0.0f, 1.0f);
 
     // Follow the cursor while it still drives the dock; hold the last
-    // influential position through the release so the geometry has a stable
-    // shape to fade out from.
+    // influential position through the exit so the magnified wave shrinks
+    // smoothly in place.
     if (wanted > 0.0f)
     {
         anchorX_ = mouseX_;
@@ -4475,9 +4521,7 @@ void App::Tick(double dt)
         ? (std::max)(0.0f, panelWidth_.value - geometry_.basePanelWidth) : 0.0f;
     UpdateScaleTargets(pointers_, anchorX_, hoverPresence_, metrics_, expansion);
 
-    // Only the release tail keeps the loop alive; a settled hover stays
-    // idle so a resting dock costs nothing.
-    bool moving = hoverPresence_ != wanted
+    bool moving = !hoverPresenceSpring_.Settled(presenceParams)
         || std::fabs(dragLift_ - wantedLift) > 0.001f;
 
     const float bounceDir = metrics_.anchorIconsAtTop ? 1.0f : -1.0f;
@@ -4491,13 +4535,16 @@ void App::Tick(double dt)
         }
         else
         {
-            item->scaleSpring.Update(hoverDt, kScaleSpring);
-            item->scale = ClampF(item->scaleSpring.value,
-                                 0.5f, metrics_.magnification + 0.1f);
-            if (!item->scaleSpring.Settled(kScaleSpring))
+            item->scaleSpring.velocity = 0.0f;
+            if (StepExponential(item->scaleSpring.value,
+                                item->scaleSpring.target,
+                                hoverDt, kScaleTrackTauSeconds,
+                                kScaleSnapEpsilon))
             {
                 moving = true;
             }
+            item->scale = ClampF(item->scaleSpring.value,
+                                 0.5f, metrics_.magnification + 0.1f);
         }
 
         if (item->launching)
@@ -4584,20 +4631,14 @@ void App::Tick(double dt)
 
     if (config_.settings.panelMode == PanelMode::Fixed)
     {
-        // Expand once on entry, collapse on exit: the width is not a function
-        // of the current scales, so the icons always stay inside the panel.
-        // Driven by the same eased presence value as the icons, so leaving
-        // the dock never pops.
-        // Fixed-panel expansion stays independent of the magnification
-        // setting. The extra width is based only on unscaled icon dimensions.
+        // Expand once on entry, collapse on exit in lockstep with the icons.
         const float fixedStretch = (std::max)(
             0.0f, geometry_.maxPanelWidth - geometry_.basePanelWidth);
         panelWidth_.target = geometry_.basePanelWidth
             + fixedStretch * hoverPresence_;
-
-        panelWidth_.Update(hoverDt, kPanelSpring);
-
-        if (!panelWidth_.Settled(kPanelSpring))
+        panelWidth_.velocity = 0.0f;
+        if (StepExponential(panelWidth_.value, panelWidth_.target,
+                            hoverDt, kPanelTrackTauSeconds, kPanelSnapEpsilon))
         {
             moving = true;
         }
@@ -6216,6 +6257,15 @@ void App::CheckPointer()
                 mouseY_ = y;
             }
             WakeAnimation();
+        }
+        else if (!overWindowMenu && draggingIndex_ < 0 && !externalDragActive_)
+        {
+            if (std::fabs(mouseX_ - x) > 0.25f || std::fabs(mouseY_ - y) > 0.25f)
+            {
+                mouseX_ = x;
+                mouseY_ = y;
+                WakeAnimation();
+            }
         }
     }
     else if (mouseActive_ && !collectionMenuOpen_)
@@ -8357,7 +8407,11 @@ int App::RunBenchmarkSuite(HINSTANCE instance, const std::wstring& reportPath)
             }
             else
             {
-                item->scaleSpring.Update(kHoverDt, kScaleSpring);
+                item->scaleSpring.velocity = 0.0f;
+                StepExponential(item->scaleSpring.value,
+                                item->scaleSpring.target,
+                                kHoverDt, kScaleTrackTauSeconds,
+                                kScaleSnapEpsilon);
                 item->scale = ClampF(item->scaleSpring.value,
                                      0.5f, metrics_.magnification + 0.1f);
             }
