@@ -121,6 +121,73 @@ bool DeleteFileIfExists(const std::wstring& path)
     return DeleteFileW(path.c_str()) != FALSE;
 }
 
+bool WriteFileAtomically(const std::wstring& path, std::string_view content)
+{
+    if (path.empty())
+    {
+        return false;
+    }
+
+    const std::wstring parent = GetParentDirectory(path);
+    if (!parent.empty())
+    {
+        EnsureDirectoryExists(parent);
+    }
+
+    const std::wstring tmpPath = path + L".tmp";
+    HANDLE file = CreateFileW(
+        tmpPath.c_str(), GENERIC_WRITE, 0, nullptr,
+        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE)
+    {
+        return false;
+    }
+
+    size_t offset = 0;
+    bool ok = true;
+    while (offset < content.size())
+    {
+        const DWORD chunk = static_cast<DWORD>(
+            (std::min)(content.size() - offset, static_cast<size_t>(1u << 20)));
+        DWORD written = 0;
+        if (!WriteFile(file, content.data() + offset, chunk, &written, nullptr)
+            || written != chunk)
+        {
+            ok = false;
+            break;
+        }
+        offset += written;
+    }
+
+    if (ok)
+    {
+        FlushFileBuffers(file);
+    }
+    CloseHandle(file);
+
+    if (!ok)
+    {
+        DeleteFileW(tmpPath.c_str());
+        return false;
+    }
+
+    if (MoveFileExW(tmpPath.c_str(), path.c_str(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+    {
+        return true;
+    }
+
+    // Fallback if destination is transiently held by an indexer/scanner.
+    Sleep(10);
+    if (MoveFileExW(tmpPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING))
+    {
+        return true;
+    }
+
+    DeleteFileW(tmpPath.c_str());
+    return false;
+}
+
 std::wstring GetFileExtension(const std::wstring& path)
 {
     const size_t slash = path.find_last_of(L"\\/");
@@ -277,52 +344,50 @@ bool EqualsIgnoreCase(std::wstring_view a, std::wstring_view b)
 bool ParseHexColor(std::wstring_view text,
                    float& r, float& g, float& b, float& a)
 {
-    std::wstring value(text);
-
-    if (!value.empty() && value[0] == L'#')
+    if (!text.empty() && text.front() == L'#')
     {
-        value.erase(0, 1);
+        text.remove_prefix(1);
     }
 
-    if (value.size() != 3 && value.size() != 6 && value.size() != 8)
+    if (text.size() != 3 && text.size() != 6 && text.size() != 8)
     {
         return false;
     }
 
-    for (wchar_t c : value)
+    auto nibble = [](wchar_t c) -> int
     {
-        if (!iswxdigit(c))
+        if (c >= L'0' && c <= L'9') { return c - L'0'; }
+        if (c >= L'a' && c <= L'f') { return c - L'a' + 10; }
+        if (c >= L'A' && c <= L'F') { return c - L'A' + 10; }
+        return -1;
+    };
+
+    int digits[8]{};
+    for (size_t i = 0; i < text.size(); ++i)
+    {
+        const int v = nibble(text[i]);
+        if (v < 0)
         {
             return false;
         }
+        digits[i] = v;
     }
 
-    auto channel = [](wchar_t hi, wchar_t lo) -> float
+    if (text.size() == 3)
     {
-        auto nibble = [](wchar_t c) -> int
-        {
-            if (c >= L'0' && c <= L'9') { return c - L'0'; }
-            if (c >= L'a' && c <= L'f') { return c - L'a' + 10; }
-            if (c >= L'A' && c <= L'F') { return c - L'A' + 10; }
-            return 0;
-        };
-
-        return static_cast<float>(nibble(hi) * 16 + nibble(lo)) / 255.0f;
-    };
-
-    if (value.size() == 3)
-    {
-        r = channel(value[0], value[0]);
-        g = channel(value[1], value[1]);
-        b = channel(value[2], value[2]);
+        r = static_cast<float>(digits[0] * 17) / 255.0f;
+        g = static_cast<float>(digits[1] * 17) / 255.0f;
+        b = static_cast<float>(digits[2] * 17) / 255.0f;
         a = 1.0f;
         return true;
     }
 
-    r = channel(value[0], value[1]);
-    g = channel(value[2], value[3]);
-    b = channel(value[4], value[5]);
-    a = (value.size() == 8) ? channel(value[6], value[7]) : 1.0f;
+    r = static_cast<float>(digits[0] * 16 + digits[1]) / 255.0f;
+    g = static_cast<float>(digits[2] * 16 + digits[3]) / 255.0f;
+    b = static_cast<float>(digits[4] * 16 + digits[5]) / 255.0f;
+    a = (text.size() == 8)
+        ? static_cast<float>(digits[6] * 16 + digits[7]) / 255.0f
+        : 1.0f;
 
     return true;
 }

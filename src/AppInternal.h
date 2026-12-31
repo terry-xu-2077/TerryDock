@@ -37,6 +37,7 @@ enum class SystemDockGlyph
     Settings,
     TrashEmpty,
     TrashFull,
+    Ime,
 };
 
 template<class List>
@@ -61,27 +62,40 @@ void RotateItem(List& list, size_t from, size_t to)
 }
 
 template<class Result>
+struct ShellQueryWorkItem
+{
+    std::packaged_task<Result()> task;
+    HWND notifyHwnd = nullptr;
+};
+
+template<class Result>
 DWORD WINAPI ShellQueryWorker(LPVOID context)
 {
     // Tasks capture values only and can safely outlive App.
-    std::unique_ptr<std::packaged_task<Result()>> task(
-        static_cast<std::packaged_task<Result()>*>(context));
+    std::unique_ptr<ShellQueryWorkItem<Result>> item(
+        static_cast<ShellQueryWorkItem<Result>*>(context));
     const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    (*task)();
+    item->task();
     if (SUCCEEDED(com))
     {
         CoUninitialize();
+    }
+    if (item->notifyHwnd && IsWindow(item->notifyHwnd))
+    {
+        PostMessageW(item->notifyHwnd, DockWindow::kAsyncWorkReady, 0, 0);
     }
     return 0;
 }
 
 template<class Result, class Query>
-std::future<Result> QueueShellQuery(Query query)
+std::future<Result> QueueShellQuery(Query query, HWND notifyHwnd = nullptr)
 {
-    auto task = std::make_unique<std::packaged_task<Result()>>(std::move(query));
-    auto result = task->get_future();
-    auto* work = task.release();
-    if (!QueueUserWorkItem(ShellQueryWorker<Result>, work, WT_EXECUTELONGFUNCTION))
+    auto item = std::make_unique<ShellQueryWorkItem<Result>>();
+    item->task = std::packaged_task<Result()>(std::move(query));
+    item->notifyHwnd = notifyHwnd;
+    auto result = item->task.get_future();
+    auto* work = item.release();
+    if (!QueueUserWorkItem(ShellQueryWorker<Result>, work, WT_EXECUTEDEFAULT))
     {
         delete work;
         return {};
@@ -119,6 +133,11 @@ ComPtr<IWICBitmap> CreateSystemDockGlyph(
     IWICImagingFactory* wic,
     SystemDockGlyph glyph,
     COLORREF tint = RGB(0x6A, 0x6A, 0x6A));
+
+ComPtr<IWICBitmap> CreateImeDockGlyph(
+    IWICImagingFactory* wic,
+    const std::wstring& label,
+    bool activeAccent);
 
 void SendWinKeyCombo(WORD vk);
 std::wstring SystemToolPath(const wchar_t* name);

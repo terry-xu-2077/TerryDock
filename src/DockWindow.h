@@ -31,13 +31,23 @@ public:
         virtual bool IsExternalDragActive() const { return false; }
 
         virtual void OnMouseMove(float x, float y) = 0;
+        virtual void OnMouseLeave() {}
         virtual void OnMouseButton(int button, bool down, float x, float y) = 0;
         virtual void OnCaptureLost() {}
+        virtual void OnEdgeSensorMouse(bool inside) { (void)inside; }
+        virtual void OnCornerSensorMouse(bool inside) { (void)inside; }
+        virtual void OnImeModifierKey(bool profileSwitchHint) { (void)profileSwitchHint; }
+        virtual void OnInputLanguageChanged() {}
+        virtual void OnDirectoryWatchTriggered() {}
+        virtual void OnWatchedProcessExited() {}
         virtual void OnDpiChanged(int dpi) = 0;
         virtual void OnDisplayConfigurationChanged() = 0;
         virtual void OnAppBarChanged() = 0;
         virtual void OnWindowFlashed(HWND hwnd) = 0;
         virtual void OnWindowActivated(HWND hwnd) = 0;
+        virtual void OnShellWindowCreated(HWND hwnd) { (void)hwnd; }
+        virtual void OnShellWindowDestroyed(HWND hwnd) { (void)hwnd; }
+        virtual void OnShellWindowRedraw(HWND hwnd) { (void)hwnd; }
         virtual void OnCommand(UINT id) = 0;
         virtual void OnTrayNotify(LPARAM lParam) = 0;
         virtual void OnDropFiles(HDROP drop) = 0;
@@ -67,12 +77,25 @@ public:
     static int QueryMonitorDpi(HMONITOR monitor, HWND fallbackWindow);
 
     bool Create(HINSTANCE instance, Host* host);
+    void EnableLayeredFallback();
     void Destroy();
 
     HWND Handle() const { return hwnd_; }
+    bool IsClickThrough() const { return clickThrough_; }
+    POINT SourceOrigin() const { return hasClippedBounds_ ? sourceOrigin_ : POINT{0, 0}; }
 
     void SetClickThrough(bool clickThrough);
-    void SetBounds(int x, int y, int width, int height);
+    void ArmMouseLeaveTracking();
+    void SetImeRawInputMonitoring(bool enabled);
+    void UpdateInputSensors(bool enableHitGate,
+                            const RECT& hitGateRect,
+                            int hitGateCornerRadius,
+                            bool enableEdgeSensor,
+                            const RECT& edgeSensorRect,
+                            bool enableCornerSensor,
+                            const RECT& cornerSensorRect);
+    void SetBounds(int x, int y, int width, int height,
+                   const RECT* clipRect = nullptr);
 
     /// Reasserts the layered dock at the topmost z-order without activating it.
     /// Needed when the Windows auto-hidden taskbar raises itself after the
@@ -107,6 +130,9 @@ public:
     static constexpr UINT kTrayCallback = WM_APP + 7;
     static constexpr UINT kGenieMinimizeRequest = WM_APP + 10;
     static constexpr UINT kSearchHotkeyRequest = WM_APP + 11;
+    static constexpr UINT kAsyncWorkReady = WM_APP + 12;
+    static constexpr UINT kDirectoryChanged = WM_APP + 13;
+    static constexpr UINT kProcessExited = WM_APP + 14;
 
     bool AddTrayIcon(HICON icon, const wchar_t* tip);
     void RemoveTrayIcon();
@@ -127,12 +153,31 @@ public:
 private:
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
                                     WPARAM wParam, LPARAM lParam);
+    static LRESULT CALLBACK SensorWndProc(HWND hwnd, UINT message,
+                                          WPARAM wParam, LPARAM lParam);
 
     LRESULT HandleMessage(UINT message, WPARAM wParam, LPARAM lParam);
+    LRESULT HandleSensorMessage(HWND sensor, UINT message,
+                                WPARAM wParam, LPARAM lParam);
 
     HWND hwnd_ = nullptr;
     GlassLayer backdrop_;
     HWND hideIndicator_ = nullptr;
+    HWND hitGate_ = nullptr;
+    HWND edgeSensor_ = nullptr;
+    HWND cornerSensor_ = nullptr;
+    bool hitGateVisible_ = false;
+    bool edgeSensorVisible_ = false;
+    bool cornerSensorVisible_ = false;
+    bool hitGateTrackingLeave_ = false;
+    bool edgeSensorTrackingLeave_ = false;
+    bool cornerSensorTrackingLeave_ = false;
+    RECT hitGateRect_{};
+    int hitGateRadius_ = -1;
+    RECT edgeSensorRect_{};
+    RECT cornerSensorRect_{};
+    bool trackingMouseLeave_ = false;
+    bool imeRawInputRegistered_ = false;
     Host* host_ = nullptr;
     HICON trayIcon_ = nullptr;
     bool trayAdded_ = false;
@@ -144,6 +189,7 @@ private:
     ULONG trashRegistration_ = 0;
     UINT taskbarCreatedMessage_ = 0;
     bool shellHookRegistered_ = false;
+    bool directCompositionMode_ = true;
     bool clickThrough_ = false;
     int hideIndicatorWidth_ = 0;
     int hideIndicatorHeight_ = 0;
@@ -151,6 +197,10 @@ private:
     HBITMAP hideIndicatorBitmap_ = nullptr;
     HGDIOBJ hideIndicatorOldBitmap_ = nullptr;
     void* hideIndicatorPixels_ = nullptr;
+    RECT logicalBounds_{};
+    RECT visibleBounds_{};
+    POINT sourceOrigin_{0, 0};
+    bool hasClippedBounds_ = false;
     RECT appBarMonitor_{};
     RECT appBarBounds_{};
     int appBarHeight_ = 0;

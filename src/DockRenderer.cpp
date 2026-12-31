@@ -132,9 +132,18 @@ bool DockRenderer::Initialize()
     }
 
     if (FAILED(D2D1CreateFactory(
-            D2D1_FACTORY_TYPE_SINGLE_THREADED, IID_PPV_ARGS(d2d_.AddressOf()))))
+            D2D1_FACTORY_TYPE_SINGLE_THREADED, IID_PPV_ARGS(d2d1_.AddressOf()))))
     {
-        return false;
+        if (FAILED(D2D1CreateFactory(
+                D2D1_FACTORY_TYPE_SINGLE_THREADED, IID_PPV_ARGS(d2d_.AddressOf()))))
+        {
+            return false;
+        }
+    }
+    else
+    {
+        d2d_.Reset();
+        d2d1_->QueryInterface(IID_PPV_ARGS(d2d_.AddressOf()));
     }
 
     if (FAILED(DWriteCreateFactory(
@@ -157,13 +166,169 @@ bool DockRenderer::Initialize()
         0.0f);
     d2d_->CreateStrokeStyle(&roundStrokeProps, nullptr, 0, clockRoundStrokeStyle_.AddressOf());
 
+    const D2D1_STROKE_STYLE_PROPERTIES joinProps = D2D1::StrokeStyleProperties(
+        D2D1_CAP_STYLE_ROUND,
+        D2D1_CAP_STYLE_ROUND,
+        D2D1_CAP_STYLE_ROUND,
+        D2D1_LINE_JOIN_ROUND);
+    d2d_->CreateStrokeStyle(&joinProps, nullptr, 0, roundJoinStrokeStyle_.AddressOf());
+
+    // Create hardware D3D11 + D2D1.1 + DirectComposition device stack.
+    if (d2d1_)
+    {
+        static constexpr D3D_FEATURE_LEVEL kLevels[] = {
+            D3D_FEATURE_LEVEL_11_1,
+            D3D_FEATURE_LEVEL_11_0,
+            D3D_FEATURE_LEVEL_10_1,
+            D3D_FEATURE_LEVEL_10_0,
+        };
+        D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
+        HRESULT hr = D3D11CreateDevice(
+            nullptr,
+            D3D_DRIVER_TYPE_HARDWARE,
+            nullptr,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            kLevels,
+            ARRAYSIZE(kLevels),
+            D3D11_SDK_VERSION,
+            d3dDevice_.AddressOf(),
+            &level,
+            d3dContext_.AddressOf());
+        if (FAILED(hr))
+        {
+            hr = D3D11CreateDevice(
+                nullptr,
+                D3D_DRIVER_TYPE_WARP,
+                nullptr,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                kLevels,
+                ARRAYSIZE(kLevels),
+                D3D11_SDK_VERSION,
+                d3dDevice_.AddressOf(),
+                &level,
+                d3dContext_.AddressOf());
+        }
+        if (SUCCEEDED(hr) && d3dDevice_)
+        {
+            if (SUCCEEDED(d3dDevice_->QueryInterface(IID_PPV_ARGS(dxgiDevice_.AddressOf())))
+                && dxgiDevice_)
+            {
+                dxgiDevice_->SetMaximumFrameLatency(1);
+                ComPtr<IDXGIAdapter> adapter;
+                if (SUCCEEDED(dxgiDevice_->GetAdapter(adapter.AddressOf())) && adapter)
+                {
+                    adapter->GetParent(IID_PPV_ARGS(dxgiFactory_.AddressOf()));
+                }
+                if (SUCCEEDED(d2d1_->CreateDevice(dxgiDevice_.Get(), d2dDevice_.AddressOf()))
+                    && d2dDevice_)
+                {
+                    d2dDevice_->CreateDeviceContext(
+                        D2D1_DEVICE_CONTEXT_OPTIONS_NONE, dc_.AddressOf());
+                }
+                DCompositionCreateDevice(
+                    dxgiDevice_.Get(),
+                    __uuidof(IDCompositionDevice),
+                    reinterpret_cast<void**>(dcompDevice_.AddressOf()));
+            }
+        }
+    }
+
     screenDC_ = GetDC(nullptr);
     return d2d_ && wic_;
+}
+
+bool DockRenderer::BindWindow(HWND hwnd)
+{
+    boundHwnd_ = hwnd;
+    dcompActive_ = false;
+    if (!hwnd || !dcompDevice_ || !dc_ || !dxgiFactory_)
+    {
+        return false;
+    }
+
+    bubbleVisual_.Reset();
+    dockVisual_.Reset();
+    rootVisual_.Reset();
+    dcompTarget_.Reset();
+
+    if (FAILED(dcompDevice_->CreateTargetForHwnd(hwnd, TRUE, dcompTarget_.AddressOf()))
+        || !dcompTarget_
+        || FAILED(dcompDevice_->CreateVisual(rootVisual_.AddressOf()))
+        || !rootVisual_
+        || FAILED(dcompDevice_->CreateVisual(dockVisual_.AddressOf()))
+        || !dockVisual_
+        || FAILED(dcompDevice_->CreateVisual(bubbleVisual_.AddressOf()))
+        || !bubbleVisual_)
+    {
+        bubbleVisual_.Reset();
+        dockVisual_.Reset();
+        rootVisual_.Reset();
+        dcompTarget_.Reset();
+        return false;
+    }
+
+    if (FAILED(rootVisual_->AddVisual(dockVisual_.Get(), FALSE, nullptr))
+        || FAILED(dcompTarget_->SetRoot(rootVisual_.Get())))
+    {
+        bubbleVisual_.Reset();
+        dockVisual_.Reset();
+        rootVisual_.Reset();
+        dcompTarget_.Reset();
+        return false;
+    }
+
+    dc_->SetUnitMode(D2D1_UNIT_MODE_PIXELS);
+    dc_->SetDpi(96.0f, 96.0f);
+    dc_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    rt_.Reset();
+    dc_->QueryInterface(IID_PPV_ARGS(rt_.AddressOf()));
+    dcompActive_ = true;
+    bubbleVisibleInTree_ = false;
+    lastDockOffsetX_ = -1e9f;
+    lastDockOffsetY_ = -1e9f;
+    lastBubbleOffsetX_ = -1e9f;
+    lastBubbleOffsetY_ = -1e9f;
+    dcompNeedsCommit_ = true;
+    return true;
+}
+
+void DockRenderer::ReleaseDeviceResources()
+{
+    if (dc_)
+    {
+        dc_->SetTarget(nullptr);
+    }
+    bubbleTargetBitmap_.Reset();
+    bubbleSwapChain_.Reset();
+    bubbleSwapW_ = 0;
+    bubbleSwapH_ = 0;
+    bubbleVisibleInTree_ = false;
+    bubbleNeedsPresent_ = false;
+
+    dockTargetBitmap_.Reset();
+    dockSwapChain_.Reset();
+    dockStripW_ = 0;
+    dockStripH_ = 0;
+    dockNeedsPresent_ = false;
+
+    bubbleVisual_.Reset();
+    dockVisual_.Reset();
+    rootVisual_.Reset();
+    dcompTarget_.Reset();
+    dcompDevice_.Reset();
+    dc_.Reset();
+    d2dDevice_.Reset();
+    dxgiFactory_.Reset();
+    dxgiDevice_.Reset();
+    d3dContext_.Reset();
+    d3dDevice_.Reset();
+    dcompActive_ = false;
 }
 
 void DockRenderer::Shutdown()
 {
     ReleaseSurface();
+    ReleaseDeviceResources();
 
     if (screenDC_)
     {
@@ -171,34 +336,240 @@ void DockRenderer::Shutdown()
         screenDC_ = nullptr;
     }
 
+    tooltipTextLayout_.Reset();
+    tooltipTextFormat_.Reset();
+    badgeTextFormat_.Reset();
+    roundJoinStrokeStyle_.Reset();
     clockRoundStrokeStyle_.Reset();
     clockDigits_ = {};
     shadow_.Reset();
+    dcRt_.Reset();
     rt_.Reset();
     dwrite_.Reset();
+    d2d1_.Reset();
     d2d_.Reset();
     wic_.Reset();
 }
 
+void DockRenderer::SetActiveBarRect(const RECT& barPhysicalRect)
+{
+    if (barPhysicalRect.right <= barPhysicalRect.left
+        || barPhysicalRect.bottom <= barPhysicalRect.top)
+    {
+        hasActiveBarRect_ = false;
+        return;
+    }
+    activeBarRect_ = barPhysicalRect;
+    hasActiveBarRect_ = true;
+}
+
+bool DockRenderer::EnsureDockSwapChain(int stripW, int stripH)
+{
+    if (!dcompActive_ || !dc_ || !dxgiFactory_ || !dockVisual_ || stripW <= 0 || stripH <= 0)
+    {
+        return false;
+    }
+
+    stripW = (stripW + 15) & ~15;
+    stripH = (stripH + 7) & ~7;
+
+    if (dockSwapChain_ && dockTargetBitmap_
+        && stripW == dockStripW_ && stripH == dockStripH_)
+    {
+        return true;
+    }
+
+    dc_->SetTarget(nullptr);
+    dockTargetBitmap_.Reset();
+
+    if (!dockSwapChain_)
+    {
+        DXGI_SWAP_CHAIN_DESC1 desc{};
+        desc.Width = static_cast<UINT>(stripW);
+        desc.Height = static_cast<UINT>(stripH);
+        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        desc.Stereo = FALSE;
+        desc.SampleDesc.Count = 1;
+        desc.SampleDesc.Quality = 0;
+        desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        desc.BufferCount = 2;
+        desc.Scaling = DXGI_SCALING_STRETCH;
+        desc.SwapEffect = static_cast<DXGI_SWAP_EFFECT>(4); // DXGI_SWAP_EFFECT_FLIP_DISCARD
+        desc.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+        desc.Flags = 0;
+
+        if (FAILED(dxgiFactory_->CreateSwapChainForComposition(
+                dxgiDevice_.Get(), &desc, nullptr, dockSwapChain_.AddressOf()))
+            || !dockSwapChain_)
+        {
+            desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+            if (FAILED(dxgiFactory_->CreateSwapChainForComposition(
+                    dxgiDevice_.Get(), &desc, nullptr, dockSwapChain_.AddressOf()))
+                || !dockSwapChain_)
+            {
+                return false;
+            }
+        }
+        dockVisual_->SetContent(dockSwapChain_.Get());
+        dcompNeedsCommit_ = true;
+    }
+    else
+    {
+        if (FAILED(dockSwapChain_->ResizeBuffers(
+                2, static_cast<UINT>(stripW), static_cast<UINT>(stripH),
+                DXGI_FORMAT_B8G8R8A8_UNORM, 0)))
+        {
+            dockSwapChain_.Reset();
+            return false;
+        }
+    }
+
+    ComPtr<IDXGISurface> backBuffer;
+    if (FAILED(dockSwapChain_->GetBuffer(0, IID_PPV_ARGS(backBuffer.AddressOf())))
+        || !backBuffer)
+    {
+        return false;
+    }
+
+    const D2D1_BITMAP_PROPERTIES1 bp = D2D1::BitmapProperties1(
+        D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+        96.0f, 96.0f);
+    if (FAILED(dc_->CreateBitmapFromDxgiSurface(
+            backBuffer.Get(), &bp, dockTargetBitmap_.AddressOf()))
+        || !dockTargetBitmap_)
+    {
+        return false;
+    }
+
+    dockStripW_ = stripW;
+    dockStripH_ = stripH;
+    return true;
+}
+
+bool DockRenderer::EnsureBubbleSwapChain(int reqW, int reqH)
+{
+    if (!dcompActive_ || !dc_ || !dxgiFactory_ || !bubbleVisual_ || reqW <= 0 || reqH <= 0)
+    {
+        return false;
+    }
+
+    const int allocW = (std::max)(64, (reqW + 31) & ~31);
+    const int allocH = (std::max)(32, (reqH + 15) & ~15);
+
+    if (bubbleSwapChain_ && bubbleTargetBitmap_
+        && allocW <= bubbleSwapW_ && allocH <= bubbleSwapH_
+        && allocW >= bubbleSwapW_ / 2 && allocH >= bubbleSwapH_ / 2)
+    {
+        return true;
+    }
+
+    dc_->SetTarget(nullptr);
+    bubbleTargetBitmap_.Reset();
+
+    if (!bubbleSwapChain_)
+    {
+        DXGI_SWAP_CHAIN_DESC1 desc{};
+        desc.Width = static_cast<UINT>(allocW);
+        desc.Height = static_cast<UINT>(allocH);
+        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        desc.Stereo = FALSE;
+        desc.SampleDesc.Count = 1;
+        desc.SampleDesc.Quality = 0;
+        desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        desc.BufferCount = 2;
+        desc.Scaling = DXGI_SCALING_STRETCH;
+        desc.SwapEffect = static_cast<DXGI_SWAP_EFFECT>(4); // DXGI_SWAP_EFFECT_FLIP_DISCARD
+        desc.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+
+        if (FAILED(dxgiFactory_->CreateSwapChainForComposition(
+                dxgiDevice_.Get(), &desc, nullptr, bubbleSwapChain_.AddressOf()))
+            || !bubbleSwapChain_)
+        {
+            desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+            if (FAILED(dxgiFactory_->CreateSwapChainForComposition(
+                    dxgiDevice_.Get(), &desc, nullptr, bubbleSwapChain_.AddressOf()))
+                || !bubbleSwapChain_)
+            {
+                return false;
+            }
+        }
+        bubbleVisual_->SetContent(bubbleSwapChain_.Get());
+        dcompNeedsCommit_ = true;
+    }
+    else
+    {
+        if (FAILED(bubbleSwapChain_->ResizeBuffers(
+                2, static_cast<UINT>(allocW), static_cast<UINT>(allocH),
+                DXGI_FORMAT_B8G8R8A8_UNORM, 0)))
+        {
+            bubbleSwapChain_.Reset();
+            return false;
+        }
+    }
+
+    ComPtr<IDXGISurface> backBuffer;
+    if (FAILED(bubbleSwapChain_->GetBuffer(0, IID_PPV_ARGS(backBuffer.AddressOf())))
+        || !backBuffer)
+    {
+        return false;
+    }
+
+    const D2D1_BITMAP_PROPERTIES1 bp = D2D1::BitmapProperties1(
+        D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+        96.0f, 96.0f);
+    if (FAILED(dc_->CreateBitmapFromDxgiSurface(
+            backBuffer.Get(), &bp, bubbleTargetBitmap_.AddressOf()))
+        || !bubbleTargetBitmap_)
+    {
+        return false;
+    }
+
+    bubbleSwapW_ = allocW;
+    bubbleSwapH_ = allocH;
+    cachedBubbleText_.clear();
+    cachedBubbleIsTooltip_ = false;
+    return true;
+}
+
 void DockRenderer::ReleaseSurface()
 {
-    if (rt_)
+    if (dc_)
+    {
+        dc_->SetTarget(nullptr);
+    }
+    dockTargetBitmap_.Reset();
+    dockStripW_ = 0;
+    dockStripH_ = 0;
+    dockNeedsPresent_ = false;
+
+    dcRt_.Reset();
+    if (!dcompActive_)
     {
         rt_.Reset();
     }
 
     backgroundBrush_.Reset();
     panelGradient_.Reset();
+    liquidSheenBrush_.Reset();
+    liquidRimBrush_.Reset();
     edgeBrush_.Reset();
     rimBrush_.Reset();
     indicatorBrush_.Reset();
     badgeBrush_.Reset();
+    tooltipFillBrush_.Reset();
+    tooltipBorderBrush_.Reset();
+    tooltipInkBrush_.Reset();
+    previewFillBrush_.Reset();
+    previewBorderBrush_.Reset();
     clockFaceBrush_.Reset();
-    plateSolid_.Reset();
-    plateGradient_.Reset();
-    plateRadialGradient_.Reset();
-    plateReady_ = false;
+    plateBrushCache_ = {};
+    activePlateSlot_ = -1;
+    cachedDownloadGeo_ = {};
     shadow_.Reset();
+    cachedBubbleText_.clear();
+    cachedBubbleIsTooltip_ = false;
 
     if (memoryDC_)
     {
@@ -230,6 +601,30 @@ bool DockRenderer::Resize(int width, int height)
     if (width <= 0 || height <= 0 || !d2d_)
     {
         return false;
+    }
+
+    if (dcompActive_ && dc_)
+    {
+        const RECT bar = hasActiveBarRect_
+            ? activeBarRect_ : RECT{0, 0, width, height};
+        const int stripW = (std::max)(16, static_cast<int>(bar.right - bar.left));
+        const int stripH = (std::max)(16, static_cast<int>(bar.bottom - bar.top));
+        if (!EnsureDockSwapChain(stripW, stripH))
+        {
+            return false;
+        }
+        if (rt_.Get() != dc_.Get())
+        {
+            rt_.Reset();
+            dc_->QueryInterface(IID_PPV_ARGS(rt_.AddressOf()));
+        }
+        if (width != width_ || height != height_)
+        {
+            width_ = width;
+            height_ = height;
+            shadowDirty_ = true;
+        }
+        return true;
     }
 
     if (rt_ && width == width_ && height == height_)
@@ -291,19 +686,21 @@ bool DockRenderer::Resize(int width, int height)
         96.0f,
         96.0f);
 
-    if (FAILED(d2d_->CreateDCRenderTarget(&properties, rt_.AddressOf())))
+    if (FAILED(d2d_->CreateDCRenderTarget(&properties, dcRt_.AddressOf())) || !dcRt_)
     {
         ReleaseSurface();
         return false;
     }
 
     const RECT surface{0, 0, width, height};
-    if (FAILED(rt_->BindDC(memoryDC_, &surface)))
+    if (FAILED(dcRt_->BindDC(memoryDC_, &surface)))
     {
         ReleaseSurface();
         return false;
     }
 
+    rt_.Reset();
+    dcRt_->QueryInterface(IID_PPV_ARGS(rt_.AddressOf()));
     rt_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
     width_ = width;
@@ -330,10 +727,32 @@ bool DockRenderer::BeginDraw()
         return false;
     }
 
+    pendingTooltip_.active = false;
+    pendingPreview_.active = false;
+
+    if (dcompActive_ && dc_)
+    {
+        const RECT bar = hasActiveBarRect_
+            ? activeBarRect_ : RECT{0, 0, width_, height_};
+        const int stripW = (std::max)(16, static_cast<int>(bar.right - bar.left));
+        const int stripH = (std::max)(16, static_cast<int>(bar.bottom - bar.top));
+        if (!EnsureDockSwapChain(stripW, stripH) || !dockTargetBitmap_)
+        {
+            return false;
+        }
+        renderOffsetX_ = static_cast<float>(bar.left);
+        renderOffsetY_ = static_cast<float>(bar.top);
+        dc_->SetTarget(dockTargetBitmap_.Get());
+    }
+    else
+    {
+        renderOffsetX_ = 0.0f;
+        renderOffsetY_ = 0.0f;
+    }
+
     rt_->BeginDraw();
     rt_->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
-    const DockTransform transform(edge_, logicalWidth_, logicalHeight_);
-    rt_->SetTransform(transform.Matrix());
+    rt_->SetTransform(LogicalTransform());
 
     drawing_ = true;
 
@@ -358,15 +777,104 @@ bool DockRenderer::EndDraw()
 
     const HRESULT hr = rt_->EndDraw(nullptr, nullptr);
 
-    if (hr == kRecreateTarget)
+    if (hr == kRecreateTarget
+        || hr == DXGI_ERROR_DEVICE_REMOVED
+        || hr == DXGI_ERROR_DEVICE_RESET)
     {
         const int width = width_;
         const int height = height_;
+        const HWND hwnd = boundHwnd_;
         ReleaseSurface();
+        if (dcompActive_)
+        {
+            ReleaseDeviceResources();
+            Initialize();
+            if (hwnd)
+            {
+                BindWindow(hwnd);
+            }
+        }
         return Resize(width, height);
     }
 
-    return SUCCEEDED(hr);
+    if (FAILED(hr))
+    {
+        return false;
+    }
+
+    if (dcompActive_ && dc_)
+    {
+        dc_->SetTarget(nullptr);
+        dockNeedsPresent_ = true;
+        RenderBubbleOverlay();
+    }
+
+    return true;
+}
+
+bool DockRenderer::PresentComposition(POINT sourceOrigin)
+{
+    if (!dcompActive_ || !dcompDevice_ || !dockVisual_)
+    {
+        return false;
+    }
+
+    const RECT bar = hasActiveBarRect_
+        ? activeBarRect_ : RECT{0, 0, width_, height_};
+    const float dockOffX = static_cast<float>(bar.left - sourceOrigin.x);
+    const float dockOffY = static_cast<float>(bar.top - sourceOrigin.y);
+    if (std::fabs(dockOffX - lastDockOffsetX_) > 0.01f
+        || std::fabs(dockOffY - lastDockOffsetY_) > 0.01f)
+    {
+        dockVisual_->SetOffsetX(dockOffX);
+        dockVisual_->SetOffsetY(dockOffY);
+        lastDockOffsetX_ = dockOffX;
+        lastDockOffsetY_ = dockOffY;
+        dcompNeedsCommit_ = true;
+    }
+
+    if (bubbleVisibleInTree_ && bubbleVisual_)
+    {
+        const float bubOffX = bubblePosX_ - static_cast<float>(sourceOrigin.x);
+        const float bubOffY = bubblePosY_ - static_cast<float>(sourceOrigin.y);
+        if (std::fabs(bubOffX - lastBubbleOffsetX_) > 0.01f
+            || std::fabs(bubOffY - lastBubbleOffsetY_) > 0.01f)
+        {
+            bubbleVisual_->SetOffsetX(bubOffX);
+            bubbleVisual_->SetOffsetY(bubOffY);
+            lastBubbleOffsetX_ = bubOffX;
+            lastBubbleOffsetY_ = bubOffY;
+            dcompNeedsCommit_ = true;
+        }
+    }
+
+    if (dockNeedsPresent_ && dockSwapChain_)
+    {
+        DXGI_PRESENT_PARAMETERS params{};
+        const HRESULT hr = dockSwapChain_->Present1(0, 0, &params);
+        dockNeedsPresent_ = false;
+        if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET)
+        {
+            return false;
+        }
+        dcompNeedsCommit_ = true;
+    }
+
+    if (bubbleNeedsPresent_ && bubbleSwapChain_)
+    {
+        DXGI_PRESENT_PARAMETERS params{};
+        bubbleSwapChain_->Present1(0, 0, &params);
+        bubbleNeedsPresent_ = false;
+        dcompNeedsCommit_ = true;
+    }
+
+    if (dcompNeedsCommit_)
+    {
+        dcompDevice_->Commit();
+        dcompNeedsCommit_ = false;
+    }
+
+    return true;
 }
 
 void DockRenderer::SetPanelStyle(float shadowBaseWidth,
@@ -404,10 +912,17 @@ void DockRenderer::EnsureBrushes()
 
     backgroundBrush_.Reset();
     panelGradient_.Reset();
+    liquidSheenBrush_.Reset();
+    liquidRimBrush_.Reset();
     edgeBrush_.Reset();
     rimBrush_.Reset();
     indicatorBrush_.Reset();
     badgeBrush_.Reset();
+    tooltipFillBrush_.Reset();
+    tooltipBorderBrush_.Reset();
+    tooltipInkBrush_.Reset();
+    previewFillBrush_.Reset();
+    previewBorderBrush_.Reset();
 
     // Built-in look: plain white. The panel opacity (a separate knob) decides
     // how much of the wallpaper shows through.
@@ -440,6 +955,48 @@ void DockRenderer::EnsureBrushes()
         }
     }
 
+    {
+        const D2D1_GRADIENT_STOP sheenStops[] =
+        {
+            {0.00f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.22f)},
+            {0.18f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.04f)},
+            {0.82f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.00f)},
+            {1.00f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.10f)},
+        };
+        ComPtr<ID2D1GradientStopCollection> sheenColl;
+        if (SUCCEEDED(rt_->CreateGradientStopCollection(
+                sheenStops, ARRAYSIZE(sheenStops),
+                D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP,
+                sheenColl.AddressOf())))
+        {
+            rt_->CreateLinearGradientBrush(
+                D2D1::LinearGradientBrushProperties(
+                    D2D1::Point2F(0.0f, 0.0f),
+                    D2D1::Point2F(0.0f, (std::max)(1.0f, panelHeight_))),
+                sheenColl.Get(), liquidSheenBrush_.AddressOf());
+        }
+
+        const D2D1_GRADIENT_STOP rimStops[] =
+        {
+            {0.00f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.92f)},
+            {0.35f, D2D1::ColorF(0.95f, 0.97f, 1.0f, 0.36f)},
+            {0.70f, D2D1::ColorF(0.90f, 0.94f, 1.0f, 0.24f)},
+            {1.00f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.68f)},
+        };
+        ComPtr<ID2D1GradientStopCollection> rimColl;
+        if (SUCCEEDED(rt_->CreateGradientStopCollection(
+                rimStops, ARRAYSIZE(rimStops),
+                D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP,
+                rimColl.AddressOf())))
+        {
+            rt_->CreateLinearGradientBrush(
+                D2D1::LinearGradientBrushProperties(
+                    D2D1::Point2F(0.0f, 0.0f),
+                    D2D1::Point2F(0.0f, (std::max)(1.0f, panelHeight_))),
+                rimColl.Get(), liquidRimBrush_.AddressOf());
+        }
+    }
+
     // The running dots and dividers must read against the panel: only switch to
     // dark ink when the panel is both light-coloured AND sufficiently opaque
     // (a 12% white frosted glass panel over a dark wallpaper still reads dark).
@@ -463,6 +1020,19 @@ void DockRenderer::EnsureBrushes()
 
     rt_->CreateSolidColorBrush(
         D2D1::ColorF(1.0f, 0.231f, 0.188f, 1.0f), badgeBrush_.AddressOf());
+
+    rt_->CreateSolidColorBrush(
+        D2D1::ColorF(0.96f, 0.98f, 1.0f, 1.0f), tooltipFillBrush_.AddressOf());
+    rt_->CreateSolidColorBrush(
+        D2D1::ColorF(0.72f, 0.78f, 0.84f, 1.0f), tooltipBorderBrush_.AddressOf());
+    rt_->CreateSolidColorBrush(
+        D2D1::ColorF(0.10f, 0.14f, 0.18f, 1.0f), tooltipInkBrush_.AddressOf());
+    rt_->CreateSolidColorBrush(
+        D2D1::ColorF(245.0f / 255.0f, 250.0f / 255.0f, 1.0f, 1.0f),
+        previewFillBrush_.AddressOf());
+    rt_->CreateSolidColorBrush(
+        D2D1::ColorF(184.0f / 255.0f, 199.0f / 255.0f, 214.0f / 255.0f, 1.0f),
+        previewBorderBrush_.AddressOf());
 
     brushDirty_ = false;
 }
@@ -700,49 +1270,22 @@ void DockRenderer::DrawBackground(float panelX,
     if (liquidGlassRim && borderOpacity > 0.005f)
     {
         // macOS 26 Liquid Glass directional specular highlight & subtle inner
-        // refraction sheen (pure D2D linear gradient, zero screen-capture cost).
+        // refraction sheen using cached linear gradient brushes (zero per-frame allocations).
         const float rimStrength = ClampF(borderOpacity, 0.0f, 1.0f);
-        const D2D1_GRADIENT_STOP sheenStops[] =
+        if (liquidSheenBrush_)
         {
-            {0.00f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.22f * rimStrength)},
-            {0.18f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.04f * rimStrength)},
-            {0.82f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.00f)},
-            {1.00f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.10f * rimStrength)},
-        };
-        ComPtr<ID2D1GradientStopCollection> sheenColl;
-        ComPtr<ID2D1LinearGradientBrush> sheenBrush;
-        if (SUCCEEDED(rt_->CreateGradientStopCollection(
-                sheenStops, ARRAYSIZE(sheenStops),
-                D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP,
-                sheenColl.AddressOf()))
-            && SUCCEEDED(rt_->CreateLinearGradientBrush(
-                D2D1::LinearGradientBrushProperties(
-                    D2D1::Point2F(rect.left, rect.top),
-                    D2D1::Point2F(rect.left, rect.bottom)),
-                sheenColl.Get(), sheenBrush.AddressOf())))
-        {
-            rt_->FillRoundedRectangle(panel, sheenBrush.Get());
+            liquidSheenBrush_->SetStartPoint(D2D1::Point2F(rect.left, rect.top));
+            liquidSheenBrush_->SetEndPoint(D2D1::Point2F(rect.left, rect.bottom));
+            liquidSheenBrush_->SetOpacity(rimStrength);
+            rt_->FillRoundedRectangle(panel, liquidSheenBrush_.Get());
         }
 
-        const D2D1_GRADIENT_STOP rimStops[] =
+        if (liquidRimBrush_)
         {
-            {0.00f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.92f * rimStrength)},
-            {0.35f, D2D1::ColorF(0.95f, 0.97f, 1.0f, 0.36f * rimStrength)},
-            {0.70f, D2D1::ColorF(0.90f, 0.94f, 1.0f, 0.24f * rimStrength)},
-            {1.00f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.68f * rimStrength)},
-        };
-        ComPtr<ID2D1GradientStopCollection> rimColl;
-        ComPtr<ID2D1LinearGradientBrush> rimGrad;
-        if (SUCCEEDED(rt_->CreateGradientStopCollection(
-                rimStops, ARRAYSIZE(rimStops),
-                D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP,
-                rimColl.AddressOf()))
-            && SUCCEEDED(rt_->CreateLinearGradientBrush(
-                D2D1::LinearGradientBrushProperties(
-                    D2D1::Point2F(rect.left, rect.top),
-                    D2D1::Point2F(rect.left, rect.bottom)),
-                rimColl.Get(), rimGrad.AddressOf())))
-        {
+            liquidRimBrush_->SetStartPoint(D2D1::Point2F(rect.left, rect.top));
+            liquidRimBrush_->SetEndPoint(D2D1::Point2F(rect.left, rect.bottom));
+            liquidRimBrush_->SetOpacity(rimStrength);
+
             constexpr float outerW = 1.35f;
             const float inset = outerW * 0.5f;
             const D2D1_RECT_F stroke = D2D1::RectF(
@@ -752,19 +1295,19 @@ void DockRenderer::DrawBackground(float panelX,
                 D2D1::RoundedRect(stroke,
                                   (std::max)(cornerRadius_ - inset, 0.0f),
                                   (std::max)(cornerRadius_ - inset, 0.0f)),
-                rimGrad.Get(), outerW);
+                liquidRimBrush_.Get(), outerW);
 
             // Subtle second inner luminous hairline for glass thickness.
             const float innerInset = 1.8f;
             const D2D1_RECT_F innerStroke = D2D1::RectF(
                 rect.left + innerInset, rect.top + innerInset,
                 rect.right - innerInset, rect.bottom - innerInset);
-            rimGrad->SetOpacity(0.32f);
+            liquidRimBrush_->SetOpacity(rimStrength * 0.32f);
             rt_->DrawRoundedRectangle(
                 D2D1::RoundedRect(innerStroke,
                                   (std::max)(cornerRadius_ - innerInset, 0.0f),
                                   (std::max)(cornerRadius_ - innerInset, 0.0f)),
-                rimGrad.Get(), 0.9f);
+                liquidRimBrush_.Get(), 0.9f);
         }
     }
     else if (edgeBrush_)
@@ -796,6 +1339,7 @@ void DockRenderer::EnsurePlateBrush(bool gradient,
                                     bool useMiddle,
                                     const D2D1_COLOR_F& middle)
 {
+    activePlateSlot_ = -1;
     if (!rt_)
     {
         return;
@@ -805,24 +1349,50 @@ void DockRenderer::EnsurePlateBrush(bool gradient,
         ? std::clamp(gradientStyle, 0, 4)
         : 5;
     const bool useGradient = normalizedStyle != 5;
+    ++plateBrushClock_;
 
-    if (plateReady_
-        && useGradient == plateGradientActive_
-        && normalizedStyle == plateGradientStyle_
-        && useMiddle == plateUseMiddle_
-        && top.r == plateTop_.r && top.g == plateTop_.g && top.b == plateTop_.b
-        && (!useMiddle || (middle.r == plateMiddle_.r && middle.g == plateMiddle_.g
-                           && middle.b == plateMiddle_.b))
-        && bottom.r == plateBottom_.r && bottom.g == plateBottom_.g
-        && bottom.b == plateBottom_.b)
+    int targetIdx = -1;
+    uint64_t oldestTick = UINT64_MAX;
+    int lruIdx = 0;
+
+    for (int i = 0; i < static_cast<int>(plateBrushCache_.size()); ++i)
     {
-        return;
+        PlateBrushSlot& slot = plateBrushCache_[static_cast<size_t>(i)];
+        if (slot.valid
+            && useGradient == slot.gradientActive
+            && normalizedStyle == slot.gradientStyle
+            && useMiddle == slot.useMiddle
+            && top.r == slot.top.r && top.g == slot.top.g && top.b == slot.top.b
+            && (!useMiddle || (middle.r == slot.middle.r && middle.g == slot.middle.g
+                               && middle.b == slot.middle.b))
+            && bottom.r == slot.bottom.r && bottom.g == slot.bottom.g
+            && bottom.b == slot.bottom.b)
+        {
+            slot.lastUsedTick = plateBrushClock_;
+            activePlateSlot_ = i;
+            return;
+        }
+        if (!slot.valid && targetIdx < 0)
+        {
+            targetIdx = i;
+        }
+        if (slot.lastUsedTick < oldestTick)
+        {
+            oldestTick = slot.lastUsedTick;
+            lruIdx = i;
+        }
     }
 
-    plateSolid_.Reset();
-    plateGradient_.Reset();
-    plateRadialGradient_.Reset();
-    plateReady_ = false;
+    if (targetIdx < 0)
+    {
+        targetIdx = lruIdx;
+    }
+
+    PlateBrushSlot& slot = plateBrushCache_[static_cast<size_t>(targetIdx)];
+    slot.solid.Reset();
+    slot.linear.Reset();
+    slot.radial.Reset();
+    slot.valid = false;
 
     if (useGradient)
     {
@@ -857,7 +1427,7 @@ void DockRenderer::EnsurePlateBrush(bool gradient,
                     D2D1::RadialGradientBrushProperties(
                         D2D1::Point2F(), D2D1::Point2F(), 1.0f, 1.0f),
                     collection.Get(),
-                    plateRadialGradient_.AddressOf());
+                    slot.radial.AddressOf());
             }
             else
             {
@@ -869,22 +1439,24 @@ void DockRenderer::EnsurePlateBrush(bool gradient,
                     D2D1::LinearGradientBrushProperties(
                         D2D1::Point2F(0.0f, 0.0f), endPoint),
                     collection.Get(),
-                    plateGradient_.AddressOf());
+                    slot.linear.AddressOf());
             }
         }
     }
     else
     {
-        rt_->CreateSolidColorBrush(top, plateSolid_.AddressOf());
+        rt_->CreateSolidColorBrush(top, slot.solid.AddressOf());
     }
 
-    plateTop_ = top;
-    plateMiddle_ = middle;
-    plateBottom_ = bottom;
-    plateUseMiddle_ = useMiddle;
-    plateGradientActive_ = useGradient;
-    plateGradientStyle_ = normalizedStyle;
-    plateReady_ = true;
+    slot.top = top;
+    slot.middle = middle;
+    slot.bottom = bottom;
+    slot.useMiddle = useMiddle;
+    slot.gradientActive = useGradient;
+    slot.gradientStyle = normalizedStyle;
+    slot.lastUsedTick = plateBrushClock_;
+    slot.valid = true;
+    activePlateSlot_ = targetIdx;
 }
 
 void DockRenderer::DrawIconBackdrop(const D2D1_RECT_F& rect,
@@ -903,46 +1475,51 @@ void DockRenderer::DrawIconBackdrop(const D2D1_RECT_F& rect,
     }
 
     EnsurePlateBrush(gradient, top, bottom, gradientStyle, useMiddle, middle);
+    if (activePlateSlot_ < 0)
+    {
+        return;
+    }
+    PlateBrushSlot& slot = plateBrushCache_[static_cast<size_t>(activePlateSlot_)];
 
     const D2D1_ROUNDED_RECT plate = D2D1::RoundedRect(rect, radius, radius);
     const float clampedOpacity = ClampF(opacity, 0.0f, 1.0f);
 
-    if (plateGradientActive_ && plateRadialGradient_)
+    if (slot.gradientActive && slot.radial)
     {
         const float w = rect.right - rect.left;
         const float h = rect.bottom - rect.top;
         const float cx = (rect.left + rect.right) * 0.5f;
-        const bool bottomGlow = (plateGradientStyle_ == 3);
-        plateRadialGradient_->SetOpacity(clampedOpacity);
-        plateRadialGradient_->SetTransform(D2D1::Matrix3x2F::Identity());
-        plateRadialGradient_->SetCenter(D2D1::Point2F(
+        const bool bottomGlow = (slot.gradientStyle == 3);
+        slot.radial->SetOpacity(clampedOpacity);
+        slot.radial->SetTransform(D2D1::Matrix3x2F::Identity());
+        slot.radial->SetCenter(D2D1::Point2F(
             cx, bottomGlow ? rect.bottom : (rect.top + rect.bottom) * 0.5f));
-        plateRadialGradient_->SetRadiusX(w * (bottomGlow ? 0.67f : 0.58f));
-        plateRadialGradient_->SetRadiusY(h * (bottomGlow ? 0.49f : 0.58f));
-        rt_->FillRoundedRectangle(plate, plateRadialGradient_.Get());
+        slot.radial->SetRadiusX(w * (bottomGlow ? 0.67f : 0.58f));
+        slot.radial->SetRadiusY(h * (bottomGlow ? 0.49f : 0.58f));
+        rt_->FillRoundedRectangle(plate, slot.radial.Get());
         return;
     }
 
-    if (plateGradientActive_ && plateGradient_)
+    if (slot.gradientActive && slot.linear)
     {
         const float w = rect.right - rect.left;
         const float h = rect.bottom - rect.top;
-        plateGradient_->SetOpacity(clampedOpacity);
-        plateGradient_->SetTransform(
-            plateGradientStyle_ == 1
+        slot.linear->SetOpacity(clampedOpacity);
+        slot.linear->SetTransform(
+            slot.gradientStyle == 1
                 ? D2D1::Matrix3x2F(w, 0.0f, 0.0f, 1.0f, rect.left, 0.0f)
-                : plateGradientStyle_ == 2
+                : slot.gradientStyle == 2
                     ? D2D1::Matrix3x2F(w, 0.0f, 0.0f, h, rect.left, rect.top)
                     : D2D1::Matrix3x2F(1.0f, 0.0f, 0.0f, h, 0.0f, rect.top));
 
-        rt_->FillRoundedRectangle(plate, plateGradient_.Get());
+        rt_->FillRoundedRectangle(plate, slot.linear.Get());
         return;
     }
 
-    if (plateSolid_)
+    if (slot.solid)
     {
-        plateSolid_->SetOpacity(clampedOpacity);
-        rt_->FillRoundedRectangle(plate, plateSolid_.Get());
+        slot.solid->SetOpacity(clampedOpacity);
+        rt_->FillRoundedRectangle(plate, slot.solid.Get());
     }
 }
 
@@ -1035,6 +1612,36 @@ void DockRenderer::DrawDownloadStack(ID2D1Bitmap* const* images, int count,
         return geo;
     };
 
+    if (count > 1 && showPaperBackdrop)
+    {
+        const float sizeSnap = std::round(size * 4.0f) * 0.25f;
+        if (std::fabs(cachedDownloadGeo_.sizeKey - sizeSnap) > 0.01f)
+        {
+            cachedDownloadGeo_ = {};
+            cachedDownloadGeo_.sizeKey = sizeSnap;
+            for (int k = 0; k < count && k < 3; ++k)
+            {
+                const float layer = float(k) / (count - 1);
+                const float half = sizeSnap * (0.42f - layer * 0.055f);
+                const float hx = half * 0.80f;
+                const float hy = half * 0.98f;
+                const float r = (std::max)(3.0f, half * 0.17f);
+                const float fold = half * 0.40f;
+                const float shY = (std::max)(1.6f, sizeSnap * 0.034f);
+
+                cachedDownloadGeo_.shadow1[k] = makeDocGeometry(
+                    -hx - shY * 0.35f, -hy + shY * 0.45f,
+                    hx + shY * 0.35f, hy + shY * 1.15f, r, fold);
+                cachedDownloadGeo_.shadow2[k] = makeDocGeometry(
+                    -hx - shY * 0.8f, -hy + shY * 0.7f,
+                    hx + shY * 0.8f, hy + shY * 1.7f, r + 1.0f, fold);
+                cachedDownloadGeo_.sheet[k] = makeDocGeometry(-hx, -hy, hx, hy, r, fold);
+                cachedDownloadGeo_.fold[k] = makeFoldGeometry(
+                    hx, -hy, fold, (std::max)(1.8f, fold * 0.22f));
+            }
+        }
+    }
+
     for (int i = count - 1; i >= 0; --i)
     {
         const float layer = count > 1 ? float(i) / (count - 1) : 0.f;
@@ -1042,55 +1649,43 @@ void DockRenderer::DrawDownloadStack(ID2D1Bitmap* const* images, int count,
         const float x = cx;
         const float y = cy + (count > 1 ? size * (0.095f - 0.165f * layer) : 0.f);
         const float angle = i == 0 ? 0.f : (i == 1 ? -5.5f : 6.0f);
-        rt_->SetTransform(D2D1::Matrix3x2F::Rotation(angle, D2D1::Point2F(x, y)));
 
-        if (count > 1 && showPaperBackdrop && badgeBrush_)
+        if (count > 1 && showPaperBackdrop && badgeBrush_ && i < 3)
         {
-            const float hx = half * 0.80f;
-            const float hy = half * 0.98f;
-            const float left = x - hx;
-            const float top = y - hy;
-            const float right = x + hx;
-            const float bottom = y + hy;
-            const float r = (std::max)(3.0f, half * 0.17f);
-            const float fold = half * 0.40f;
+            rt_->SetTransform(
+                D2D1::Matrix3x2F::Translation(x, y)
+                * D2D1::Matrix3x2F::Rotation(angle, D2D1::Point2F(x, y))
+                * BasePhysicalTransform());
 
-            // Multi-pass soft drop shadow separates stacked sheets cleanly.
-            const float shY = (std::max)(1.6f, size * 0.034f);
-            if (auto shGeo = makeDocGeometry(
-                    left - shY * 0.35f, top + shY * 0.45f,
-                    right + shY * 0.35f, bottom + shY * 1.15f, r, fold))
+            if (ID2D1PathGeometry* shGeo = cachedDownloadGeo_.shadow1[i].Get())
             {
                 badgeBrush_->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f, i == 0 ? 0.34f : 0.22f));
-                rt_->FillGeometry(shGeo.Get(), badgeBrush_.Get());
+                rt_->FillGeometry(shGeo, badgeBrush_.Get());
             }
-            if (auto shGeo2 = makeDocGeometry(
-                    left - shY * 0.8f, top + shY * 0.7f,
-                    right + shY * 0.8f, bottom + shY * 1.7f, r + 1.0f, fold))
+            if (ID2D1PathGeometry* shGeo2 = cachedDownloadGeo_.shadow2[i].Get())
             {
                 badgeBrush_->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f, i == 0 ? 0.14f : 0.09f));
-                rt_->FillGeometry(shGeo2.Get(), badgeBrush_.Get());
+                rt_->FillGeometry(shGeo2, badgeBrush_.Get());
             }
-
-            // Document paper sheet fill & delicate border.
-            if (auto docGeo = makeDocGeometry(left, top, right, bottom, r, fold))
+            if (ID2D1PathGeometry* docGeo = cachedDownloadGeo_.sheet[i].Get())
             {
                 const float shade = i == 0 ? 0.97f : (i == 1 ? 0.88f : 0.80f);
                 badgeBrush_->SetColor(D2D1::ColorF(shade, shade, shade * 1.01f, 0.98f));
-                rt_->FillGeometry(docGeo.Get(), badgeBrush_.Get());
+                rt_->FillGeometry(docGeo, badgeBrush_.Get());
 
                 badgeBrush_->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f, i == 0 ? 0.14f : 0.18f));
-                rt_->DrawGeometry(docGeo.Get(), badgeBrush_.Get(), (std::max)(0.9f, size * 0.018f));
+                rt_->DrawGeometry(docGeo, badgeBrush_.Get(), (std::max)(0.9f, size * 0.018f));
             }
-
-            // Folded top-right dog-ear corner.
-            if (auto foldGeo = makeFoldGeometry(right, top, fold, (std::max)(1.8f, fold * 0.22f)))
+            if (ID2D1PathGeometry* foldGeo = cachedDownloadGeo_.fold[i].Get())
             {
                 const float fShade = i == 0 ? 0.82f : (i == 1 ? 0.74f : 0.68f);
                 badgeBrush_->SetColor(D2D1::ColorF(fShade, fShade, fShade * 1.02f, 0.98f));
-                rt_->FillGeometry(foldGeo.Get(), badgeBrush_.Get());
+                rt_->FillGeometry(foldGeo, badgeBrush_.Get());
             }
         }
+
+        rt_->SetTransform(D2D1::Matrix3x2F::Rotation(angle, D2D1::Point2F(x, y))
+                          * BasePhysicalTransform());
 
         const auto pixels = images[i]->GetPixelSize();
         const float iconHalf = count > 1
@@ -1159,7 +1754,7 @@ void DockRenderer::DrawDownloadStack(ID2D1Bitmap* const* images, int count,
                         imgOpacity,
                         D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
     }
-    rt_->SetTransform(transform.Matrix());
+    rt_->SetTransform(LogicalTransform());
 }
 
 void DockRenderer::DrawIcon(ID2D1Bitmap* bitmap, const D2D1_RECT_F& destination)
@@ -1170,7 +1765,7 @@ void DockRenderer::DrawIcon(ID2D1Bitmap* bitmap, const D2D1_RECT_F& destination)
     }
 
     const DockTransform transform(edge_, logicalWidth_, logicalHeight_);
-    const D2D1_MATRIX_3X2_F previous = transform.Matrix();
+    const D2D1_MATRIX_3X2_F previous = LogicalTransform();
     D2D1_RECT_F rect = transform.ToPhysical(destination);
     const D2D1_SIZE_U pixels = bitmap->GetPixelSize();
     const float width = rect.right - rect.left;
@@ -1183,7 +1778,7 @@ void DockRenderer::DrawIcon(ID2D1Bitmap* bitmap, const D2D1_RECT_F& destination)
     rect.right -= insetX;
     rect.bottom -= insetY;
 
-    rt_->SetTransform(D2D1::Matrix3x2F::Identity());
+    rt_->SetTransform(BasePhysicalTransform());
     rt_->DrawBitmap(bitmap, rect, 1.0f,
                     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
     rt_->SetTransform(previous);
@@ -1202,9 +1797,9 @@ void DockRenderer::DrawAttentionBadge(const D2D1_RECT_F& iconLogicalRect,
     presence = ClampF(presence, 0.0f, 1.0f);
 
     const DockTransform transform(edge_, logicalWidth_, logicalHeight_);
-    const D2D1_MATRIX_3X2_F previous = transform.Matrix();
+    const D2D1_MATRIX_3X2_F previous = LogicalTransform();
     const D2D1_RECT_F physical = transform.ToPhysical(iconLogicalRect);
-    rt_->SetTransform(D2D1::Matrix3x2F::Identity());
+    rt_->SetTransform(BasePhysicalTransform());
 
     const float iconW = (std::max)(0.0f, physical.right - physical.left);
     const float ring = 1.35f * dpiScale;
@@ -1248,17 +1843,26 @@ void DockRenderer::DrawAttentionBadge(const D2D1_RECT_F& iconLogicalRect,
             D2D1::RoundedRect(pill, radius, radius),
             badgeBrush_.Get());
 
-        ComPtr<IDWriteTextFormat> fmt;
-        if (SUCCEEDED(dwrite_->CreateTextFormat(
-                L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_BOLD,
-                DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-                fontSize, L"", fmt.AddressOf())))
+        const int fontKey = static_cast<int>(std::lround(fontSize * 20.0f));
+        if (!badgeTextFormat_ || badgeTextFontKey_ != fontKey)
         {
-            fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            badgeTextFormat_.Reset();
+            if (SUCCEEDED(dwrite_->CreateTextFormat(
+                    L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_BOLD,
+                    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                    static_cast<float>(fontKey) / 20.0f, L"",
+                    badgeTextFormat_.AddressOf())))
+            {
+                badgeTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                badgeTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                badgeTextFontKey_ = fontKey;
+            }
+        }
+        if (badgeTextFormat_)
+        {
             badgeBrush_->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, presence));
             rt_->DrawText(text.c_str(), static_cast<UINT32>(text.size()),
-                          fmt.Get(), pill, badgeBrush_.Get());
+                          badgeTextFormat_.Get(), pill, badgeBrush_.Get());
         }
 
         rt_->SetTransform(previous);
@@ -1372,8 +1976,8 @@ void DockRenderer::DrawDigitalClock(const D2D1_RECT_F& iconLogicalRect,
         clockGlow_ = colors.glow;
     }
 
-    const auto identity = D2D1::Matrix3x2F::Identity();
-    rt_->SetTransform(identity);
+    const auto basePhys = BasePhysicalTransform();
+    rt_->SetTransform(basePhys);
     const float cx = (face.left + face.right) * 0.5f;
     const float cy = (face.top + face.bottom) * 0.5f;
     if (!hasPlate)
@@ -1447,7 +2051,7 @@ void DockRenderer::DrawDigitalClock(const D2D1_RECT_F& iconLogicalRect,
             rt_->SetTransform(D2D1::Matrix3x2F(
                 scaleX, 0.0f, 0.0f, scaleY,
                 centerX - scaleX * (bounds.left + bounds.right) * 0.5f,
-                centerY - scaleY * (bounds.top + bounds.bottom) * 0.5f));
+                centerY - scaleY * (bounds.top + bounds.bottom) * 0.5f) * basePhys);
             rt_->FillGeometry(digit.outline.Get(), badgeBrush_.Get());
         }
     };
@@ -1455,7 +2059,7 @@ void DockRenderer::DrawDigitalClock(const D2D1_RECT_F& iconLogicalRect,
     const float dy = wide ? 0.0f : size * 0.245f;
     drawRow(cx - dx, std::clamp(hour, 0, 23), cy - dy, colors.hours);
     drawRow(cx + dx, std::clamp(minute, 0, 59), cy + dy, colors.minutes);
-    rt_->SetTransform(transform.Matrix());
+    rt_->SetTransform(LogicalTransform());
 }
 
 void DockRenderer::DrawAnalogClock(const D2D1_RECT_F& iconLogicalRect,
@@ -1478,7 +2082,8 @@ void DockRenderer::DrawAnalogClock(const D2D1_RECT_F& iconLogicalRect,
     {
         return;
     }
-    rt_->SetTransform(D2D1::Matrix3x2F::Identity());
+    const auto basePhys = BasePhysicalTransform();
+    rt_->SetTransform(basePhys);
 
     const int safeHour = std::clamp(hour, 0, 23);
     const int safeMinute = std::clamp(minute, 0, 59);
@@ -1561,7 +2166,7 @@ void DockRenderer::DrawAnalogClock(const D2D1_RECT_F& iconLogicalRect,
             rt_->SetTransform(D2D1::Matrix3x2F(
                 scale, 0.0f, 0.0f, scale,
                 x - scale * (b.left + b.right) * 0.5f,
-                y - scale * (b.top + b.bottom) * 0.5f));
+                y - scale * (b.top + b.bottom) * 0.5f) * basePhys);
             rt_->FillGeometry(d.outline.Get(), badgeBrush_.Get());
         };
 
@@ -1572,7 +2177,7 @@ void DockRenderer::DrawAnalogClock(const D2D1_RECT_F& iconLogicalRect,
         drawDigitAt(3, cx + numOffset, cy);
         drawDigitAt(6, cx, cy + numOffset);
         drawDigitAt(9, cx - numOffset, cy);
-        rt_->SetTransform(D2D1::Matrix3x2F::Identity());
+        rt_->SetTransform(basePhys);
     }
 
     // Hour hand: distinctly shorter and thicker than the minute hand.
@@ -1634,7 +2239,7 @@ void DockRenderer::DrawAnalogClock(const D2D1_RECT_F& iconLogicalRect,
     const float pinR = hubR * 0.28f;
     rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), pinR, pinR), badgeBrush_.Get());
 
-    rt_->SetTransform(transform.Matrix());
+    rt_->SetTransform(LogicalTransform());
 }
 
 void DockRenderer::DrawCollectionIcon(const D2D1_RECT_F& iconLogicalRect,
@@ -1647,9 +2252,9 @@ void DockRenderer::DrawCollectionIcon(const D2D1_RECT_F& iconLogicalRect,
     }
 
     const DockTransform transform(edge_, logicalWidth_, logicalHeight_);
-    const D2D1_MATRIX_3X2_F previous = transform.Matrix();
+    const D2D1_MATRIX_3X2_F previous = LogicalTransform();
     const D2D1_RECT_F physical = transform.ToPhysical(iconLogicalRect);
-    rt_->SetTransform(D2D1::Matrix3x2F::Identity());
+    rt_->SetTransform(BasePhysicalTransform());
 
     const float w = physical.right - physical.left;
     const float h = physical.bottom - physical.top;
@@ -1693,12 +2298,9 @@ void DockRenderer::DrawCollectionIcon(const D2D1_RECT_F& iconLogicalRect,
         ID2D1Bitmap* bmp = previewBitmaps ? previewBitmaps[slot] : nullptr;
         if (bmp)
         {
-            if (PushRoundedClip(miniRound))
-            {
-                rt_->DrawBitmap(bmp, cellRect, 1.0f,
-                                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
-                PopClip();
-            }
+            // Mini preview bitmaps already carry a pre-baked 0.24f rounded alpha mask.
+            rt_->DrawBitmap(bmp, cellRect, 1.0f,
+                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
         }
     }
 
@@ -1715,9 +2317,9 @@ void DockRenderer::DrawDropTargetRing(const D2D1_RECT_F& iconLogicalRect,
     }
 
     const DockTransform transform(edge_, logicalWidth_, logicalHeight_);
-    const D2D1_MATRIX_3X2_F previous = transform.Matrix();
+    const D2D1_MATRIX_3X2_F previous = LogicalTransform();
     const D2D1_RECT_F physical = transform.ToPhysical(iconLogicalRect);
-    rt_->SetTransform(D2D1::Matrix3x2F::Identity());
+    rt_->SetTransform(BasePhysicalTransform());
 
     const float stroke = (std::max)(1.5f, 2.0f * dpiScale);
     const float pad = 1.75f * stroke;
@@ -1787,6 +2389,188 @@ void DockRenderer::PopClip()
     }
 }
 
+bool DockRenderer::MeasureAndLayoutTooltip(const std::wstring& text,
+                                           float centerX,
+                                           float bottom,
+                                           float scale,
+                                           float dpiScale,
+                                           bool arrowUp,
+                                           D2D1_RECT_F& outBody,
+                                           D2D1_POINT_2F& outTip,
+                                           TailSide& outSide,
+                                           float& outHalfBase,
+                                           float& outPadX,
+                                           float& outPadY)
+{
+    if (!dwrite_ || text.empty())
+    {
+        return false;
+    }
+
+    const float safeScale = ClampF(scale, 0.5f, 2.0f);
+    const float fontSize = 14.0f * dpiScale * safeScale;
+    outPadX = 12.0f * dpiScale * safeScale;
+    outPadY = 7.0f * dpiScale * safeScale;
+    const float tail = 8.0f * dpiScale * safeScale;
+    const float sideTail = 9.0f * dpiScale * safeScale;
+    const float sideGap = 14.0f * dpiScale * safeScale;
+
+    const int fontKey = static_cast<int>(std::lround(fontSize * 20.0f));
+    if (!tooltipTextFormat_ || tooltipTextFontKey_ != fontKey)
+    {
+        tooltipTextFormat_.Reset();
+        tooltipTextLayout_.Reset();
+        if (FAILED(dwrite_->CreateTextFormat(
+                L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                static_cast<float>(fontKey) / 20.0f, L"",
+                tooltipTextFormat_.AddressOf())) || !tooltipTextFormat_)
+        {
+            return false;
+        }
+        tooltipTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        tooltipTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        tooltipTextFontKey_ = fontKey;
+    }
+
+    if (!tooltipTextLayout_ || tooltipLayoutFontKey_ != fontKey || tooltipLayoutText_ != text)
+    {
+        tooltipTextLayout_.Reset();
+        if (FAILED(dwrite_->CreateTextLayout(
+                text.c_str(), static_cast<UINT32>(text.size()),
+                tooltipTextFormat_.Get(), 1600.0f, 400.0f,
+                tooltipTextLayout_.AddressOf())) || !tooltipTextLayout_)
+        {
+            return false;
+        }
+        DWRITE_TEXT_METRICS metrics{};
+        if (FAILED(tooltipTextLayout_->GetMetrics(&metrics)))
+        {
+            tooltipTextLayout_.Reset();
+            return false;
+        }
+        tooltipTextW_ = (std::max)(metrics.width, 1.0f);
+        tooltipTextH_ = (std::max)(metrics.height, 1.0f);
+        tooltipTextLayout_->SetMaxWidth(tooltipTextW_);
+        tooltipTextLayout_->SetMaxHeight(tooltipTextH_);
+        tooltipLayoutText_ = text;
+        tooltipLayoutFontKey_ = fontKey;
+    }
+
+    const float width = tooltipTextW_ + outPadX * 2.0f;
+    const float height = tooltipTextH_ + outPadY * 2.0f;
+    const bool vertical = edge_ == DockEdge::Left || edge_ == DockEdge::Right;
+    const float bodyBottom = arrowUp ? bottom : bottom - tail;
+    float bubbleCenterY = bodyBottom - height * 0.5f;
+
+    if (vertical)
+    {
+        const float anchorX = edge_ == DockEdge::Left
+            ? bottom + sideGap : logicalHeight_ - bottom - sideGap;
+        const float bubbleCenterX = edge_ == DockEdge::Left
+            ? anchorX + sideTail + width * 0.5f
+            : anchorX - sideTail - width * 0.5f;
+        bubbleCenterY = centerX;
+        outBody = D2D1::RectF(bubbleCenterX - width * 0.5f,
+                              bubbleCenterY - height * 0.5f,
+                              bubbleCenterX + width * 0.5f,
+                              bubbleCenterY + height * 0.5f);
+    }
+    else if (arrowUp)
+    {
+        outBody = D2D1::RectF(centerX - width * 0.5f,
+                              bottom + tail,
+                              centerX + width * 0.5f,
+                              bottom + tail + height);
+    }
+    else
+    {
+        outBody = D2D1::RectF(centerX - width * 0.5f,
+                              bodyBottom - height,
+                              centerX + width * 0.5f,
+                              bodyBottom);
+    }
+
+    outSide = TailSide::Bottom;
+    outTip = D2D1::Point2F(centerX, bodyBottom + tail);
+    outHalfBase = tail;
+    if (vertical)
+    {
+        outHalfBase = sideTail;
+        if (edge_ == DockEdge::Left)
+        {
+            outSide = TailSide::Left;
+            outTip = D2D1::Point2F(bottom + sideGap, bubbleCenterY);
+        }
+        else
+        {
+            outSide = TailSide::Right;
+            outTip = D2D1::Point2F(logicalHeight_ - bottom - sideGap, bubbleCenterY);
+        }
+    }
+    else if (arrowUp)
+    {
+        outSide = TailSide::Top;
+        outTip = D2D1::Point2F(centerX, bottom);
+    }
+    return true;
+}
+
+void DockRenderer::DrawTooltipImmediate(const std::wstring& text,
+                                        float centerX,
+                                        float bottom,
+                                        float scale,
+                                        float dpiScale,
+                                        float cornerRadius,
+                                        float opacity,
+                                        bool arrowUp)
+{
+    if (!rt_ || !dwrite_ || text.empty()
+        || !tooltipFillBrush_ || !tooltipBorderBrush_ || !tooltipInkBrush_)
+    {
+        return;
+    }
+
+    D2D1_RECT_F body{};
+    D2D1_POINT_2F tip{};
+    TailSide side = TailSide::Bottom;
+    float halfBase = 8.0f;
+    float padX = 12.0f;
+    float padY = 7.0f;
+    if (!MeasureAndLayoutTooltip(text, centerX, bottom, scale, dpiScale, arrowUp,
+                                 body, tip, side, halfBase, padX, padY)
+        || !tooltipTextLayout_)
+    {
+        return;
+    }
+
+    const float alpha = ClampF(opacity, 0.0f, 1.0f);
+    tooltipFillBrush_->SetOpacity(0.92f * alpha);
+    tooltipBorderBrush_->SetOpacity(0.95f * alpha);
+    tooltipInkBrush_->SetOpacity(0.96f * alpha);
+
+    rt_->SetTransform(BasePhysicalTransform());
+
+    const float width = body.right - body.left;
+    const float height = body.bottom - body.top;
+    const float radius = ClampF(cornerRadius, 0.0f, (std::min)(width, height) * 0.5f);
+
+    ComPtr<ID2D1PathGeometry> bubble =
+        CreateBubbleGeometry(d2d_.Get(), body, radius, side, tip, halfBase);
+    if (bubble)
+    {
+        FillAndStrokeBubble(bubble.Get(), tooltipFillBrush_.Get(),
+                            tooltipBorderBrush_.Get(), 1.0f * dpiScale);
+    }
+
+    rt_->DrawTextLayout(
+        D2D1::Point2F(body.left + padX, body.top + padY),
+        tooltipTextLayout_.Get(), tooltipInkBrush_.Get(),
+        D2D1_DRAW_TEXT_OPTIONS_CLIP);
+
+    rt_->SetTransform(LogicalTransform());
+}
+
 void DockRenderer::DrawTooltip(const std::wstring& text,
                                float centerX,
                                float bottom,
@@ -1796,159 +2580,27 @@ void DockRenderer::DrawTooltip(const std::wstring& text,
                                float opacity,
                                bool arrowUp)
 {
-    if (!rt_ || !dwrite_ || text.empty())
+    if (text.empty() || opacity <= 0.003f)
     {
         return;
     }
 
-    const float safeScale = ClampF(scale, 0.5f, 2.0f);
-    const float fontSize = 14.0f * dpiScale * safeScale;
-    const float padX = 12.0f * dpiScale * safeScale;
-    const float padY = 7.0f * dpiScale * safeScale;
-    const float tail = 8.0f * dpiScale * safeScale;
-    const float sideTail = 9.0f * dpiScale * safeScale;
-    const float sideGap = 14.0f * dpiScale * safeScale;
-
-    ComPtr<IDWriteTextFormat> format;
-    if (FAILED(dwrite_->CreateTextFormat(
-            L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
-            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-            fontSize, L"", format.AddressOf())))
+    if (dcompActive_)
     {
+        pendingTooltip_.active = true;
+        pendingTooltip_.text = text;
+        pendingTooltip_.centerX = centerX;
+        pendingTooltip_.bottom = bottom;
+        pendingTooltip_.scale = scale;
+        pendingTooltip_.dpiScale = dpiScale;
+        pendingTooltip_.cornerRadius = cornerRadius;
+        pendingTooltip_.opacity = opacity;
+        pendingTooltip_.arrowUp = arrowUp;
         return;
     }
 
-    format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-    format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-
-    ComPtr<IDWriteTextLayout> layout;
-    if (FAILED(dwrite_->CreateTextLayout(
-            text.c_str(), static_cast<UINT32>(text.size()), format.Get(),
-            1600.0f, 400.0f, layout.AddressOf())))
-    {
-        return;
-    }
-
-    DWRITE_TEXT_METRICS metrics{};
-    if (FAILED(layout->GetMetrics(&metrics)))
-    {
-        return;
-    }
-
-    // Constrain the drawable layout to the measured width; otherwise its
-    // 1600px alignment box centres the text far outside the visible bubble.
-    const float textWidth = (std::max)(metrics.width, 1.0f);
-    const float textHeight = (std::max)(metrics.height, 1.0f);
-    layout->SetMaxWidth(textWidth);
-    layout->SetMaxHeight(textHeight);
-
-    const float width = textWidth + padX * 2.0f;
-    const float height = textHeight + padY * 2.0f;
-    const bool vertical = edge_ == DockEdge::Left || edge_ == DockEdge::Right;
-    const float bodyBottom = arrowUp ? bottom : bottom - tail;
-    D2D1_RECT_F body{};
-    float bubbleCenterX = centerX;
-    float bubbleCenterY = bodyBottom - height * 0.5f;
-    if (vertical)
-    {
-        const float anchorX = edge_ == DockEdge::Left
-            ? bottom + sideGap : logicalHeight_ - bottom - sideGap;
-        bubbleCenterX = edge_ == DockEdge::Left
-            ? anchorX + sideTail + width * 0.5f
-            : anchorX - sideTail - width * 0.5f;
-        bubbleCenterY = centerX;
-        body = D2D1::RectF(bubbleCenterX - width * 0.5f,
-                           bubbleCenterY - height * 0.5f,
-                           bubbleCenterX + width * 0.5f,
-                           bubbleCenterY + height * 0.5f);
-    }
-    else if (arrowUp)
-    {
-        body = D2D1::RectF(centerX - width * 0.5f,
-                           bottom + tail,
-                           centerX + width * 0.5f,
-                           bottom + tail + height);
-    }
-    else
-    {
-        body = D2D1::RectF(centerX - width * 0.5f,
-                           bodyBottom - height,
-                           centerX + width * 0.5f,
-                           bodyBottom);
-    }
-
-    ComPtr<ID2D1SolidColorBrush> fill;
-    ComPtr<ID2D1SolidColorBrush> border;
-    ComPtr<ID2D1SolidColorBrush> ink;
-    const float alpha = ClampF(opacity, 0.0f, 1.0f);
-    rt_->CreateSolidColorBrush(
-        D2D1::ColorF(0.96f, 0.98f, 1.0f, 0.92f * alpha), fill.AddressOf());
-    rt_->CreateSolidColorBrush(
-        D2D1::ColorF(0.72f, 0.78f, 0.84f, 0.95f * alpha), border.AddressOf());
-    rt_->CreateSolidColorBrush(
-        D2D1::ColorF(0.10f, 0.14f, 0.18f, 0.96f * alpha), ink.AddressOf());
-
-    if (!fill || !border || !ink)
-    {
-        return;
-    }
-
-    if (vertical)
-    {
-        rt_->SetTransform(D2D1::Matrix3x2F::Identity());
-    }
-
-    // Match the dock panel's global corner radius rather than using an
-    // oversized pill shape of our own. Body and tail are one figure: filling
-    // them separately left a visible seam where the translucent fills and
-    // the body outline overlapped.
-    const float radius = ClampF(cornerRadius, 0.0f,
-        (std::min)(width, height) * 0.5f);
-
-    TailSide side = TailSide::Bottom;
-    D2D1_POINT_2F tip = D2D1::Point2F(centerX, bodyBottom + tail);
-    float halfBase = tail;
-    if (vertical)
-    {
-        halfBase = sideTail;
-        if (edge_ == DockEdge::Left)
-        {
-            side = TailSide::Left;
-            tip = D2D1::Point2F(bottom + sideGap, bubbleCenterY);
-        }
-        else
-        {
-            side = TailSide::Right;
-            tip = D2D1::Point2F(logicalHeight_ - bottom - sideGap,
-                                bubbleCenterY);
-        }
-    }
-    else if (arrowUp)
-    {
-        side = TailSide::Top;
-        tip = D2D1::Point2F(centerX, bottom);
-    }
-
-    ComPtr<ID2D1PathGeometry> bubble =
-        CreateBubbleGeometry(d2d_.Get(), body, radius, side, tip, halfBase);
-    if (bubble)
-    {
-        FillAndStrokeBubble(bubble.Get(), fill.Get(), border.Get(),
-                            1.0f * dpiScale);
-    }
-
-    const D2D1_RECT_F textRect = D2D1::RectF(
-        body.left + padX, body.top + padY,
-        body.right - padX, body.bottom - padY);
-    rt_->DrawTextLayout(
-        D2D1::Point2F(textRect.left, textRect.top), layout.Get(), ink.Get(),
-        D2D1_DRAW_TEXT_OPTIONS_CLIP);
-
-    if (vertical)
-    {
-        rt_->SetTransform(DockTransform(edge_, logicalWidth_, logicalHeight_)
-                              .Matrix());
-    }
+    DrawTooltipImmediate(text, centerX, bottom, scale, dpiScale,
+                         cornerRadius, opacity, arrowUp);
 }
 
 ComPtr<ID2D1PathGeometry> DockRenderer::CreateBubbleGeometry(
@@ -2066,50 +2718,28 @@ void DockRenderer::FillAndStrokeBubble(ID2D1Geometry* geometry,
 
     if (border && strokeWidth > 0.0f)
     {
-        // Round joins keep the tail tip and its base soft instead of
-        // producing sharp miter spikes.
-        ComPtr<ID2D1StrokeStyle> style;
-        if (d2d_)
-        {
-            d2d_->CreateStrokeStyle(
-                D2D1::StrokeStyleProperties(
-                    D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
-                    D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND),
-                nullptr, 0, style.AddressOf());
-        }
-        rt_->DrawGeometry(geometry, border, strokeWidth, style.Get());
+        rt_->DrawGeometry(geometry, border, strokeWidth, roundJoinStrokeStyle_.Get());
     }
 }
 
-void DockRenderer::DrawPreviewBubble(const D2D1_RECT_F& body,
-                                     const D2D1_RECT_F& hole,
-                                     D2D1_POINT_2F tip,
-                                     DockEdge edge,
-                                     float scale,
-                                     float cornerRadius)
+void DockRenderer::DrawPreviewBubbleImmediate(const D2D1_RECT_F& body,
+                                              const D2D1_RECT_F& hole,
+                                              D2D1_POINT_2F tip,
+                                              DockEdge edge,
+                                              float scale,
+                                              float cornerRadius)
 {
-    if (!rt_ || !d2d_ || body.right <= body.left || body.bottom <= body.top)
+    if (!rt_ || !d2d_ || !previewFillBrush_ || !previewBorderBrush_
+        || body.right <= body.left || body.bottom <= body.top)
     {
         return;
     }
 
-    const D2D1_MATRIX_3X2_F previous =
-        DockTransform(edge_, logicalWidth_, logicalHeight_).Matrix();
-    rt_->SetTransform(D2D1::Matrix3x2F::Identity());
+    const D2D1_MATRIX_3X2_F previous = LogicalTransform();
+    rt_->SetTransform(BasePhysicalTransform());
 
     const float safeScale = ClampF(scale, 0.5f, 4.0f);
     const float halfBase = 8.0f * safeScale;
-
-    // Opaque, and exactly the preview window's background colour
-    // RGB(245, 250, 255), so the window blends into the bubble.
-    ComPtr<ID2D1SolidColorBrush> fill;
-    ComPtr<ID2D1SolidColorBrush> border;
-    rt_->CreateSolidColorBrush(
-        D2D1::ColorF(245.0f / 255.0f, 250.0f / 255.0f, 1.0f, 1.0f),
-        fill.AddressOf());
-    rt_->CreateSolidColorBrush(
-        D2D1::ColorF(184.0f / 255.0f, 199.0f / 255.0f, 214.0f / 255.0f, 1.0f),
-        border.AddressOf());
 
     TailSide side = TailSide::Bottom;
     switch (edge)
@@ -2123,10 +2753,8 @@ void DockRenderer::DrawPreviewBubble(const D2D1_RECT_F& body,
 
     ComPtr<ID2D1PathGeometry> bubble =
         CreateBubbleGeometry(d2d_.Get(), body, cornerRadius, side, tip, halfBase);
-    if (bubble && fill && border)
+    if (bubble)
     {
-        // Fill only the ring around the preview window, then outline the
-        // whole bubble.
         const float strokeWidth = (std::max)(1.0f, safeScale / 0.8f);
         ComPtr<ID2D1RectangleGeometry> holeGeometry;
         ComPtr<ID2D1PathGeometry> ring;
@@ -2141,18 +2769,188 @@ void DockRenderer::DrawPreviewBubble(const D2D1_RECT_F& body,
                 sink.Get()))
             && SUCCEEDED(sink->Close()))
         {
-            rt_->FillGeometry(ring.Get(), fill.Get());
-            FillAndStrokeBubble(bubble.Get(), nullptr, border.Get(),
+            rt_->FillGeometry(ring.Get(), previewFillBrush_.Get());
+            FillAndStrokeBubble(bubble.Get(), nullptr, previewBorderBrush_.Get(),
                                 strokeWidth);
         }
         else
         {
-            FillAndStrokeBubble(bubble.Get(), fill.Get(), border.Get(),
-                                strokeWidth);
+            FillAndStrokeBubble(bubble.Get(), previewFillBrush_.Get(),
+                                previewBorderBrush_.Get(), strokeWidth);
         }
     }
 
     rt_->SetTransform(previous);
+}
+
+void DockRenderer::DrawPreviewBubble(const D2D1_RECT_F& body,
+                                     const D2D1_RECT_F& hole,
+                                     D2D1_POINT_2F tip,
+                                     DockEdge edge,
+                                     float scale,
+                                     float cornerRadius)
+{
+    if (body.right <= body.left || body.bottom <= body.top)
+    {
+        return;
+    }
+
+    if (dcompActive_)
+    {
+        pendingPreview_.active = true;
+        pendingPreview_.body = body;
+        pendingPreview_.hole = hole;
+        pendingPreview_.tip = tip;
+        pendingPreview_.edge = edge;
+        pendingPreview_.scale = scale;
+        pendingPreview_.cornerRadius = cornerRadius;
+        return;
+    }
+
+    DrawPreviewBubbleImmediate(body, hole, tip, edge, scale, cornerRadius);
+}
+
+void DockRenderer::RenderBubbleOverlay()
+{
+    if (!dcompActive_ || !dc_ || !rootVisual_ || !bubbleVisual_)
+    {
+        return;
+    }
+
+    if (!pendingPreview_.active && !pendingTooltip_.active)
+    {
+        if (bubbleVisibleInTree_)
+        {
+            rootVisual_->RemoveVisual(bubbleVisual_.Get());
+            bubbleVisibleInTree_ = false;
+            lastBubbleOffsetX_ = -1e9f;
+            lastBubbleOffsetY_ = -1e9f;
+            dcompNeedsCommit_ = true;
+        }
+        return;
+    }
+
+    if (!bubbleVisibleInTree_)
+    {
+        rootVisual_->AddVisual(bubbleVisual_.Get(), TRUE, dockVisual_.Get());
+        bubbleVisibleInTree_ = true;
+        lastBubbleOffsetX_ = -1e9f;
+        lastBubbleOffsetY_ = -1e9f;
+        dcompNeedsCommit_ = true;
+    }
+
+    if (pendingPreview_.active)
+    {
+        cachedBubbleIsTooltip_ = false;
+        cachedBubbleText_.clear();
+
+        const D2D1_RECT_F& body = pendingPreview_.body;
+        const D2D1_POINT_2F& tip = pendingPreview_.tip;
+        const float minX = std::floor((std::min)(body.left, tip.x) - 4.0f);
+        const float minY = std::floor((std::min)(body.top, tip.y) - 4.0f);
+        const float maxX = std::ceil((std::max)(body.right, tip.x) + 4.0f);
+        const float maxY = std::ceil((std::max)(body.bottom, tip.y) + 4.0f);
+        const int reqW = (std::max)(16, static_cast<int>(maxX - minX));
+        const int reqH = (std::max)(16, static_cast<int>(maxY - minY));
+
+        if (!EnsureBubbleSwapChain(reqW, reqH) || !bubbleTargetBitmap_)
+        {
+            return;
+        }
+
+        bubblePosX_ = minX;
+        bubblePosY_ = minY;
+        renderOffsetX_ = minX;
+        renderOffsetY_ = minY;
+
+        dc_->SetTarget(bubbleTargetBitmap_.Get());
+        dc_->BeginDraw();
+        dc_->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+        DrawPreviewBubbleImmediate(body, pendingPreview_.hole, tip,
+                                   pendingPreview_.edge, pendingPreview_.scale,
+                                   pendingPreview_.cornerRadius);
+        const HRESULT hr = dc_->EndDraw(nullptr, nullptr);
+        dc_->SetTarget(nullptr);
+        if (SUCCEEDED(hr))
+        {
+            bubbleNeedsPresent_ = true;
+        }
+        return;
+    }
+
+    // Tooltip path: re-rasterize ONLY when text, font size, radius, opacity,
+    // or arrow orientation changes; pure cursor translation slides `bubbleVisual_`
+    // in hardware with zero Direct2D / DirectWrite / swapchain work.
+    D2D1_RECT_F body{};
+    D2D1_POINT_2F tip{};
+    TailSide side = TailSide::Bottom;
+    float halfBase = 8.0f;
+    float padX = 12.0f;
+    float padY = 7.0f;
+    if (!MeasureAndLayoutTooltip(
+            pendingTooltip_.text, pendingTooltip_.centerX, pendingTooltip_.bottom,
+            pendingTooltip_.scale, pendingTooltip_.dpiScale, pendingTooltip_.arrowUp,
+            body, tip, side, halfBase, padX, padY))
+    {
+        return;
+    }
+
+    const float padLeft = (side == TailSide::Left ? (std::max)(0.0f, body.left - tip.x) : 0.0f) + 4.0f;
+    const float padTop = (side == TailSide::Top ? (std::max)(0.0f, body.top - tip.y) : 0.0f) + 4.0f;
+    const float padRight = (side == TailSide::Right ? (std::max)(0.0f, tip.x - body.right) : 0.0f) + 4.0f;
+    const float padBottom = (side == TailSide::Bottom ? (std::max)(0.0f, tip.y - body.bottom) : 0.0f) + 4.0f;
+
+    const float width = body.right - body.left;
+    const float height = body.bottom - body.top;
+    const int reqW = (std::max)(16, static_cast<int>(std::ceil(padLeft + width + padRight)));
+    const int reqH = (std::max)(16, static_cast<int>(std::ceil(padTop + height + padBottom)));
+
+    bubblePosX_ = body.left - padLeft;
+    bubblePosY_ = body.top - padTop;
+
+    const float safeScale = ClampF(pendingTooltip_.scale, 0.5f, 2.0f);
+    const float fontSize = 14.0f * pendingTooltip_.dpiScale * safeScale;
+    const float alpha = ClampF(pendingTooltip_.opacity, 0.0f, 1.0f);
+
+    if (!EnsureBubbleSwapChain(reqW, reqH) || !bubbleTargetBitmap_)
+    {
+        return;
+    }
+
+    if (cachedBubbleIsTooltip_
+        && pendingTooltip_.text == cachedBubbleText_
+        && std::fabs(fontSize - cachedBubbleFontSize_) < 0.02f
+        && std::fabs(pendingTooltip_.cornerRadius - cachedBubbleRadius_) < 0.02f
+        && std::fabs(alpha - cachedBubbleOpacity_) < 0.004f
+        && pendingTooltip_.arrowUp == cachedBubbleArrowUp_
+        && edge_ == cachedBubbleEdge_)
+    {
+        return; // Pure hardware visual translation — zero GPU draw or Present!
+    }
+
+    renderOffsetX_ = bubblePosX_;
+    renderOffsetY_ = bubblePosY_;
+
+    dc_->SetTarget(bubbleTargetBitmap_.Get());
+    dc_->BeginDraw();
+    dc_->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+    DrawTooltipImmediate(pendingTooltip_.text, pendingTooltip_.centerX,
+                         pendingTooltip_.bottom, pendingTooltip_.scale,
+                         pendingTooltip_.dpiScale, pendingTooltip_.cornerRadius,
+                         pendingTooltip_.opacity, pendingTooltip_.arrowUp);
+    const HRESULT hr = dc_->EndDraw(nullptr, nullptr);
+    dc_->SetTarget(nullptr);
+    if (SUCCEEDED(hr))
+    {
+        cachedBubbleIsTooltip_ = true;
+        cachedBubbleText_ = pendingTooltip_.text;
+        cachedBubbleFontSize_ = fontSize;
+        cachedBubbleRadius_ = pendingTooltip_.cornerRadius;
+        cachedBubbleOpacity_ = alpha;
+        cachedBubbleArrowUp_ = pendingTooltip_.arrowUp;
+        cachedBubbleEdge_ = edge_;
+        bubbleNeedsPresent_ = true;
+    }
 }
 
 void DockRenderer::DrawWindowMenu(
@@ -2170,9 +2968,8 @@ void DockRenderer::DrawWindowMenu(
         return;
     }
 
-    const D2D1_MATRIX_3X2_F previous =
-        DockTransform(edge_, logicalWidth_, logicalHeight_).Matrix();
-    rt_->SetTransform(D2D1::Matrix3x2F::Identity());
+    const D2D1_MATRIX_3X2_F previous = LogicalTransform();
+    rt_->SetTransform(BasePhysicalTransform());
 
     const float alpha = ClampF(opacity, 0.0f, 1.0f);
     const float radius = 10.0f * dpiScale;

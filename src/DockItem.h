@@ -27,6 +27,7 @@ enum class DockItemKind
     SystemTray,
     SystemSettings,
     FileExplorer,
+    ImeSwitcher,
 
     /// Temporary icon for an unpinned app that currently owns taskbar windows.
     RunningTransient,
@@ -41,7 +42,8 @@ inline bool IsBuiltInDockKind(DockItemKind kind)
         || kind == DockItemKind::TrashWidget
         || kind == DockItemKind::SystemTray
         || kind == DockItemKind::SystemSettings
-        || kind == DockItemKind::FileExplorer;
+        || kind == DockItemKind::FileExplorer
+        || kind == DockItemKind::ImeSwitcher;
 }
 
 inline bool IsPersistentDockKind(DockItemKind kind)
@@ -154,6 +156,8 @@ struct DockItem
     /// cache key: two items can sit at the same size but different radii.
     float iconCornerFraction = -1.0f;
     float iconBitmapScale = 0.0f;
+    unsigned int cachedIconDisplaySize = 0;
+    ID2D1RenderTarget* cachedIconTarget = nullptr;
 
     // --- state -------------------------------------------------------------
     bool running = false;

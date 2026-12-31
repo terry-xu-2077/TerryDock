@@ -1,141 +1,15 @@
 #include "AppInternal.h"
 #include "GenieEffect.h"
 
+#include <imm.h>
+#include <msctf.h>
+#include <psapi.h>
+
 namespace ld
 {
 
 namespace
 {
-
-// ---------------------------------------------------------------------------
-// Global search hotkey hook (WH_KEYBOARD_LL so even reserved Win+Space works)
-// ---------------------------------------------------------------------------
-struct ParsedHotkey
-{
-    bool valid = false;
-    bool needWin = false;
-    bool needCtrl = false;
-    bool needAlt = false;
-    bool needShift = false;
-    UINT vk = 0;
-};
-
-ParsedHotkey ParseHotkeyString(const std::wstring& raw)
-{
-    ParsedHotkey hk;
-    if (raw.empty())
-    {
-        return hk;
-    }
-    size_t start = 0;
-    while (start < raw.size())
-    {
-        size_t plus = raw.find(L'+', start);
-        std::wstring tok = (plus == std::wstring::npos)
-            ? raw.substr(start) : raw.substr(start, plus - start);
-        start = (plus == std::wstring::npos) ? raw.size() : plus + 1;
-        while (!tok.empty() && tok.front() == L' ') tok.erase(tok.begin());
-        while (!tok.empty() && tok.back() == L' ') tok.pop_back();
-        if (tok.empty()) continue;
-
-        if (EqualsIgnoreCase(tok, L"Win")) hk.needWin = true;
-        else if (EqualsIgnoreCase(tok, L"Ctrl")) hk.needCtrl = true;
-        else if (EqualsIgnoreCase(tok, L"Alt")) hk.needAlt = true;
-        else if (EqualsIgnoreCase(tok, L"Shift")) hk.needShift = true;
-        else if (EqualsIgnoreCase(tok, L"Space")) hk.vk = VK_SPACE;
-        else if (EqualsIgnoreCase(tok, L"Tab")) hk.vk = VK_TAB;
-        else if (EqualsIgnoreCase(tok, L"Enter")) hk.vk = VK_RETURN;
-        else if (tok.size() == 1)
-        {
-            const wchar_t c = towupper(tok[0]);
-            if ((c >= L'A' && c <= L'Z') || (c >= L'0' && c <= L'9'))
-            {
-                hk.vk = static_cast<UINT>(c);
-            }
-        }
-        else if ((tok[0] == L'F' || tok[0] == L'f') && tok.size() <= 3)
-        {
-            const int n = _wtoi(tok.c_str() + 1);
-            if (n >= 1 && n <= 12) hk.vk = static_cast<UINT>(VK_F1 + n - 1);
-        }
-    }
-    hk.valid = (hk.vk != 0) && (hk.needWin || hk.needCtrl || hk.needAlt || hk.needShift);
-    return hk;
-}
-
-HHOOK gSearchHotkeyHook = nullptr;
-HWND gSearchHotkeyNotifyHwnd = nullptr;
-ParsedHotkey gSearchHotkey;
-bool gSearchHotkeyWinUsed = false;
-
-LRESULT CALLBACK SearchHotkeyHookProc(int code, WPARAM wParam, LPARAM lParam)
-{
-    if (code == HC_ACTION && lParam && gSearchHotkey.valid && gSearchHotkeyNotifyHwnd)
-    {
-        const auto* kb = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
-        const bool isDown = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
-        const bool isUp = (wParam == WM_KEYUP || wParam == WM_SYSKEYUP);
-
-        if ((kb->flags & LLKHF_INJECTED) == 0)
-        {
-            // Suppress Start menu popup when releasing Win after triggering Win+key.
-            if (isUp && gSearchHotkeyWinUsed
-                && (kb->vkCode == VK_LWIN || kb->vkCode == VK_RWIN))
-            {
-                gSearchHotkeyWinUsed = false;
-                keybd_event(0xE8, 0, 0, 0);
-                keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
-            }
-
-            if (isDown && kb->vkCode == gSearchHotkey.vk)
-            {
-                const bool winDown = (GetAsyncKeyState(VK_LWIN) & 0x8000) != 0
-                    || (GetAsyncKeyState(VK_RWIN) & 0x8000) != 0;
-                const bool ctrlDown = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
-                const bool altDown = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
-                const bool shiftDown = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
-
-                if (winDown == gSearchHotkey.needWin
-                    && ctrlDown == gSearchHotkey.needCtrl
-                    && altDown == gSearchHotkey.needAlt
-                    && shiftDown == gSearchHotkey.needShift)
-                {
-                    if (gSearchHotkey.needWin)
-                    {
-                        gSearchHotkeyWinUsed = true;
-                        keybd_event(0xE8, 0, 0, 0);
-                        keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
-                    }
-                    PostMessageW(gSearchHotkeyNotifyHwnd,
-                                 DockWindow::kSearchHotkeyRequest, 0, 0);
-                    return 1;
-                }
-            }
-        }
-    }
-    return CallNextHookEx(gSearchHotkeyHook, code, wParam, lParam);
-}
-
-void UpdateSearchHotkeyHook(HWND notifyHwnd, const std::wstring& hotkeyStr)
-{
-    gSearchHotkey = ParseHotkeyString(hotkeyStr);
-    gSearchHotkeyNotifyHwnd = notifyHwnd;
-    if (!gSearchHotkey.valid || !notifyHwnd)
-    {
-        if (gSearchHotkeyHook)
-        {
-            UnhookWindowsHookEx(gSearchHotkeyHook);
-            gSearchHotkeyHook = nullptr;
-        }
-        gSearchHotkeyWinUsed = false;
-        return;
-    }
-    if (!gSearchHotkeyHook)
-    {
-        gSearchHotkeyHook = SetWindowsHookExW(
-            WH_KEYBOARD_LL, SearchHotkeyHookProc, GetModuleHandleW(nullptr), 0);
-    }
-}
 
 /// Rapid tracking without ringing when the pointer stops or reverses.
 const SpringParams kScaleSpring{9.0f, 1.0f, 0.0002f, 0.01f};
@@ -362,10 +236,9 @@ int App::Run(HINSTANCE instance)
     }
 
     running_ = true;
-    timeBeginPeriod(1);
 
-    // High-resolution waitable timers avoid the coarse timer quantum that
-    // Remote Desktop sessions can apply to ordinary waitable timers.
+    // High-resolution waitable timer used ONLY during active animation frames
+    // or short coalesced deadlines (never holding global timeBeginPeriod(1)).
     constexpr ULONG kCreateWaitableTimerHighResolution = 0x00000002u;
     HANDLE timer = CreateWaitableTimerExW(
         nullptr, nullptr, kCreateWaitableTimerHighResolution,
@@ -385,14 +258,9 @@ int App::Run(HINSTANCE instance)
 
     while (running_)
     {
-        // Input can wake the loop early. Keep the deadline anchored to the
-        // previous frame so neither mouse traffic nor drawing time adds drift.
-        const bool paced = animating_ || shellPopupPlacementPending_
-            || cursorInDockBounds_;
-        const int idleMs = (config_.settings.autoHide && !fullscreenActive_)
-            ? 25 : kIdleIntervalMs;
-        WaitForInputOrFrame(timer, paced ? nextFrame
-            : lastFrame_ + std::chrono::milliseconds(idleMs));
+        const auto waitNow = std::chrono::steady_clock::now();
+        const auto deadline = ComputeNextWakeDeadline(waitNow, nextFrame);
+        WaitForInputOrFrame(timer, deadline);
 
         while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE))
         {
@@ -411,56 +279,146 @@ int App::Run(HINSTANCE instance)
             break;
         }
 
-        const auto now = std::chrono::steady_clock::now();
-        if (paced && now < nextFrame)
-        {
-            continue;
-        }
-        const double dt =
-            std::chrono::duration<double>(now - lastFrame_).count();
-        lastFrame_ = now;
-        nextFrame = (paced && now - nextFrame < framePeriod_ ? nextFrame : now)
-            + framePeriod_;
+        auto now = std::chrono::steady_clock::now();
 
-        CheckPointer();
-        UpdateShellPopupPlacement();
+        // Drain any completed async worker results immediately on wakeup.
         ApplyProcessQuery();
         ApplyToastQuery();
-
-        if (now - lastPoll_ >= std::chrono::duration<double>(kPollIntervalSeconds))
+        if (trashQuery_.valid()
+            && trashQuery_.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
         {
-            lastPoll_ = now;
-            PollProcesses();
+            RefreshTrash(false);
+        }
+        if (downloadQuery_.valid()
+            && downloadQuery_.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+        {
+            RefreshDownloadStack();
         }
 
-        if (config_.settings.showUnreadBadges
-            && now - lastToastPoll_ >= std::chrono::seconds(3))
+        if (dirSyncPending_ && now >= dirSyncAt_)
         {
-            lastToastPoll_ = now;
-            PollToasts();
+            dirSyncPending_ = false;
+            if (toastDirDirty_)
+            {
+                toastDirDirty_ = false;
+                PollToasts();
+            }
+            if (folderDirDirty_)
+            {
+                folderDirDirty_ = false;
+                RefreshDownloadStack();
+                for (auto& item : items_)
+                {
+                    if (item->kind == DockItemKind::Collection
+                        && item->collectionIsFolder)
+                    {
+                        const ULONGLONG stamp = FolderWriteStamp(item->targetPath);
+                        if (stamp != 0 && stamp != item->collectionFolderStamp)
+                        {
+                            RefreshCollectionPreview(*item, true);
+                        }
+                    }
+                }
+            }
+        }
+
+        if (windowSyncPending_ && now >= windowSyncAt_)
+        {
+            const bool needProc = windowSyncNeedProcessSnapshot_;
+            windowSyncPending_ = false;
+            windowSyncNeedProcessSnapshot_ = false;
+            lastPoll_ = now;
+            PollProcesses(needProc);
+        }
+        else if (nextFallbackProcessReconcileAt_.time_since_epoch().count() != 0
+                 && now >= nextFallbackProcessReconcileAt_)
+        {
+            nextFallbackProcessReconcileAt_ = now + std::chrono::seconds(300);
+            lastPoll_ = now;
+            PollProcesses(true);
+        }
+
+        if (imeCheckPending_ && now >= imeCheckAt_)
+        {
+            imeCheckPending_ = false;
+            RefreshImeSwitcher(false);
         }
 
         if (displayResyncPending_
-            || now - lastDisplayCheck_ >= std::chrono::seconds(1))
+            || (initialAppBarRecoveryPending_ && now >= initialAppBarRecoveryAt_))
         {
             lastDisplayCheck_ = now;
             CheckDisplayChange();
         }
 
-        if (now - lastFullscreenCheck_ >= std::chrono::milliseconds(250))
+        if (fullscreenVerifyPending_ && now >= fullscreenVerifyAt_)
         {
-            lastFullscreenCheck_ = now;
+            fullscreenVerifyPending_ = false;
             CheckFullscreen();
         }
 
-        if (animating_ || needsRender_)
+        if (fullscreenLocationRecheckPending_ && now >= fullscreenLocationRecheckAt_)
         {
+            fullscreenLocationRecheckPending_ = false;
+            CheckFullscreen();
+            if (config_.settings.genieMinimize && currentForegroundRoot_)
+            {
+                GenieEffect::NotifyForegroundWindow(currentForegroundRoot_);
+            }
+        }
+
+        if (shellPopupPlacementPending_)
+        {
+            UpdateShellPopupPlacement();
+        }
+
+        const bool pointerDeadlineFired =
+            (autoHideHidePending_ && now >= hideDeadline_)
+            || (fullscreenActive_ && fullscreenVisibility_.target > 0.0f
+                && !config_.settings.showOverFullscreen && now >= hideDeadline_)
+            || (fullscreenEdgeDwellActive_
+                && (now - fullscreenEdgeDwellStart_) >= std::chrono::milliseconds(350))
+            || (trayHotzoneTracking_
+                && (now - trayHotzoneSince_) >= std::chrono::milliseconds(220))
+            || trayPeekActive_
+            || (config_.settings.autoHide
+                && attentionPeekUntil_.time_since_epoch().count() != 0
+                && now >= attentionPeekUntil_);
+        if (pointerDeadlineFired)
+        {
+            if (config_.settings.autoHide
+                && attentionPeekUntil_.time_since_epoch().count() != 0
+                && now >= attentionPeekUntil_)
+            {
+                attentionPeekUntil_ = {};
+            }
+            CheckPointer();
+        }
+
+        if (HasBuiltInDockItem(DockItemKind::ClockWidget))
+        {
+            RefreshClock();
+        }
+
+        now = std::chrono::steady_clock::now();
+        // Input can wake the pump many times per refresh. Coalesce those
+        // changes and advance the frame clock only when the frame is due.
+        if ((animating_ || needsRender_) && now >= nextFrame)
+        {
+            // The first frame after idle belongs to the new animation.
+            // Time spent asleep must not skip its fade, bounce or slide.
+            const double maxStep = animating_ ? 0.05
+                : std::chrono::duration<double>(framePeriod_).count();
+            const double dt = (std::min)(maxStep,
+                std::chrono::duration<double>(now - lastFrame_).count());
+            lastFrame_ = now;
+            // Preserve cadence across small timer jitter, drop missed frames
+            // after a stall. The next deadline is at most one period away.
+            nextFrame = (now - nextFrame < framePeriod_ ? nextFrame : now) + framePeriod_;
             needsRender_ = false;
             Tick(dt);
         }
     }
-
-    timeEndPeriod(1);
 
     if (timer)
     {
@@ -475,6 +433,102 @@ int App::Run(HINSTANCE instance)
     }
 
     return 0;
+}
+
+std::chrono::steady_clock::time_point App::ComputeNextWakeDeadline(
+    std::chrono::steady_clock::time_point now,
+    std::chrono::steady_clock::time_point nextFrame) const
+{
+    using namespace std::chrono;
+    if (animating_ || needsRender_)
+    {
+        return nextFrame;
+    }
+
+    auto earliest = steady_clock::time_point::max();
+    auto consider = [&](steady_clock::time_point t)
+    {
+        if (t < earliest)
+        {
+            earliest = t;
+        }
+    };
+
+    if (displayResyncPending_)
+    {
+        return now;
+    }
+    if (shellPopupPlacementPending_)
+    {
+        consider(now + milliseconds(50));
+    }
+    if (trayPeekActive_)
+    {
+        consider(now + milliseconds(80));
+    }
+    if (initialAppBarRecoveryPending_)
+    {
+        consider(initialAppBarRecoveryAt_);
+    }
+    if (dirSyncPending_)
+    {
+        consider(dirSyncAt_);
+    }
+    if (windowSyncPending_)
+    {
+        consider(windowSyncAt_);
+    }
+    if (imeCheckPending_)
+    {
+        consider(imeCheckAt_);
+    }
+    if (fullscreenVerifyPending_)
+    {
+        consider(fullscreenVerifyAt_);
+    }
+    if (fullscreenLocationRecheckPending_)
+    {
+        consider(fullscreenLocationRecheckAt_);
+    }
+    if (autoHideHidePending_)
+    {
+        consider(hideDeadline_);
+    }
+    if (fullscreenActive_ && fullscreenVisibility_.target > 0.0f
+        && !config_.settings.showOverFullscreen)
+    {
+        consider(hideDeadline_);
+    }
+    if (fullscreenEdgeDwellActive_)
+    {
+        consider(fullscreenEdgeDwellStart_ + milliseconds(350));
+    }
+    if (trayHotzoneTracking_)
+    {
+        consider(trayHotzoneSince_ + milliseconds(220));
+    }
+    if (config_.settings.autoHide
+        && attentionPeekUntil_.time_since_epoch().count() != 0)
+    {
+        consider(attentionPeekUntil_);
+    }
+    if (nextFallbackProcessReconcileAt_.time_since_epoch().count() != 0)
+    {
+        consider(nextFallbackProcessReconcileAt_);
+    }
+    if (HasBuiltInDockItem(DockItemKind::ClockWidget))
+    {
+        SYSTEMTIME st{};
+        GetLocalTime(&st);
+        const bool perSecond = config_.settings.clockAnalog
+            && config_.settings.analogClockColors.showSecondHand;
+        const int msToNext = perSecond
+            ? (1000 - static_cast<int>(st.wMilliseconds))
+            : ((60 - static_cast<int>(st.wSecond)) * 1000
+               - static_cast<int>(st.wMilliseconds));
+        consider(now + milliseconds((std::max)(15, msToNext + 8)));
+    }
+    return earliest;
 }
 
 App* App::activeApp_ = nullptr;
@@ -508,6 +562,11 @@ bool App::Initialize(HINSTANCE instance)
     {
         return false;
     }
+    if (!renderer_.BindWindow(window_.Handle()))
+    {
+        window_.EnableLayeredFallback();
+    }
+    window_.SetClickThrough(true);
 
     // Thumbnail previews are an enhancement, not a startup dependency.
     // If the helper window cannot be created on a particular Windows/DWM
@@ -527,9 +586,19 @@ bool App::Initialize(HINSTANCE instance)
     LoadItems();
     RefreshClock();
     RefreshTrash(true);
+    RefreshDownloadStack();
     RebuildMetrics();
     UpdateBottomTaskbarBlocking();
-    PollProcesses();
+
+    if (HWND fg = GetForegroundWindow())
+    {
+        currentForegroundRoot_ = GetAncestor(fg, GA_ROOT);
+    }
+
+    PollProcesses(true);
+    nextFallbackProcessReconcileAt_ = std::chrono::steady_clock::now()
+        + std::chrono::seconds(300);
+
     if (config_.settings.showUnreadBadges)
     {
         toastSeen_.Load();
@@ -539,21 +608,52 @@ bool App::Initialize(HINSTANCE instance)
     window_.AddTrayIcon(MakeTrayIcon(GetSystemMetrics(SM_CXSMICON)), L"LightDock");
     trayService_.Initialize(instance_, icons_.Factory(), &icons_);
 
+    constexpr DWORD kHookFlags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
     minimizeHook_ = SetWinEventHook(
-        EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZESTART,
-        nullptr, &App::MinimizeEventProc, 0, 0,
-        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND,
+        nullptr, &App::MinimizeEventProc, 0, 0, kHookFlags);
+    foregroundHook_ = SetWinEventHook(
+        EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
+        nullptr, &App::WindowWinEventProc, 0, 0, kHookFlags);
+    // Use zero-noise top-level hooks + kernel-filtered RegisterShellHookWindow
+    // instead of EVENT_OBJECT_CREATE..HIDE / LOCATIONCHANGE APC floods.
+    windowLifecycleHook_ = nullptr;
+    windowStateHook_ = SetWinEventHook(
+        EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND,
+        nullptr, &App::WindowWinEventProc, 0, 0, kHookFlags);
+    windowCloakHook_ = SetWinEventHook(
+        EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED,
+        nullptr, &App::WindowWinEventProc, 0, 0, kHookFlags);
+
     if (config_.settings.genieMinimize)
     {
         GenieEffect::SetSystemMinimizeAnimation(false);
         GenieEffect::SetMinimizeInterceptHook(
             true, window_.Handle(), DockWindow::kGenieMinimizeRequest);
+        if (currentForegroundRoot_)
+        {
+            GenieEffect::NotifyForegroundWindow(currentForegroundRoot_);
+        }
     }
-    UpdateSearchHotkeyHook(window_.Handle(), config_.settings.searchHotkey);
+    GenieEffect::SetSearchHotkey(
+        window_.Handle(), DockWindow::kSearchHotkeyRequest,
+        config_.settings.searchHotkey);
+
+    SyncImeRawInputRegistration();
+    RefreshImeSwitcher(true);
+    SyncDirectoryWatches();
+    CheckFullscreen();
+
+    // Paint frame 0 immediately and arm passive input sensors.
+    Tick(0.0);
+    needsRender_ = false;
+    CheckPointer();
+    SyncInputSensors();
 
     // Give Explorer time to clean up stale reservations from older updaters
     // before validating our AppBar against the actual desktop work area.
-    initialAppBarRecoveryPending_ = !config_.settings.autoHide;
+    initialAppBarRecoveryPending_ =
+        !config_.settings.autoHide && !config_.settings.floatingMode;
     initialAppBarRecoveryAt_ = std::chrono::steady_clock::now()
         + std::chrono::milliseconds(1200);
 
@@ -562,12 +662,23 @@ bool App::Initialize(HINSTANCE instance)
 
 void App::Shutdown()
 {
-    if (minimizeHook_)
+    auto unhook = [](HWINEVENTHOOK& h)
     {
-        UnhookWinEvent(minimizeHook_);
-        minimizeHook_ = nullptr;
-    }
-    UpdateSearchHotkeyHook(nullptr, {});
+        if (h)
+        {
+            UnhookWinEvent(h);
+            h = nullptr;
+        }
+    };
+    unhook(minimizeHook_);
+    unhook(foregroundHook_);
+    unhook(windowLifecycleHook_);
+    unhook(windowStateHook_);
+    unhook(windowCloakHook_);
+
+    ClearDirectoryWatches();
+    ClearPinnedProcessWatches();
+    GenieEffect::SetSearchHotkey(nullptr, 0, {});
     GenieEffect::SetMinimizeInterceptHook(false, nullptr, 0);
     GenieEffect::ClearCache();
     GenieEffect::RestoreSystemMinimizeAnimation();
@@ -582,6 +693,7 @@ void App::Shutdown()
 
     items_.clear();
     pointers_.clear();
+    cachedImeProfiles_.clear();
 
     launcher_.Shutdown();
     windowPreview_.Shutdown();
@@ -675,6 +787,21 @@ std::unique_ptr<DockItem> App::CreateBuiltInDockItem(DockItemKind kind)
         item->iconSource = icons_.Inspect(item->targetPath, 256).icon;
         break;
 
+    case DockItemKind::ImeSwitcher:
+    {
+        item->id = L"__lightdock_ime";
+        item->name = UiText(L"输入法");
+        item->plate.enabled = true;
+        item->plate.custom = true;
+        item->plate.iconScale = 1.0f;
+        item->iconSource = CreateImeDockGlyph(icons_.Factory(), L"\u4E2D", true);
+        lastImeKey_.clear();
+        lastImeLayout_ = nullptr;
+        lastImeNative_ = -1;
+        lastImeLabel_.clear();
+        break;
+    }
+
     case DockItemKind::ClockWidget:
     default:
         item->kind = DockItemKind::ClockWidget;
@@ -701,6 +828,567 @@ bool App::HasBuiltInDockItem(DockItemKind kind) const
                        });
 }
 
+HWND App::TargetWindowForIme()
+{
+    HWND fg = GetForegroundWindow();
+    if (fg && fg != window_.Handle())
+    {
+        lastExternalForeground_ = fg;
+    }
+    if (lastExternalForeground_ && IsWindow(lastExternalForeground_))
+    {
+        return lastExternalForeground_;
+    }
+    return fg;
+}
+
+void App::QueryImeStatus(HWND target, HKL& layout, std::wstring& label,
+                         bool& isChineseIme, bool& nativeMode) const
+{
+    layout = nullptr;
+    if (target && IsWindow(target))
+    {
+        const DWORD tid = GetWindowThreadProcessId(target, nullptr);
+        if (tid != 0)
+        {
+            layout = GetKeyboardLayout(tid);
+        }
+    }
+    if (!layout)
+    {
+        layout = GetKeyboardLayout(0);
+    }
+
+    const LANGID langId = LOWORD(reinterpret_cast<uintptr_t>(layout));
+    const WORD primaryLang = PRIMARYLANGID(langId);
+    isChineseIme = (primaryLang == LANG_CHINESE);
+    nativeMode = isChineseIme;
+
+    if (isChineseIme && target && IsWindow(target))
+    {
+        HWND imeWnd = ImmGetDefaultIMEWnd(target);
+        if (imeWnd)
+        {
+            DWORD_PTR convMode = 0;
+            constexpr WPARAM kImcGetConversionMode = 0x0001;
+            if (SendMessageTimeoutW(imeWnd, WM_IME_CONTROL,
+                                    kImcGetConversionMode, 0,
+                                    SMTO_ABORTIFHUNG | SMTO_NOTIMEOUTIFNOTHUNG,
+                                    15, &convMode))
+            {
+                nativeMode = (convMode & IME_CMODE_NATIVE) != 0;
+            }
+        }
+        label = nativeMode ? L"\u4E2D" : L"\u82F1";
+        return;
+    }
+
+    if (primaryLang == LANG_ENGLISH)
+    {
+        label = L"EN";
+        return;
+    }
+    if (primaryLang == LANG_JAPANESE)
+    {
+        label = L"JP";
+        return;
+    }
+    if (primaryLang == LANG_KOREAN)
+    {
+        label = L"KO";
+        return;
+    }
+
+    wchar_t iso[16]{};
+    const LCID lcid = MAKELCID(langId, SORT_DEFAULT);
+    if (GetLocaleInfoW(lcid, LOCALE_SISO639LANGNAME, iso, ARRAYSIZE(iso)) > 0)
+    {
+        label = iso;
+        for (wchar_t& ch : label)
+        {
+            ch = static_cast<wchar_t>(towupper(ch));
+        }
+        if (label.size() > 2)
+        {
+            label.resize(2);
+        }
+    }
+    else
+    {
+        label = L"KB";
+    }
+}
+
+namespace
+{
+
+constexpr DWORD kTfIppFlagActive = 0x00000001;
+constexpr DWORD kTfIppFlagEnabled = 0x00000002;
+constexpr GUID kGuidTfCatTipKeyboard = {
+    0x34745c63, 0xb2f0, 0x4784,
+    {0x8b, 0x67, 0x5e, 0x12, 0xc8, 0x70, 0x1a, 0x31}
+};
+
+std::wstring FormatGuidString(const GUID& g)
+{
+    wchar_t buf[64]{};
+    StringFromGUID2(g, buf, ARRAYSIZE(buf));
+    return buf;
+}
+
+ComPtr<IWICBitmap> LoadImeProfileIcon(IWICImagingFactory* wic,
+                                      const CLSID& clsid,
+                                      LANGID langid,
+                                      const GUID& guidProfile)
+{
+    if (!wic)
+    {
+        return {};
+    }
+
+    const std::wstring cacheKey = FormatGuidString(clsid) + L"|"
+        + std::to_wstring(static_cast<unsigned int>(langid)) + L"|"
+        + FormatGuidString(guidProfile);
+    static std::vector<std::pair<std::wstring, ComPtr<IWICBitmap>>> sIconCache;
+    for (const auto& [k, bmp] : sIconCache)
+    {
+        if (k == cacheKey)
+        {
+            return bmp;
+        }
+    }
+
+    wchar_t keyPath[256]{};
+    swprintf(keyPath, ARRAYSIZE(keyPath),
+             L"SOFTWARE\\Microsoft\\CTF\\TIP\\%s\\LanguageProfile\\0x%08X\\%s",
+             FormatGuidString(clsid).c_str(),
+             static_cast<unsigned int>(langid),
+             FormatGuidString(guidProfile).c_str());
+
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, keyPath, 0, KEY_READ, &key)
+        != ERROR_SUCCESS)
+    {
+        if (sIconCache.size() < 64)
+        {
+            sIconCache.emplace_back(cacheKey, ComPtr<IWICBitmap>{});
+        }
+        return {};
+    }
+
+    wchar_t iconFile[MAX_PATH * 2]{};
+    DWORD fileSize = sizeof(iconFile);
+    DWORD fileType = 0;
+    const LONG fileRes = RegQueryValueExW(
+        key, L"IconFile", nullptr, &fileType,
+        reinterpret_cast<LPBYTE>(iconFile), &fileSize);
+
+    DWORD iconIndexRaw = 0;
+    DWORD idxSize = sizeof(iconIndexRaw);
+    DWORD idxType = 0;
+    RegQueryValueExW(key, L"IconIndex", nullptr, &idxType,
+                     reinterpret_cast<LPBYTE>(&iconIndexRaw), &idxSize);
+    RegCloseKey(key);
+
+    if (fileRes != ERROR_SUCCESS || iconFile[0] == L'\0')
+    {
+        if (sIconCache.size() < 64)
+        {
+            sIconCache.emplace_back(cacheKey, ComPtr<IWICBitmap>{});
+        }
+        return {};
+    }
+
+    wchar_t expanded[MAX_PATH * 2]{};
+    if (ExpandEnvironmentStringsW(iconFile, expanded, ARRAYSIZE(expanded)) == 0)
+    {
+        wcsncpy(expanded, iconFile, ARRAYSIZE(expanded) - 1);
+    }
+
+    HICON largeIcon = nullptr;
+    HICON smallIcon = nullptr;
+    const int iconIndex = static_cast<int>(static_cast<int32_t>(iconIndexRaw));
+    ExtractIconExW(expanded, iconIndex, &largeIcon, &smallIcon, 1);
+    HICON chosen = largeIcon ? largeIcon : smallIcon;
+    ComPtr<IWICBitmap> result;
+    if (chosen)
+    {
+        wic->CreateBitmapFromHICON(chosen, result.AddressOf());
+    }
+    if (largeIcon) DestroyIcon(largeIcon);
+    if (smallIcon) DestroyIcon(smallIcon);
+    if (sIconCache.size() >= 64)
+    {
+        sIconCache.erase(sIconCache.begin());
+    }
+    sIconCache.emplace_back(cacheKey, result);
+    return result;
+}
+
+std::wstring LanguageDisplayName(LANGID langid)
+{
+    wchar_t display[128]{};
+    const LCID lcid = MAKELCID(langid, SORT_DEFAULT);
+    if (GetLocaleInfoW(lcid, LOCALE_SLOCALIZEDDISPLAYNAME,
+                       display, ARRAYSIZE(display)) > 0)
+    {
+        return display;
+    }
+    if (GetLocaleInfoW(lcid, LOCALE_SENGLISHDISPLAYNAME,
+                       display, ARRAYSIZE(display)) > 0)
+    {
+        return display;
+    }
+    swprintf(display, ARRAYSIZE(display), L"0x%04X", langid);
+    return display;
+}
+
+std::wstring LanguageShortBadge(LANGID langid)
+{
+    const WORD primary = PRIMARYLANGID(langid);
+    if (primary == LANG_CHINESE) return L"\u4E2D";
+    if (primary == LANG_ENGLISH) return L"ENG";
+    if (primary == LANG_JAPANESE) return L"JPN";
+    if (primary == LANG_KOREAN) return L"KOR";
+
+    wchar_t iso[16]{};
+    const LCID lcid = MAKELCID(langid, SORT_DEFAULT);
+    if (GetLocaleInfoW(lcid, LOCALE_SISO639LANGNAME, iso, ARRAYSIZE(iso)) > 0)
+    {
+        std::wstring out = iso;
+        for (wchar_t& ch : out) ch = static_cast<wchar_t>(towupper(ch));
+        if (out.size() > 3) out.resize(3);
+        return out;
+    }
+    return L"KB";
+}
+
+bool SameTfProfile(const TF_INPUTPROCESSORPROFILE& a,
+                   const TF_INPUTPROCESSORPROFILE& b)
+{
+    if (a.dwProfileType != b.dwProfileType || a.langid != b.langid)
+    {
+        return false;
+    }
+    if (a.dwProfileType == TF_PROFILETYPE_INPUTPROCESSOR)
+    {
+        return IsEqualCLSID(a.clsid, b.clsid)
+            && IsEqualGUID(a.guidProfile, b.guidProfile);
+    }
+    return a.hkl == b.hkl;
+}
+
+} // namespace
+
+std::vector<App::ImeProfileEntry> App::EnumerateImeProfiles() const
+{
+    std::vector<ImeProfileEntry> result;
+
+    ComPtr<ITfInputProcessorProfiles> profiles;
+    if (FAILED(CoCreateInstance(CLSID_TF_InputProcessorProfiles, nullptr,
+                                CLSCTX_INPROC_SERVER,
+                                IID_ITfInputProcessorProfiles,
+                                reinterpret_cast<void**>(profiles.AddressOf()))))
+    {
+        return result;
+    }
+
+    ComPtr<ITfInputProcessorProfileMgr> mgr;
+    if (FAILED(profiles->QueryInterface(
+            IID_ITfInputProcessorProfileMgr,
+            reinterpret_cast<void**>(mgr.AddressOf()))))
+    {
+        return result;
+    }
+
+    TF_INPUTPROCESSORPROFILE activeProfile{};
+    const bool hasActive = SUCCEEDED(
+        mgr->GetActiveProfile(kGuidTfCatTipKeyboard, &activeProfile));
+
+    ComPtr<IEnumTfInputProcessorProfiles> enumerator;
+    if (FAILED(mgr->EnumProfiles(0, enumerator.AddressOf())))
+    {
+        return result;
+    }
+
+    TF_INPUTPROCESSORPROFILE prof{};
+    ULONG fetched = 0;
+    while (enumerator->Next(1, &prof, &fetched) == S_OK && fetched == 1)
+    {
+        if ((prof.dwFlags & kTfIppFlagEnabled) == 0)
+        {
+            continue;
+        }
+        if (prof.dwProfileType != TF_PROFILETYPE_INPUTPROCESSOR
+            && prof.dwProfileType != TF_PROFILETYPE_KEYBOARDLAYOUT)
+        {
+            continue;
+        }
+        if (prof.dwProfileType == TF_PROFILETYPE_INPUTPROCESSOR
+            && !IsEqualGUID(prof.catid, kGuidTfCatTipKeyboard))
+        {
+            continue;
+        }
+
+        ImeProfileEntry entry;
+        entry.profileType = prof.dwProfileType;
+        entry.langid = prof.langid;
+        entry.clsid = prof.clsid;
+        entry.guidProfile = prof.guidProfile;
+        entry.hkl = prof.hkl;
+        entry.languageName = LanguageDisplayName(prof.langid);
+        entry.isChineseIme = (PRIMARYLANGID(prof.langid) == LANG_CHINESE)
+            && (prof.dwProfileType == TF_PROFILETYPE_INPUTPROCESSOR);
+        entry.badge = LanguageShortBadge(prof.langid);
+        entry.isActive = hasActive
+            ? SameTfProfile(prof, activeProfile)
+            : ((prof.dwFlags & kTfIppFlagActive) != 0);
+
+        if (prof.dwProfileType == TF_PROFILETYPE_INPUTPROCESSOR)
+        {
+            BSTR desc = nullptr;
+            if (SUCCEEDED(profiles->GetLanguageProfileDescription(
+                    prof.clsid, prof.langid, prof.guidProfile, &desc))
+                && desc)
+            {
+                entry.profileName.assign(desc, SysStringLen(desc));
+                SysFreeString(desc);
+            }
+            if (entry.profileName.empty())
+            {
+                entry.profileName = entry.languageName;
+            }
+            entry.icon = LoadImeProfileIcon(
+                icons_.Factory(), prof.clsid, prof.langid, prof.guidProfile);
+            if (!entry.icon)
+            {
+                entry.icon = CreateImeDockGlyph(
+                    icons_.Factory(), entry.badge, entry.isChineseIme);
+            }
+        }
+        else
+        {
+            if (PRIMARYLANGID(prof.langid) == LANG_ENGLISH
+                && SUBLANGID(prof.langid) == SUBLANG_ENGLISH_US)
+            {
+                entry.profileName = UiText(L"美式键盘");
+            }
+            else
+            {
+                entry.profileName = entry.languageName;
+            }
+            entry.icon = CreateImeDockGlyph(
+                icons_.Factory(), entry.badge, false);
+        }
+
+        result.push_back(std::move(entry));
+    }
+
+    return result;
+}
+
+void App::EnsureImeProfilesCached(bool forceReload)
+{
+    if (imeProfilesCached_ && !forceReload)
+    {
+        // Still update active flag if we have a known active profile.
+        for (auto& p : cachedImeProfiles_)
+        {
+            if (!lastImeHasActiveProfile_)
+            {
+                break;
+            }
+            if (p.profileType == lastImeActiveType_ && p.langid == lastImeActiveLangId_)
+            {
+                p.isActive = (p.profileType == TF_PROFILETYPE_INPUTPROCESSOR)
+                    ? (IsEqualCLSID(p.clsid, lastImeActiveClsid_)
+                       && IsEqualGUID(p.guidProfile, lastImeActiveGuid_))
+                    : (p.hkl == lastImeActiveHkl_);
+            }
+            else
+            {
+                p.isActive = false;
+            }
+        }
+        return;
+    }
+
+    cachedImeProfiles_ = EnumerateImeProfiles();
+    imeProfilesCached_ = true;
+    for (const auto& p : cachedImeProfiles_)
+    {
+        if (p.isActive)
+        {
+            lastImeHasActiveProfile_ = true;
+            lastImeActiveType_ = p.profileType;
+            lastImeActiveLangId_ = p.langid;
+            lastImeActiveClsid_ = p.clsid;
+            lastImeActiveGuid_ = p.guidProfile;
+            lastImeActiveHkl_ = p.hkl;
+            break;
+        }
+    }
+}
+
+void App::SyncImeRawInputRegistration()
+{
+    window_.SetImeRawInputMonitoring(HasBuiltInDockItem(DockItemKind::ImeSwitcher));
+}
+
+void App::RefreshImeSwitcher(bool force)
+{
+    DockItem* imeItem = nullptr;
+    for (const auto& item : items_)
+    {
+        if (item->kind == DockItemKind::ImeSwitcher)
+        {
+            imeItem = item.get();
+            break;
+        }
+    }
+    if (!imeItem)
+    {
+        return;
+    }
+
+    HWND target = TargetWindowForIme();
+    HKL layout = nullptr;
+    std::wstring label;
+    bool isChinese = false;
+    bool nativeMode = false;
+    QueryImeStatus(target, layout, label, isChinese, nativeMode);
+    const int nativeState = isChinese ? (nativeMode ? 1 : 0) : -1;
+
+    EnsureImeProfilesCached(false);
+
+    // Query TSF GetActiveProfile ONLY when HKL changed, a profile-switch key
+    // combo was pressed, or force == true — never on idle or simple Shift
+    // Chinese/English conversion toggles!
+    if (force || imeProfileQueryNeeded_ || layout != lastImeLayout_)
+    {
+        imeProfileQueryNeeded_ = false;
+        static ComPtr<ITfInputProcessorProfileMgr> sProfileMgr;
+        if (!sProfileMgr)
+        {
+            ComPtr<ITfInputProcessorProfiles> profiles;
+            if (SUCCEEDED(CoCreateInstance(
+                    CLSID_TF_InputProcessorProfiles, nullptr,
+                    CLSCTX_INPROC_SERVER,
+                    IID_ITfInputProcessorProfiles,
+                    reinterpret_cast<void**>(profiles.AddressOf())))
+                && profiles)
+            {
+                profiles->QueryInterface(
+                    IID_ITfInputProcessorProfileMgr,
+                    reinterpret_cast<void**>(sProfileMgr.AddressOf()));
+            }
+        }
+
+        TF_INPUTPROCESSORPROFILE activeProf{};
+        if (sProfileMgr && SUCCEEDED(
+                sProfileMgr->GetActiveProfile(kGuidTfCatTipKeyboard, &activeProf)))
+        {
+            lastImeHasActiveProfile_ = true;
+            lastImeActiveType_ = activeProf.dwProfileType;
+            lastImeActiveLangId_ = activeProf.langid;
+            lastImeActiveClsid_ = activeProf.clsid;
+            lastImeActiveGuid_ = activeProf.guidProfile;
+            lastImeActiveHkl_ = activeProf.hkl;
+
+            bool matchedExisting = false;
+            for (auto& p : cachedImeProfiles_)
+            {
+                const bool same = (p.profileType == activeProf.dwProfileType
+                    && p.langid == activeProf.langid)
+                    && ((p.profileType == TF_PROFILETYPE_INPUTPROCESSOR)
+                        ? (IsEqualCLSID(p.clsid, activeProf.clsid)
+                           && IsEqualGUID(p.guidProfile, activeProf.guidProfile))
+                        : (p.hkl == activeProf.hkl));
+                p.isActive = same;
+                if (same)
+                {
+                    matchedExisting = true;
+                }
+            }
+            if (!matchedExisting)
+            {
+                EnsureImeProfilesCached(true);
+            }
+        }
+    }
+
+    const ImeProfileEntry* active = nullptr;
+    for (const auto& p : cachedImeProfiles_)
+    {
+        if (p.isActive)
+        {
+            active = &p;
+            break;
+        }
+    }
+
+    std::wstring key = active
+        ? (std::to_wstring(active->profileType) + L"|"
+           + std::to_wstring(active->langid) + L"|"
+           + FormatGuidString(active->clsid) + L"|"
+           + FormatGuidString(active->guidProfile) + L"|"
+           + std::to_wstring(reinterpret_cast<uintptr_t>(active->hkl)) + L"|"
+           + std::to_wstring(nativeState))
+        : (L"hkl|" + std::to_wstring(reinterpret_cast<uintptr_t>(layout))
+           + L"|" + std::to_wstring(nativeState) + L"|" + label);
+
+    if (!force && key == lastImeKey_)
+    {
+        lastImeLayout_ = layout;
+        lastImeNative_ = nativeState;
+        return;
+    }
+
+    lastImeKey_ = key;
+    lastImeLayout_ = layout;
+    lastImeNative_ = nativeState;
+    lastImeLabel_ = active ? active->profileName : label;
+
+    if (active)
+    {
+        if (imeItem->iconFile.empty())
+        {
+            if (active->isChineseIme && !nativeMode)
+            {
+                imeItem->iconSource = CreateImeDockGlyph(
+                    icons_.Factory(), L"\u82F1", false);
+            }
+            else if (active->icon)
+            {
+                imeItem->iconSource = active->icon;
+            }
+            else
+            {
+                imeItem->iconSource = CreateImeDockGlyph(
+                    icons_.Factory(), active->badge, active->isChineseIme);
+            }
+            imeItem->icon.Reset();
+            imeItem->iconBitmapScale = 0.0f;
+            imeItem->iconCornerFraction = -1.0f;
+        }
+        imeItem->name = active->profileName;
+    }
+    else
+    {
+        if (imeItem->iconFile.empty())
+        {
+            imeItem->iconSource = CreateImeDockGlyph(
+                icons_.Factory(), label, isChinese && nativeMode);
+            imeItem->icon.Reset();
+            imeItem->iconBitmapScale = 0.0f;
+            imeItem->iconCornerFraction = -1.0f;
+        }
+        imeItem->name = std::wstring(UiText(L"输入法")) + L" (" + label + L")";
+    }
+    needsRender_ = true;
+    WakeAnimation();
+}
+
 void App::RefreshClock()
 {
     SYSTEMTIME st{};
@@ -713,8 +1401,10 @@ void App::RefreshClock()
         + static_cast<int>(st.wMonth) * 100
         + static_cast<int>(st.wDay);
 
+    const bool perSecondClock = config_.settings.clockAnalog
+        && config_.settings.analogClockColors.showSecondHand;
     if (hour == clockHour_ && minute == clockMinute_ && day == clockDay_
-        && (!config_.settings.clockAnalog || second == clockSecond_))
+        && (!perSecondClock || second == clockSecond_))
     {
         return;
     }
@@ -831,7 +1521,7 @@ void App::RefreshDownloadStack()
             if (count == 3) break;
         }
         return result;
-    });
+    }, window_.Handle());
 }
 
 void App::ReloadTrashIcons()
@@ -903,13 +1593,11 @@ void App::RefreshTrash(bool force)
         }
     }
 
-    if (force)
+    const bool needQuery = force || trashItemCount_ < 0
+        || (nextTrashQuery_.time_since_epoch().count() != 0 && now >= nextTrashQuery_);
+    if (!trashQuery_.valid() && needQuery)
     {
         nextTrashQuery_ = {};
-    }
-
-    if (!trashQuery_.valid() && now >= nextTrashQuery_)
-    {
         trashQuery_ = QueueShellQuery<std::pair<int64_t, int64_t>>([]() -> std::pair<int64_t, int64_t>
         {
             SHQUERYRBINFO info{};
@@ -919,8 +1607,7 @@ void App::RefreshTrash(bool force)
                 return {-1, -1};
             }
             return {info.i64NumItems, info.i64Size};
-        });
-        nextTrashQuery_ = now + std::chrono::seconds(10);
+        }, window_.Handle());
         trashBurstDeadline_ = {};
     }
 
@@ -1066,7 +1753,13 @@ void App::ToggleBuiltInDockApp(DockItemKind kind)
     {
         RefreshTrash(true);
     }
+    else if (kind == DockItemKind::ImeSwitcher)
+    {
+        SyncImeRawInputRegistration();
+        RefreshImeSwitcher(true);
+    }
 
+    SyncDirectoryWatches();
     SaveConfiguration();
     UpdateSurfaceAndGeometry();
     RepositionWindow();
@@ -1102,7 +1795,8 @@ void App::LoadItems()
              || kind == DockItemKind::SearchButton
              || kind == DockItemKind::SystemTray
              || kind == DockItemKind::SystemSettings
-             || kind == DockItemKind::FileExplorer)
+             || kind == DockItemKind::FileExplorer
+             || kind == DockItemKind::ImeSwitcher)
             && !entry.iconFile.empty())
         {
             const std::wstring customPath = cacheDirectory + L"\\" + entry.iconFile;
@@ -1171,6 +1865,11 @@ void App::LoadItems()
         if (entry.id == L"__lightdock_tray")
         {
             addBuiltInFromEntry(DockItemKind::SystemTray, entry);
+            continue;
+        }
+        if (entry.id == L"__lightdock_ime")
+        {
+            addBuiltInFromEntry(DockItemKind::ImeSwitcher, entry);
             continue;
         }
         if (entry.isCollection)
@@ -1648,6 +2347,16 @@ void App::RemoveApplication(size_t index)
         }
     }
 
+    if (removedKind == DockItemKind::ImeSwitcher)
+    {
+        SyncImeRawInputRegistration();
+    }
+    if (removedKind == DockItemKind::DownloadsWidget
+        || removedKind == DockItemKind::Collection)
+    {
+        SyncDirectoryWatches();
+    }
+
     SaveConfiguration();
     UpdateSurfaceAndGeometry();
     RepositionWindow();
@@ -1730,6 +2439,12 @@ void App::LaunchApplication(size_t index, bool forceNewInstance)
     if (item.kind == DockItemKind::SystemTray)
     {
         ToggleCustomTrayPopup(static_cast<int>(index));
+        return;
+    }
+
+    if (item.kind == DockItemKind::ImeSwitcher)
+    {
+        ShowImeMenu(index);
         return;
     }
 
@@ -2294,6 +3009,39 @@ void App::UpdateSurfaceAndGeometry()
     const int physicalHeight = config_.settings.dockEdge == DockEdge::Left
             || config_.settings.dockEdge == DockEdge::Right
         ? geometry_.surfaceWidth : geometry_.surfaceHeight;
+
+    // Restrict the main GPU composition swapchain strictly to the active Dock
+    // bar + magnification + bounce + shadow band (excluding empty tooltip air).
+    {
+        const float scaleOverflow = (metrics_.magnification - 1.0f) * metrics_.iconSize;
+        const float activeHeadroom = scaleOverflow + 52.0f * metrics_.dpiScale;
+        const float shadowPad = 32.0f * metrics_.dpiScale;
+        const bool expandDownInLogical = (config_.settings.dockEdge != DockEdge::Bottom);
+        const float barLogicalTop = expandDownInLogical
+            ? (std::max)(0.0f, geometry_.panelY - shadowPad)
+            : (std::max)(0.0f, geometry_.panelY - activeHeadroom);
+        const float barLogicalBottom = expandDownInLogical
+            ? (std::min)(static_cast<float>(geometry_.surfaceHeight),
+                         geometry_.panelY + geometry_.panelHeight + activeHeadroom)
+            : (std::min)(static_cast<float>(geometry_.surfaceHeight),
+                         geometry_.panelY + geometry_.panelHeight + shadowPad);
+        const float halfMaxW = geometry_.maxPanelWidth * 0.5f + shadowPad + 24.0f * metrics_.dpiScale;
+        const float centerLogicalX = static_cast<float>(geometry_.surfaceWidth) * 0.5f;
+        const D2D1_RECT_F barLogical = D2D1::RectF(
+            (std::max)(0.0f, centerLogicalX - halfMaxW),
+            barLogicalTop,
+            (std::min)(static_cast<float>(geometry_.surfaceWidth), centerLogicalX + halfMaxW),
+            barLogicalBottom);
+        const D2D1_RECT_F barPhysF = dockTransform_.ToPhysical(barLogical);
+        const RECT barPhys{
+            (std::max)(0L, static_cast<LONG>(std::floor(barPhysF.left))),
+            (std::max)(0L, static_cast<LONG>(std::floor(barPhysF.top))),
+            (std::min)(static_cast<LONG>(physicalWidth), static_cast<LONG>(std::ceil(barPhysF.right))),
+            (std::min)(static_cast<LONG>(physicalHeight), static_cast<LONG>(std::ceil(barPhysF.bottom))),
+        };
+        renderer_.SetActiveBarRect(barPhys);
+    }
+
     if (!renderer_.Resize(physicalWidth, physicalHeight))
     {
         return;
@@ -2344,8 +3092,10 @@ void App::RepositionWindow(bool forceAppBarPositionUpdate)
         return;
     }
 
+    const bool overlayMode =
+        config_.settings.autoHide || config_.settings.floatingMode;
     const int gap = static_cast<int>(std::round(kBottomGap * dockScale_));
-    if (config_.settings.autoHide || exitRequested_)
+    if (overlayMode || exitRequested_)
     {
         window_.RemoveAppBarReservation();
     }
@@ -2401,10 +3151,12 @@ void App::UpdateDockWindowPosition()
         && work.bottom <= monitorRect.bottom
         && work.right - work.left > monitorWidth / 2
         && work.bottom - work.top > monitorHeight / 2;
-    RECT anchorRect = (!config_.settings.autoHide && validWork)
+    const bool overlayMode =
+        config_.settings.autoHide || config_.settings.floatingMode;
+    RECT anchorRect = (!overlayMode && validWork)
         ? work : monitorRect;
 
-    if (!config_.settings.autoHide)
+    if (!overlayMode)
     {
         // The physical Dock panel occupies our AppBar reservation.
         // Use the RECT that Explorer *approved* in ABM_SETPOS, not rcWork:
@@ -2505,46 +3257,104 @@ void App::UpdateDockWindowPosition()
     }
 
     const int gap = static_cast<int>(std::round(kBottomGap * dockScale_));
+    const int extraGap = config_.settings.floatingMode
+        ? static_cast<int>(std::round(
+              std::clamp(config_.settings.dockEdgeOffset, 0, 160) * dockScale_))
+        : 0;
+    const int overlayGap = gap + extraGap;
     int x = anchorRect.left
         + ((anchorRect.right - anchorRect.left) - width) / 2;
     int y = anchorRect.bottom
         - static_cast<int>(std::round(geometry_.panelY));
 
+    const float basePanelW = geometry_.basePanelWidth > 0.0f
+        ? geometry_.basePanelWidth
+        : static_cast<float>(vertical ? height : width);
+    const float basePanelX =
+        (static_cast<float>(geometry_.surfaceWidth) - basePanelW) * 0.5f;
+    const float posT = ClampF(config_.settings.dockPosition, 0.0f, 1.0f);
+
     switch (config_.settings.dockEdge)
     {
     case DockEdge::Top:
-        y = config_.settings.autoHide
-            ? anchorRect.top + gap
+        if (config_.settings.floatingMode)
+        {
+            const int minX = anchorRect.left
+                - static_cast<int>(std::round(basePanelX));
+            const int maxX = anchorRect.right
+                - static_cast<int>(std::round(basePanelX + basePanelW));
+            x = maxX >= minX
+                ? minX + static_cast<int>(std::lround((maxX - minX) * posT))
+                : anchorRect.left + ((anchorRect.right - anchorRect.left) - width) / 2;
+        }
+        y = overlayMode
+            ? anchorRect.top + overlayGap
                 - static_cast<int>(std::round(geometry_.panelY))
             : anchorRect.top - static_cast<int>(std::round(
                 geometry_.panelY + geometry_.panelHeight));
         break;
     case DockEdge::Left:
-        x = config_.settings.autoHide
-            ? anchorRect.left + gap
+        x = overlayMode
+            ? anchorRect.left + overlayGap
                 - static_cast<int>(std::round(geometry_.panelY))
             : anchorRect.left - static_cast<int>(std::round(
                 geometry_.panelY + geometry_.panelHeight));
-        y = anchorRect.top
-            + ((anchorRect.bottom - anchorRect.top) - height) / 2;
+        if (config_.settings.floatingMode)
+        {
+            const int minY = anchorRect.top
+                - static_cast<int>(std::round(basePanelX));
+            const int maxY = anchorRect.bottom
+                - static_cast<int>(std::round(basePanelX + basePanelW));
+            y = maxY >= minY
+                ? minY + static_cast<int>(std::lround((maxY - minY) * posT))
+                : anchorRect.top + ((anchorRect.bottom - anchorRect.top) - height) / 2;
+        }
+        else
+        {
+            y = anchorRect.top
+                + ((anchorRect.bottom - anchorRect.top) - height) / 2;
+        }
         break;
     case DockEdge::Right:
-        x = config_.settings.autoHide
-            ? anchorRect.right - gap - width
+        x = overlayMode
+            ? anchorRect.right - overlayGap - width
                 + static_cast<int>(std::round(geometry_.panelY))
             : anchorRect.right - width
                 + static_cast<int>(std::round(geometry_.panelY
                                                + geometry_.panelHeight));
-        y = anchorRect.top
-            + ((anchorRect.bottom - anchorRect.top) - height) / 2;
+        if (config_.settings.floatingMode)
+        {
+            const int minY = anchorRect.top
+                - static_cast<int>(std::round(basePanelX));
+            const int maxY = anchorRect.bottom
+                - static_cast<int>(std::round(basePanelX + basePanelW));
+            y = maxY >= minY
+                ? minY + static_cast<int>(std::lround((maxY - minY) * posT))
+                : anchorRect.top + ((anchorRect.bottom - anchorRect.top) - height) / 2;
+        }
+        else
+        {
+            y = anchorRect.top
+                + ((anchorRect.bottom - anchorRect.top) - height) / 2;
+        }
         break;
     case DockEdge::Bottom:
     default:
-        if (config_.settings.autoHide)
+        if (config_.settings.floatingMode)
+        {
+            const int minX = anchorRect.left
+                - static_cast<int>(std::round(basePanelX));
+            const int maxX = anchorRect.right
+                - static_cast<int>(std::round(basePanelX + basePanelW));
+            x = maxX >= minX
+                ? minX + static_cast<int>(std::lround((maxX - minX) * posT))
+                : anchorRect.left + ((anchorRect.right - anchorRect.left) - width) / 2;
+        }
+        if (overlayMode)
         {
             const int panelBottom = static_cast<int>(
                 std::round(geometry_.panelY + geometry_.panelHeight));
-            y = anchorRect.bottom - gap - panelBottom;
+            y = anchorRect.bottom - overlayGap - panelBottom;
         }
         break;
     }
@@ -2563,7 +3373,14 @@ void App::UpdateDockWindowPosition()
     x += static_cast<int>(std::lround((hiddenX - x) * hiddenProgress));
     y += static_cast<int>(std::lround((hiddenY - y) * hiddenProgress));
 
-    window_.SetBounds(x, y, width, height);
+    window_.SetBounds(x, y, width, height,
+                      (overlayMode || hiddenProgress > 0.0001f)
+                          ? &monitorRect
+                          : nullptr);
+    if (renderer_.IsDirectComposition())
+    {
+        renderer_.PresentComposition(window_.SourceOrigin());
+    }
 }
 
 void App::OnAppBarChanged()
@@ -2591,6 +3408,48 @@ void App::SetFullscreenVisibilityTarget(float target)
     hideAnimationActive_ = true;
     fullscreenVisibility_.target = target;
 }
+
+namespace
+{
+
+bool IsFullscreenExcludedProcess(const std::wstring& exeName,
+                                 const std::wstring& exclusions)
+{
+    if (exeName.empty() || exclusions.empty())
+    {
+        return false;
+    }
+
+    size_t start = 0;
+    while (start < exclusions.size())
+    {
+        const size_t sep = exclusions.find_first_of(L",;\r\n", start);
+        std::wstring token = (sep == std::wstring::npos)
+            ? exclusions.substr(start)
+            : exclusions.substr(start, sep - start);
+        start = (sep == std::wstring::npos) ? exclusions.size() : sep + 1;
+
+        while (!token.empty() && iswspace(token.front())) token.erase(token.begin());
+        while (!token.empty() && iswspace(token.back())) token.pop_back();
+        if (token.empty())
+        {
+            continue;
+        }
+
+        if (EqualsIgnoreCase(exeName, token))
+        {
+            return true;
+        }
+        if (token.find(L'.') == std::wstring::npos
+            && EqualsIgnoreCase(exeName, token + L".exe"))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
 
 void App::CheckFullscreen()
 {
@@ -2622,7 +3481,12 @@ void App::CheckFullscreen()
                 || wcscmp(className, L"Shell_TrayWnd") == 0
                 || wcscmp(className, L"Shell_SecondaryTrayWnd") == 0;
 
-            if (!shellSurface)
+            const bool excludedProcess = !shellSurface
+                && IsFullscreenExcludedProcess(
+                    WindowProcessName(root),
+                    config_.settings.fullscreenExclusions);
+
+            if (!shellSurface && !excludedProcess)
             {
                 MONITORINFO monitorInfo{};
                 monitorInfo.cbSize = sizeof(monitorInfo);
@@ -2642,7 +3506,8 @@ void App::CheckFullscreen()
                     if (coversMonitor)
                     {
                         fullscreenCandidate = IsFullscreenWindow(
-                            root, monitorInfo, config_.settings.autoHide);
+                            root, monitorInfo,
+                            config_.settings.autoHide || config_.settings.floatingMode);
                     }
                 }
             }
@@ -2663,11 +3528,21 @@ void App::CheckFullscreen()
         fullscreenCandidateChecks_ = 0;
     }
 
+    const auto now = std::chrono::steady_clock::now();
+    if (fullscreenCandidate && !fullscreenActive_ && fullscreenCandidateChecks_ < 2)
+    {
+        fullscreenVerifyPending_ = true;
+        fullscreenVerifyAt_ = now + std::chrono::milliseconds(250);
+    }
+    else
+    {
+        fullscreenVerifyPending_ = false;
+    }
+
     const bool fullscreen = fullscreenActive_
         ? fullscreenCandidate
         : fullscreenCandidateChecks_ >= 2;
 
-    const auto now = std::chrono::steady_clock::now();
     if (fullscreen != fullscreenActive_)
     {
         fullscreenActive_ = fullscreen;
@@ -2922,7 +3797,7 @@ void App::CheckDisplayChange()
         && std::chrono::steady_clock::now() >= initialAppBarRecoveryAt_)
     {
         initialAppBarRecoveryPending_ = false;
-        if (!config_.settings.autoHide && !exitRequested_)
+        if (!config_.settings.autoHide && !config_.settings.floatingMode && !exitRequested_)
         {
             // Removing a healthy AppBar forces Explorer and maximized windows
             // to reflow twice. Repair only a missing or mismatched reservation.
@@ -2963,7 +3838,7 @@ void App::CheckDisplayChange()
         // area while our cached reservation dimensions stayed the same.
         RepositionWindow(true);
     }
-    else if (!config_.settings.autoHide && !exitRequested_)
+    else if (!config_.settings.autoHide && !config_.settings.floatingMode && !exitRequested_)
     {
         RECT approved{};
         if (!window_.GetAppBarReservationBounds(approved))
@@ -3061,10 +3936,21 @@ void App::EnsureTaskbarShowHook(bool enable)
     {
         if (!taskbarShowHook_)
         {
+            DWORD explorerPid = 0;
+            if (!hiddenTaskbars_.empty() && hiddenTaskbars_.front().hwnd)
+            {
+                GetWindowThreadProcessId(hiddenTaskbars_.front().hwnd, &explorerPid);
+            }
+            else if (HWND realTray = TrayService::RealExplorerTray())
+            {
+                GetWindowThreadProcessId(realTray, &explorerPid);
+            }
+            // Kernel-filter EVENT_OBJECT_SHOW strictly to explorer.exe PID so
+            // other processes never wake LightDock's UI thread via WinEvent APCs.
             taskbarShowHook_ = SetWinEventHook(
                 EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW,
                 nullptr, &App::TaskbarShowEventProc,
-                0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+                explorerPid, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         }
     }
     else if (taskbarShowHook_)
@@ -3854,6 +4740,7 @@ void App::Tick(double dt)
     const bool dockReadyForTooltip = !config_.settings.autoHide
         || (fullscreenVisibility_.target >= 0.999f
             && fullscreenVisibility_.value >= 0.98f);
+    const bool hadWindowMenu = windowMenuVisible_;
     const bool pointerOnWindowMenu =
         PointInWindowMenu(mousePhysicalX_, mousePhysicalY_);
 
@@ -3948,6 +4835,15 @@ void App::Tick(double dt)
         }
     }
 
+    // During the crossing grace period the preview keeps the dock interactive.
+    // Its delayed close may be the last event before idle, with no mouse move
+    // left to restore click-through and the passive input sensor.
+    if (hadWindowMenu && !windowMenuVisible_ && !modal_ && !externalDragActive_
+        && draggingIndex_ < 0 && pressedIndex_ < 0)
+    {
+        CheckPointer();
+    }
+
     if (tooltipIndex >= 0
         && tooltipIndex < static_cast<int>(items_.size())
         && !canExpandWindows)
@@ -4024,6 +4920,10 @@ void App::Tick(double dt)
         > 0.0001f)
     {
         UpdateDockWindowPosition();
+        if (renderer_.IsDirectComposition())
+        {
+            renderer_.PresentComposition(window_.SourceOrigin());
+        }
     }
     if (hideAnimationActive_ || !fullscreenVisibility_.Settled(fullscreenSpring))
     {
@@ -4336,7 +5236,7 @@ void App::Render()
                 useMiddle,
                 middle);
 
-            const bool clipped = renderer_.PushRoundedClip(
+            const bool clipped = (clockFill > 1.08f) && renderer_.PushRoundedClip(
                 D2D1::RoundedRect(plate, baseRadius * visualScale,
                                   baseRadius * visualScale));
             if (!config_.settings.clockAnalog)
@@ -4467,9 +5367,10 @@ void App::Render()
                 ? ((0.5f * (topLuma + botLuma) > 0.58f) && (plateOpacity >= 0.35f))
                 : false;
 
-            const bool clipped = plateOn && renderer_.PushRoundedClip(
-                D2D1::RoundedRect(plate, baseRadius * visualScale,
-                                  baseRadius * visualScale));
+            const bool clipped = plateOn && (gridFill > 1.02f)
+                && renderer_.PushRoundedClip(
+                    D2D1::RoundedRect(plate, baseRadius * visualScale,
+                                      baseRadius * visualScale));
             auto placeholder = PlateColor(item->collectionColors.placeholder,
                                           D2D1::ColorF(1.0f, 1.0f, 1.0f));
             placeholder.a = item->collectionColors.placeholderOpacity;
@@ -4503,8 +5404,15 @@ void App::Render()
             continue;
         }
 
+        const bool skipRoundedClip = !plateOn
+            && item->kind == DockItemKind::FileExplorer;
+        const float plateCornerFraction = skipRoundedClip
+            ? 0.0f
+            : ((backdrop.cornerRadius * dockScale_)
+               / (std::max)(1.0f, metrics_.iconSize));
+
         if (!item->EnsureIconBitmap(renderer_.Target(), renderer_.Wic(),
-                                    displaySize, 0.0f, iconFill))
+                                    displaySize, plateCornerFraction, iconFill))
         {
             continue;
         }
@@ -4550,24 +5458,11 @@ void App::Render()
 
         const float iconSize = size * iconFill;
         const float iconTop = plate.top + (size - iconSize) * 0.5f;
-        const bool skipRoundedClip = !plateOn
-            && item->kind == DockItemKind::FileExplorer;
-        if (!skipRoundedClip
-            && !renderer_.PushRoundedClip(D2D1::RoundedRect(
-                plate, baseRadius * visualScale,
-                baseRadius * visualScale)))
-        {
-            continue;
-        }
         renderer_.DrawIcon(item->icon.Get(),
             D2D1::RectF(item->centerX - iconSize * 0.5f,
                         iconTop,
                         item->centerX + iconSize * 0.5f,
                         iconTop + iconSize));
-        if (!skipRoundedClip)
-        {
-            renderer_.PopClip();
-        }
 
         // Crisp, uniform hairline contour around the clipped tile so dark
         // full-bleed icons stay cleanly separated from a dark Dock panel.
@@ -4897,19 +5792,10 @@ void App::Render()
                 ? item->baselineBottom - item->size
                     - metrics_.paddingY * 0.5f
                 : geometry_.indicatorCenterY;
-        const size_t dotCount = (config_.settings.multiWindowDots
-                                 && item->windows.size() > 1)
-            ? (std::min)(item->windows.size(), size_t{3})
-            : size_t{1};
-        const float dotGap = dot * 1.65f;
-        const float totalSpan = static_cast<float>(dotCount - 1) * dotGap;
-        const float startX = item->centerX - totalSpan * 0.5f;
-        for (size_t d = 0; d < dotCount; ++d)
-        {
-            renderer_.DrawIndicator(
-                startX + static_cast<float>(d) * dotGap - dot * 0.5f,
-                indicatorY - dot * 0.5f, dot);
-        }
+        // Always render a single running indicator dot per icon.
+        renderer_.DrawIndicator(
+            item->centerX - dot * 0.5f,
+            indicatorY - dot * 0.5f, dot);
     }
 
     for (const auto& item : items_)
@@ -4941,7 +5827,10 @@ void App::Render()
         return;
     }
 
-    if (window_.Present(renderer_.SurfaceDC(), renderer_.Width(), renderer_.Height()))
+    const bool presented = renderer_.IsDirectComposition()
+        ? renderer_.PresentComposition(window_.SourceOrigin())
+        : window_.Present(renderer_.SurfaceDC(), renderer_.Width(), renderer_.Height());
+    if (presented)
     {
         const auto& settings = config_.settings;
         const auto panel = dockTransform_.ToPhysical(D2D1::RectF(
@@ -4950,6 +5839,18 @@ void App::Render()
         window_.UpdateGlass(settings.frostedGlass && settings.backgroundOpacity < 1.0f,
                             fullscreenVisibility_.value > 0.0f, panel, metrics_.cornerRadius);
     }
+
+    // When an auto-hidden dock finishes revealing without the pointer ever
+    // entering the panel, evaluate CheckPointer once so autoHideDelayMs arms.
+    if (config_.settings.autoHide && !fullscreenActive_
+        && fullscreenVisibility_.value > 0.95f
+        && !mouseActive_ && !autoHideHidePending_
+        && !settingsWindowOpen_ && !launcher_.Visible()
+        && !collectionMenuOpen_ && !trayService_.IsPopupOpen())
+    {
+        CheckPointer();
+    }
+    SyncInputSensors();
 }
 
 
@@ -5040,21 +5941,21 @@ void App::CheckPointer()
         switch (config_.settings.dockEdge)
         {
         case DockEdge::Top:
-            atEdge = cursor.x >= monitorRect.left && cursor.x <= monitorRect.right
+            atEdge = cursor.x >= monitorRect.left && cursor.x < monitorRect.right
                 && cursor.y >= monitorRect.top && cursor.y <= monitorRect.top + revealBand;
             break;
         case DockEdge::Left:
-            atEdge = cursor.y >= monitorRect.top && cursor.y <= monitorRect.bottom
+            atEdge = cursor.y >= monitorRect.top && cursor.y < monitorRect.bottom
                 && cursor.x >= monitorRect.left && cursor.x <= monitorRect.left + revealBand;
             break;
         case DockEdge::Right:
-            atEdge = cursor.y >= monitorRect.top && cursor.y <= monitorRect.bottom
-                && cursor.x <= monitorRect.right && cursor.x >= monitorRect.right - revealBand;
+            atEdge = cursor.y >= monitorRect.top && cursor.y < monitorRect.bottom
+                && cursor.x < monitorRect.right && cursor.x >= monitorRect.right - revealBand;
             break;
         case DockEdge::Bottom:
         default:
-            atEdge = cursor.x >= monitorRect.left && cursor.x <= monitorRect.right
-                && cursor.y >= monitorRect.bottom - revealBand && cursor.y <= monitorRect.bottom;
+            atEdge = cursor.x >= monitorRect.left && cursor.x < monitorRect.right
+                && cursor.y >= monitorRect.bottom - revealBand && cursor.y < monitorRect.bottom;
             break;
         }
 
@@ -5155,9 +6056,10 @@ void App::CheckPointer()
                     && cursor.y <= dockSpanEnd + revealSpanPad
                 : cursor.x >= dockSpanStart - revealSpanPad
                     && cursor.x <= dockSpanEnd + revealSpanPad;
+            const bool inTargetMonitor = PtInRect(&monitorRect, cursor) != FALSE;
             bool atRevealEdge = false;
             RECT indicatorRect{};
-            if (window_.GetHideIndicatorBounds(indicatorRect))
+            if (inTargetMonitor && window_.GetHideIndicatorBounds(indicatorRect))
             {
                 const LONG pad = (std::max)(4L, static_cast<LONG>(
                     std::lround(5.0f * dockScale_)));
@@ -5169,7 +6071,7 @@ void App::CheckPointer()
                     atRevealEdge = true;
                 }
             }
-            if (!atRevealEdge)
+            if (inTargetMonitor && !atRevealEdge)
             {
                 switch (config_.settings.dockEdge)
                 {
@@ -5185,14 +6087,14 @@ void App::CheckPointer()
                     break;
                 case DockEdge::Right:
                     atRevealEdge = alongDock
-                        && cursor.x <= monitorRect.right
+                        && cursor.x < monitorRect.right
                         && cursor.x >= monitorRect.right - revealBand;
                     break;
                 case DockEdge::Bottom:
                 default:
                     atRevealEdge = alongDock
                         && cursor.y >= monitorRect.bottom - revealBand
-                        && cursor.y <= monitorRect.bottom;
+                        && cursor.y < monitorRect.bottom;
                     break;
                 }
             }
@@ -5203,8 +6105,9 @@ void App::CheckPointer()
             // off the 8 px screen edge toward the icons mid-animation—or
             // pausing in the bottom gap—from cancelling the reveal.
             bool inRevealedCorridor = false;
-            if (fullscreenVisibility_.target >= 0.5f
-                || fullscreenVisibility_.value > 0.01f)
+            if (inTargetMonitor
+                && (fullscreenVisibility_.target >= 0.5f
+                    || fullscreenVisibility_.value > 0.01f))
             {
                 const LONG corridorPad = (std::max)(8L, static_cast<LONG>(
                     std::lround(metrics_.hitMargin)));
@@ -5232,19 +6135,19 @@ void App::CheckPointer()
                     break;
                 case DockEdge::Right:
                     inRevealedCorridor = alongCorridor
-                        && cursor.x <= monitorRect.right
+                        && cursor.x < monitorRect.right
                         && cursor.x >= monitorRect.right - corridorDepth;
                     break;
                 case DockEdge::Bottom:
                 default:
                     inRevealedCorridor = alongCorridor
                         && cursor.y >= monitorRect.bottom - corridorDepth
-                        && cursor.y <= monitorRect.bottom;
+                        && cursor.y < monitorRect.bottom;
                     break;
                 }
             }
 
-            if (inside || atRevealEdge || inRevealedCorridor)
+            if ((inTargetMonitor && inside) || atRevealEdge || inRevealedCorridor)
             {
                 autoHideHidePending_ = false;
                 SetFullscreenVisibilityTarget(1.0f);
@@ -5315,7 +6218,7 @@ void App::CheckPointer()
             WakeAnimation();
         }
     }
-    else if (mouseActive_)
+    else if (mouseActive_ && !collectionMenuOpen_)
     {
         mouseActive_ = false;
         WakeAnimation();
@@ -5325,11 +6228,162 @@ void App::CheckPointer()
     {
         mouseY_ = y;
     }
+    SyncInputSensors();
+}
+
+void App::SyncInputSensors()
+{
+    if (!window_.Handle())
+    {
+        return;
+    }
+
+    const RECT monitorRect = (monitorIndex_ >= 0
+                              && monitorIndex_ < static_cast<int>(monitors_.size()))
+        ? monitors_[static_cast<size_t>(monitorIndex_)].rect
+        : RECT{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+
+    // 1. Bottom-right native tray hotzone sensor.
+    const bool enableCorner = config_.settings.blockBottomTaskbar
+        && config_.settings.trayCornerHotzone
+        && !fullscreenActive_ && !trayPeekActive_
+        && !modal_ && !settingsWindowOpen_
+        && !launcher_.Visible() && !exitRequested_;
+    const LONG hotW = (std::max)(12L, static_cast<LONG>(std::lround(24.0f * dpiScale_)));
+    const LONG hotH = (std::max)(2L, static_cast<LONG>(std::lround(4.0f * dpiScale_)));
+    const RECT cornerRect{
+        monitorRect.right - hotW,
+        monitorRect.bottom - hotH,
+        monitorRect.right,
+        monitorRect.bottom,
+    };
+
+    // 2. Screen-edge reveal sensor (for Auto-Hide or Show-Over-Fullscreen).
+    const bool dockHidden = fullscreenVisibility_.target < 0.5f
+        && fullscreenVisibility_.value < 0.15f;
+    const bool enableEdge = !modal_ && !exitRequested_ && dockHidden
+        && ((config_.settings.autoHide && !fullscreenActive_ && !trayPeekActive_)
+            || (fullscreenActive_ && config_.settings.showOverFullscreen));
+    RECT edgeRect{};
+    if (enableEdge)
+    {
+        const LONG stripThick = (std::max)(
+            2L,
+            static_cast<LONG>(std::lround(
+                (fullscreenActive_ ? 3.0f : 5.0f) * dockScale_)));
+        if (fullscreenActive_ && config_.settings.showOverFullscreen)
+        {
+            switch (config_.settings.dockEdge)
+            {
+            case DockEdge::Top:
+                edgeRect = RECT{monitorRect.left, monitorRect.top,
+                                monitorRect.right, monitorRect.top + stripThick};
+                break;
+            case DockEdge::Left:
+                edgeRect = RECT{monitorRect.left, monitorRect.top,
+                                monitorRect.left + stripThick, monitorRect.bottom};
+                break;
+            case DockEdge::Right:
+                edgeRect = RECT{monitorRect.right - stripThick, monitorRect.top,
+                                monitorRect.right, monitorRect.bottom};
+                break;
+            case DockEdge::Bottom:
+            default:
+                edgeRect = RECT{monitorRect.left, monitorRect.bottom - stripThick,
+                                monitorRect.right, monitorRect.bottom};
+                break;
+            }
+        }
+        else
+        {
+            const LONG revealSpanPad = (std::max)(
+                24L, static_cast<LONG>(std::lround(32.0f * dockScale_)));
+            const RECT dockBounds = window_.GetBounds();
+            const bool verticalDock = config_.settings.dockEdge == DockEdge::Left
+                || config_.settings.dockEdge == DockEdge::Right;
+            const float effW = frame_.panelWidth > 0.0f
+                ? frame_.panelWidth : geometry_.basePanelWidth;
+            const float px0 = frame_.panelWidth > 0.0f
+                ? frame_.panelX
+                : (static_cast<float>(geometry_.surfaceWidth) - effW) * 0.5f;
+            LONG spanStart = static_cast<LONG>(std::lround(
+                (verticalDock ? dockBounds.top : dockBounds.left) + px0))
+                - revealSpanPad;
+            LONG spanEnd = static_cast<LONG>(std::lround(
+                (verticalDock ? dockBounds.top : dockBounds.left) + px0 + effW))
+                + revealSpanPad;
+            if (verticalDock)
+            {
+                spanStart = (std::max)(monitorRect.top, spanStart);
+                spanEnd = (std::min)(monitorRect.bottom, spanEnd);
+                edgeRect = (config_.settings.dockEdge == DockEdge::Left)
+                    ? RECT{monitorRect.left, spanStart,
+                           monitorRect.left + stripThick, spanEnd}
+                    : RECT{monitorRect.right - stripThick, spanStart,
+                           monitorRect.right, spanEnd};
+            }
+            else
+            {
+                spanStart = (std::max)(monitorRect.left, spanStart);
+                spanEnd = (std::min)(monitorRect.right, spanEnd);
+                edgeRect = (config_.settings.dockEdge == DockEdge::Top)
+                    ? RECT{spanStart, monitorRect.top,
+                           spanEnd, monitorRect.top + stripThick}
+                    : RECT{spanStart, monitorRect.bottom - stripThick,
+                           spanEnd, monitorRect.bottom};
+            }
+        }
+
+        if (enableCorner && config_.settings.dockEdge == DockEdge::Bottom
+            && edgeRect.right > cornerRect.left)
+        {
+            edgeRect.right = cornerRect.left;
+        }
+    }
+
+    // 3. Resting dock panel hit-gate (active whenever DockWindow is click-through
+    //    so hovering or dragging a file onto the panel wakes immediately with 0 polling).
+    const bool dockVisible = fullscreenVisibility_.value > 0.35f
+        && (!fullscreenActive_ || config_.settings.showOverFullscreen);
+    const bool enableHitGate = window_.IsClickThrough() && dockVisible
+        && !modal_ && !exitRequested_ && !externalDragActive_;
+    RECT hitRect{};
+    int hitRadius = 0;
+    if (enableHitGate)
+    {
+        const float effW = frame_.panelWidth > 0.0f
+            ? frame_.panelWidth : geometry_.basePanelWidth;
+        const float px0 = frame_.panelWidth > 0.0f
+            ? frame_.panelX
+            : (static_cast<float>(geometry_.surfaceWidth) - effW) * 0.5f;
+        const float pad = metrics_.hitMargin;
+        const D2D1_RECT_F logicalGate = D2D1::RectF(
+            px0 - pad,
+            geometry_.panelY - pad * 0.5f,
+            px0 + effW + pad,
+            geometry_.panelY + geometry_.panelHeight + pad * 0.5f);
+        const D2D1_RECT_F physGate = dockTransform_.ToPhysical(logicalGate);
+        const RECT dockBounds = window_.GetBounds();
+        const RECT rawGate{
+            dockBounds.left + static_cast<LONG>(std::floor(physGate.left)),
+            dockBounds.top + static_cast<LONG>(std::floor(physGate.top)),
+            dockBounds.left + static_cast<LONG>(std::ceil(physGate.right)),
+            dockBounds.top + static_cast<LONG>(std::ceil(physGate.bottom)),
+        };
+        IntersectRect(&hitRect, &rawGate, &monitorRect);
+        hitRadius = static_cast<int>(std::lround(metrics_.cornerRadius));
+    }
+
+    window_.UpdateInputSensors(
+        enableHitGate, hitRect, hitRadius,
+        enableEdge, edgeRect,
+        enableCorner, cornerRect);
 }
 
 void App::WakeAnimation()
 {
-    animating_ = true;
+    // Tick owns animating_: only an unfinished animation carries elapsed
+    // time into the next frame. A new input just requests a frame.
     needsRender_ = true;
 }
 
@@ -5500,7 +6554,7 @@ int App::WindowMenuRowAt(float physicalX, float physicalY) const
 
 void App::OnMouseMove(float x, float y)
 {
-    if (modal_)
+    if (modal_ || collectionMenuOpen_)
     {
         return;
     }
@@ -5529,6 +6583,29 @@ void App::OnMouseMove(float x, float y)
         windowMenuHoveredRow_ = -1;
         windowPreview_.SetHoveredRow(-1);
         needsRender_ = true;
+    }
+
+    const float physicalX = x;
+    const float physicalY = y;
+    if (draggingIndex_ < 0 && pressedIndex_ < 0 && !externalDragActive_
+        && !HitTest(physicalX, physicalY))
+    {
+        if (mouseActive_)
+        {
+            mouseActive_ = false;
+            WakeAnimation();
+        }
+        if (!windowMenuVisible_)
+        {
+            window_.SetClickThrough(true);
+            SyncInputSensors();
+        }
+        if (config_.settings.autoHide
+            || (fullscreenActive_ && config_.settings.showOverFullscreen))
+        {
+            CheckPointer();
+        }
+        return;
     }
 
     const D2D1_POINT_2F logical = dockTransform_.ToLogical(x, y);
@@ -5584,6 +6661,157 @@ void App::OnMouseMove(float x, float y)
     }
 
     WakeAnimation();
+}
+
+void App::OnMouseLeave()
+{
+    if (modal_ || collectionMenuOpen_)
+    {
+        return;
+    }
+    CheckPointer();
+}
+
+void App::OnEdgeSensorMouse(bool inside)
+{
+    if (modal_ || exitRequested_)
+    {
+        return;
+    }
+    if (inside)
+    {
+        if (fullscreenActive_ && config_.settings.showOverFullscreen)
+        {
+            if (!fullscreenEdgeDwellActive_)
+            {
+                fullscreenEdgeDwellActive_ = true;
+                fullscreenEdgeDwellStart_ = std::chrono::steady_clock::now();
+            }
+        }
+        else
+        {
+            CheckPointer();
+        }
+    }
+    else
+    {
+        fullscreenEdgeDwellActive_ = false;
+        if (config_.settings.autoHide)
+        {
+            CheckPointer();
+        }
+    }
+}
+
+void App::OnCornerSensorMouse(bool inside)
+{
+    if (modal_ || exitRequested_)
+    {
+        trayHotzoneTracking_ = false;
+        return;
+    }
+    if (inside)
+    {
+        if (config_.settings.blockBottomTaskbar
+            && config_.settings.trayCornerHotzone
+            && !fullscreenActive_ && !trayPeekActive_
+            && !settingsWindowOpen_ && !launcher_.Visible())
+        {
+            const bool mouseButtonDown =
+                (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0
+                || (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+            if (!mouseButtonDown && !trayHotzoneTracking_)
+            {
+                trayHotzoneTracking_ = true;
+                trayHotzoneSince_ = std::chrono::steady_clock::now();
+            }
+        }
+    }
+    else
+    {
+        trayHotzoneTracking_ = false;
+    }
+}
+
+void App::OnImeModifierKey(bool profileSwitchHint)
+{
+    if (exitRequested_ || !HasBuiltInDockItem(DockItemKind::ImeSwitcher))
+    {
+        return;
+    }
+    if (profileSwitchHint)
+    {
+        imeProfileQueryNeeded_ = true;
+    }
+    imeCheckPending_ = true;
+    imeCheckAt_ = std::chrono::steady_clock::now()
+        + std::chrono::milliseconds(35);
+}
+
+void App::OnInputLanguageChanged()
+{
+    imeProfilesCached_ = false;
+    imeProfileQueryNeeded_ = true;
+    if (!exitRequested_ && HasBuiltInDockItem(DockItemKind::ImeSwitcher))
+    {
+        imeCheckPending_ = true;
+        imeCheckAt_ = std::chrono::steady_clock::now()
+            + std::chrono::milliseconds(20);
+    }
+}
+
+void App::OnDirectoryWatchTriggered()
+{
+    if (exitRequested_)
+    {
+        return;
+    }
+    toastDirDirty_ = config_.settings.showUnreadBadges;
+    folderDirDirty_ = true;
+    dirSyncPending_ = true;
+    dirSyncAt_ = std::chrono::steady_clock::now()
+        + std::chrono::milliseconds(150);
+}
+
+void App::OnWatchedProcessExited()
+{
+    if (!exitRequested_)
+    {
+        ScheduleWindowSync(35, true);
+    }
+}
+
+void App::OnPreviewMouseMove(int row)
+{
+    if (modal_ || !windowMenuVisible_)
+    {
+        return;
+    }
+    windowMenuLeaveElapsed_ = 0.0f;
+    if (windowMenuHoveredRow_ != row)
+    {
+        windowMenuHoveredRow_ = row;
+        needsRender_ = true;
+    }
+}
+
+void App::OnPreviewMouseLeave()
+{
+    if (modal_)
+    {
+        return;
+    }
+    if (windowMenuHoveredRow_ != -1)
+    {
+        windowMenuHoveredRow_ = -1;
+        windowPreview_.SetHoveredRow(-1);
+        needsRender_ = true;
+    }
+    CheckPointer();
+    if (windowMenuVisible_)
+    {
+        WakeAnimation();
+    }
 }
 
 void App::OnPreviewWindowActivated(int row)
@@ -5853,11 +7081,18 @@ void CALLBACK App::MinimizeEventProc(HWINEVENTHOOK,
                                      DWORD,
                                      DWORD)
 {
-    if (event == EVENT_SYSTEM_MINIMIZESTART
-        && idObject == OBJID_WINDOW && idChild == CHILDID_SELF
-        && activeApp_ && hwnd)
+    if (idObject != OBJID_WINDOW || idChild != CHILDID_SELF
+        || !activeApp_ || !hwnd)
+    {
+        return;
+    }
+    if (event == EVENT_SYSTEM_MINIMIZESTART)
     {
         activeApp_->OnWindowMinimizeStart(hwnd);
+    }
+    else if (event == EVENT_SYSTEM_MINIMIZEEND)
+    {
+        activeApp_->OnWindowMinimizeEnd(hwnd);
     }
 }
 
@@ -6006,9 +7241,92 @@ void App::OnWindowMinimizeStart(HWND hwnd)
                               config_.settings.dockEdge, false);
 }
 
+void App::OnWindowMinimizeEnd(HWND hwnd)
+{
+    if (!hwnd || exitRequested_)
+    {
+        return;
+    }
+    GenieEffect::EvictWindow(hwnd);
+    for (auto& item : items_)
+    {
+        for (DockWindowEntry& win : item->windows)
+        {
+            if (win.hwnd == hwnd && win.minimized)
+            {
+                win.minimized = false;
+                if (windowMenuVisible_ && windowMenuItemId_ == item->id)
+                {
+                    needsRender_ = true;
+                    WakeAnimation();
+                }
+            }
+        }
+    }
+    CheckFullscreen();
+}
+
+void App::OnForegroundWindowChanged(HWND hwnd)
+{
+    if (exitRequested_)
+    {
+        return;
+    }
+
+    currentForegroundRoot_ = hwnd ? GetAncestor(hwnd, GA_ROOT) : nullptr;
+    if (hwnd && hwnd != window_.Handle())
+    {
+        lastExternalForeground_ = hwnd;
+    }
+
+    OnWindowActivated(hwnd);
+
+    bool previewDirty = false;
+    for (auto& item : items_)
+    {
+        for (DockWindowEntry& win : item->windows)
+        {
+            const bool nowActive = (win.hwnd == hwnd || win.hwnd == currentForegroundRoot_);
+            if (win.active != nowActive)
+            {
+                win.active = nowActive;
+                if (windowMenuVisible_ && windowMenuItemId_ == item->id)
+                {
+                    previewDirty = true;
+                }
+            }
+        }
+    }
+    if (previewDirty)
+    {
+        needsRender_ = true;
+    }
+
+    fullscreenCandidateChecks_ = 0;
+    CheckFullscreen();
+
+    if (config_.settings.genieMinimize
+        && currentForegroundRoot_
+        && currentForegroundRoot_ != window_.Handle())
+    {
+        GenieEffect::NotifyForegroundWindow(currentForegroundRoot_);
+    }
+
+    if (HasBuiltInDockItem(DockItemKind::ImeSwitcher))
+    {
+        imeProfileQueryNeeded_ = true;
+        RefreshImeSwitcher(false);
+        imeCheckPending_ = true;
+        imeCheckAt_ = std::chrono::steady_clock::now()
+            + std::chrono::milliseconds(45);
+    }
+}
+
 void App::ApplySearchHotkeySetting()
 {
-    UpdateSearchHotkeyHook(window_.Handle(), config_.settings.searchHotkey);
+    GenieEffect::SetSearchHotkey(
+        window_.Handle(), DockWindow::kSearchHotkeyRequest,
+        config_.settings.searchHotkey);
 }
 
 void App::OnSearchHotkey()
@@ -6875,6 +8193,433 @@ void App::RequestExit()
         PostMessageW(editor_.form->Handle(), WM_CLOSE, 0, 0);
     }
     WakeAnimation();
+}
+
+int App::RunBenchmarkSuite(HINSTANCE instance, const std::wstring& reportPath)
+{
+    DockWindow::EnablePerMonitorDpiAwareness();
+    const HRESULT com = OleInitialize(nullptr);
+
+    LARGE_INTEGER qpcFreq{};
+    QueryPerformanceFrequency(&qpcFreq);
+    const double ticksToMs = 1000.0 / static_cast<double>(qpcFreq.QuadPart);
+
+    instance_ = instance;
+    config_ = Config::Load();
+    EnsureDirectoryExists(Config::Directory());
+    EnsureDirectoryExists(GetIconCacheDir());
+
+    if (!icons_.Initialize() || !renderer_.Initialize())
+    {
+        if (SUCCEEDED(com)) OleUninitialize();
+        return 2;
+    }
+
+    // Hidden benchmark host window: never touches Explorer's taskbar, AppBar,
+    // or the live LightDock daemon's Shell_TrayWnd proxy.
+    static constexpr wchar_t kBenchWndClass[] = L"LightDock_BenchHost";
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.hInstance = instance;
+    wc.lpszClassName = kBenchWndClass;
+    RegisterClassExW(&wc);
+
+    HWND benchHwnd = CreateWindowExW(
+        WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TRANSPARENT
+            | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        kBenchWndClass, L"", WS_POPUP,
+        0, 0, 1600, 320, nullptr, nullptr, instance, nullptr);
+    if (!benchHwnd)
+    {
+        renderer_.Shutdown();
+        if (SUCCEEDED(com)) OleUninitialize();
+        return 3;
+    }
+    SetLayeredWindowAttributes(benchHwnd, 0, 1, LWA_ALPHA);
+    ShowWindow(benchHwnd, SW_SHOWNOACTIVATE);
+
+    const bool dcompBound = renderer_.BindWindow(benchHwnd);
+
+    RefreshMonitors();
+    DetectRefreshRate();
+    int benchDpi = 96;
+    if (monitorIndex_ >= 0 && monitorIndex_ < static_cast<int>(monitors_.size()))
+    {
+        benchDpi = DockWindow::QueryMonitorDpi(
+            monitors_[static_cast<size_t>(monitorIndex_)].handle, benchHwnd);
+    }
+    dpiScale_ = (std::max)(1.0f, static_cast<float>(benchDpi) / 96.0f);
+    dockScale_ = dpiScale_ * ClampF(config_.settings.overallScale, 0.5f, 1.5f);
+    metrics_ = MakeMetrics(config_.settings, dockScale_);
+    fullscreenVisibility_.Reset(1.0f);
+
+    LoadItems();
+    RefreshClock();
+
+    int dividerCount = 0;
+    for (size_t i = 1; i < items_.size(); ++i)
+    {
+        if (items_[i - 1]->group() != items_[i]->group()) ++dividerCount;
+    }
+    int slots = static_cast<int>(items_.size());
+    for (auto& item : items_)
+    {
+        item->wideClock = item->kind == DockItemKind::ClockWidget
+            && config_.settings.clockWide && !config_.settings.clockAnalog
+            && config_.settings.dockEdge != DockEdge::Left
+            && config_.settings.dockEdge != DockEdge::Right;
+        if (item->wideClock) ++slots;
+    }
+    geometry_ = ComputeGeometry(slots, metrics_, config_.settings.dockEdge, dividerCount);
+    dockTransform_ = DockTransform(config_.settings.dockEdge,
+        static_cast<float>(geometry_.surfaceWidth),
+        static_cast<float>(geometry_.surfaceHeight));
+    renderer_.SetOrientation(config_.settings.dockEdge,
+        static_cast<float>(geometry_.surfaceWidth),
+        static_cast<float>(geometry_.surfaceHeight));
+
+    const int physicalWidth = (config_.settings.dockEdge == DockEdge::Left
+                               || config_.settings.dockEdge == DockEdge::Right)
+        ? geometry_.surfaceHeight : geometry_.surfaceWidth;
+    const int physicalHeight = (config_.settings.dockEdge == DockEdge::Left
+                                || config_.settings.dockEdge == DockEdge::Right)
+        ? geometry_.surfaceWidth : geometry_.surfaceHeight;
+
+    SetWindowPos(benchHwnd, nullptr, 0, 0, physicalWidth, physicalHeight,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+
+    {
+        const float scaleOverflow = (metrics_.magnification - 1.0f) * metrics_.iconSize;
+        const float activeHeadroom = scaleOverflow + 52.0f * metrics_.dpiScale;
+        const float shadowPad = 32.0f * metrics_.dpiScale;
+        const bool expandDownInLogical = (config_.settings.dockEdge != DockEdge::Bottom);
+        const float barLogicalTop = expandDownInLogical
+            ? (std::max)(0.0f, geometry_.panelY - shadowPad)
+            : (std::max)(0.0f, geometry_.panelY - activeHeadroom);
+        const float barLogicalBottom = expandDownInLogical
+            ? (std::min)(static_cast<float>(geometry_.surfaceHeight),
+                         geometry_.panelY + geometry_.panelHeight + activeHeadroom)
+            : (std::min)(static_cast<float>(geometry_.surfaceHeight),
+                         geometry_.panelY + geometry_.panelHeight + shadowPad);
+        const float halfMaxW = geometry_.maxPanelWidth * 0.5f + shadowPad + 24.0f * metrics_.dpiScale;
+        const float centerLogicalX = static_cast<float>(geometry_.surfaceWidth) * 0.5f;
+        const D2D1_RECT_F barLogical = D2D1::RectF(
+            (std::max)(0.0f, centerLogicalX - halfMaxW),
+            barLogicalTop,
+            (std::min)(static_cast<float>(geometry_.surfaceWidth), centerLogicalX + halfMaxW),
+            barLogicalBottom);
+        const D2D1_RECT_F barPhysF = dockTransform_.ToPhysical(barLogical);
+        const RECT barPhys{
+            (std::max)(0L, static_cast<LONG>(std::floor(barPhysF.left))),
+            (std::max)(0L, static_cast<LONG>(std::floor(barPhysF.top))),
+            (std::min)(static_cast<LONG>(physicalWidth), static_cast<LONG>(std::ceil(barPhysF.right))),
+            (std::min)(static_cast<LONG>(physicalHeight), static_cast<LONG>(std::ceil(barPhysF.bottom))),
+        };
+        renderer_.SetActiveBarRect(barPhys);
+    }
+
+    renderer_.Resize(physicalWidth, physicalHeight);
+    renderer_.SetPanelStyle(
+        geometry_.maxPanelWidth,
+        geometry_.panelHeight,
+        metrics_.cornerRadius,
+        config_.settings.shadowOpacity,
+        14.0f * dockScale_,
+        5.0f * dockScale_);
+    panelWidth_.Reset(geometry_.basePanelWidth);
+    frame_ = ApplyLayout(pointers_, geometry_, panelWidth_.value, 0.0f, 0.0f, metrics_);
+
+    // --- Benchmark 1: 1,000-Frame 240Hz Hover Magnification Sweep -----------
+    constexpr int kHoverFrames = 1000;
+    constexpr double kHoverDt = 1.0 / 240.0;
+    const float sweepLeft = frame_.panelX - 24.0f * dockScale_;
+    const float sweepRight = frame_.panelX + frame_.panelWidth + 24.0f * dockScale_;
+
+    auto stepHoverFrame = [&](float cursorX)
+    {
+        mouseActive_ = true;
+        mouseX_ = cursorX;
+        anchorX_ = cursorX;
+        mouseY_ = geometry_.panelY + geometry_.panelHeight * 0.5f;
+        hoverPresence_ = 1.0f;
+
+        const float expansion = (config_.settings.panelMode == PanelMode::Fixed)
+            ? (std::max)(0.0f, panelWidth_.value - geometry_.basePanelWidth) : 0.0f;
+        UpdateScaleTargets(pointers_, anchorX_, hoverPresence_, metrics_, expansion);
+
+        for (auto& item : items_)
+        {
+            if (config_.settings.panelMode == PanelMode::Static)
+            {
+                item->scaleSpring.Reset(1.0f);
+                item->scale = 1.0f;
+            }
+            else
+            {
+                item->scaleSpring.Update(kHoverDt, kScaleSpring);
+                item->scale = ClampF(item->scaleSpring.value,
+                                     0.5f, metrics_.magnification + 0.1f);
+            }
+        }
+
+        if (config_.settings.panelMode == PanelMode::Fixed)
+        {
+            const SpringParams panelSpring{10.5f, 1.0f, 0.05f, 0.4f};
+            const float fixedStretch = (std::max)(
+                0.0f, geometry_.maxPanelWidth - geometry_.basePanelWidth);
+            panelWidth_.target = geometry_.basePanelWidth + fixedStretch * hoverPresence_;
+            panelWidth_.Update(kHoverDt, panelSpring);
+            frame_ = ApplyLayout(pointers_, geometry_, panelWidth_.value,
+                                 anchorX_, hoverPresence_, metrics_);
+        }
+        else
+        {
+            frame_ = ApplyLayout(pointers_, geometry_, 0.0f,
+                                 anchorX_, hoverPresence_, metrics_);
+        }
+
+        const int hovered = IndexAtPoint(mouseX_, mouseY_);
+        if (hovered >= 0 && static_cast<size_t>(hovered) < items_.size())
+        {
+            tooltipItemId_ = items_[static_cast<size_t>(hovered)]->id;
+            tooltipOpacity_ = config_.settings.tooltipOpacity;
+        }
+        else
+        {
+            tooltipItemId_.clear();
+            tooltipOpacity_ = 0.0f;
+        }
+
+        Render();
+    };
+
+    // Warmup 16 frames to upload initial icon textures to GPU VRAM.
+    for (int w = 0; w < 16; ++w)
+    {
+        const float u = static_cast<float>(w) / 15.0f;
+        stepHoverFrame(sweepLeft + (sweepRight - sweepLeft) * u);
+    }
+
+    std::vector<double> hoverSamples;
+    hoverSamples.reserve(kHoverFrames);
+    double hoverSumMs = 0.0;
+    for (int f = 0; f < kHoverFrames; ++f)
+    {
+        // Triangle wave back and forth across all dock items.
+        const float phase = static_cast<float>(f % 500) / 250.0f;
+        const float u = (phase <= 1.0f) ? phase : (2.0f - phase);
+        const float cx = sweepLeft + (sweepRight - sweepLeft) * u;
+
+        LARGE_INTEGER t0{}, t1{};
+        QueryPerformanceCounter(&t0);
+        stepHoverFrame(cx);
+        QueryPerformanceCounter(&t1);
+        const double ms = static_cast<double>(t1.QuadPart - t0.QuadPart) * ticksToMs;
+        hoverSamples.push_back(ms);
+        hoverSumMs += ms;
+    }
+    std::sort(hoverSamples.begin(), hoverSamples.end());
+    auto pctVec = [](const std::vector<double>& v, double p) -> double
+    {
+        if (v.empty()) return 0.0;
+        const size_t idx = (std::min)(
+            v.size() - 1,
+            static_cast<size_t>(std::floor(p * static_cast<double>(v.size() - 1))));
+        return v[idx];
+    };
+
+    // Settle back to idle state before measuring idle event-loop residency.
+    mouseActive_ = false;
+    hoverPresence_ = 0.0f;
+    tooltipItemId_.clear();
+    tooltipOpacity_ = 0.0f;
+    animating_ = false;
+    needsRender_ = false;
+    Render();
+
+    // --- Benchmark 2: 5-Second Untouched Event-Driven Idle Residency --------
+    HANDLE curProc = GetCurrentProcess();
+    auto cpuTotalMs = [curProc]() -> double
+    {
+        FILETIME c{}, e{}, k{}, u{};
+        if (!GetProcessTimes(curProc, &c, &e, &k, &u)) return 0.0;
+        const uint64_t kt = (static_cast<uint64_t>(k.dwHighDateTime) << 32) | k.dwLowDateTime;
+        const uint64_t ut = (static_cast<uint64_t>(u.dwHighDateTime) << 32) | u.dwLowDateTime;
+        return static_cast<double>(kt + ut) / 10000.0;
+    };
+
+    PROCESS_MEMORY_COUNTERS_EX pmc0{}, pmc1{};
+    pmc0.cb = sizeof(pmc0);
+    pmc1.cb = sizeof(pmc1);
+    IO_COUNTERS io0{}, io1{};
+    GetProcessMemoryInfo(curProc, reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc0), sizeof(pmc0));
+    GetProcessIoCounters(curProc, &io0);
+    const double idleCpu0 = cpuTotalMs();
+    const auto idleWall0 = std::chrono::steady_clock::now();
+    const auto idleEndTarget = idleWall0 + std::chrono::seconds(5);
+
+    HANDLE benchTimer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+    while (std::chrono::steady_clock::now() < idleEndTarget)
+    {
+        const auto now = std::chrono::steady_clock::now();
+        auto wakeAt = ComputeNextWakeDeadline(now, now + framePeriod_);
+        if (wakeAt > idleEndTarget) wakeAt = idleEndTarget;
+        WaitForInputOrFrame(benchTimer, wakeAt);
+        MSG msg{};
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE))
+        {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    if (benchTimer) CloseHandle(benchTimer);
+
+    const auto idleWall1 = std::chrono::steady_clock::now();
+    const double idleCpu1 = cpuTotalMs();
+    GetProcessMemoryInfo(curProc, reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc1), sizeof(pmc1));
+    GetProcessIoCounters(curProc, &io1);
+
+    const double idleWallMs = std::chrono::duration<double, std::milli>(idleWall1 - idleWall0).count();
+    const double idleCpuDeltaMs = (std::max)(0.0, idleCpu1 - idleCpu0);
+    const double idleCpuPctOneCore = (idleWallMs > 0.0) ? (idleCpuDeltaMs * 100.0 / idleWallMs) : 0.0;
+    const uint64_t idlePageFaultDelta = (pmc1.PageFaultCount >= pmc0.PageFaultCount)
+        ? (pmc1.PageFaultCount - pmc0.PageFaultCount) : 0;
+    const uint64_t idleReadOpDelta = (io1.ReadOperationCount >= io0.ReadOperationCount)
+        ? (io1.ReadOperationCount - io0.ReadOperationCount) : 0;
+    const uint64_t idleOtherOpDelta = (io1.OtherOperationCount >= io0.OtherOperationCount)
+        ? (io1.OtherOperationCount - io0.OtherOperationCount) : 0;
+
+    // --- Benchmark 3: 120-Frame 4K (3840x2160) GPU Genie Strip Mesh ---------
+    const GenieEffect::BenchmarkStats genieStats = GenieEffect::RunBenchmark(3840, 2160, 120);
+
+    // --- Benchmark 4: 100-Query 331k-File mmap Spotlight + Pinyin -----------
+    const FileSearch::BenchmarkStats searchStats = FileSearch::RunBenchmark(config_.search.excluded);
+
+    PROCESS_MEMORY_COUNTERS_EX pmcFinal{};
+    pmcFinal.cb = sizeof(pmcFinal);
+    GetProcessMemoryInfo(curProc, reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmcFinal), sizeof(pmcFinal));
+    DWORD handleCount = 0;
+    GetProcessHandleCount(curProc, &handleCount);
+    const DWORD gdiObjects = GetGuiResources(curProc, GR_GDIOBJECTS);
+    const DWORD userObjects = GetGuiResources(curProc, GR_USEROBJECTS);
+
+    const int stripW = renderer_.ActiveStripWidth();
+    const int stripH = renderer_.ActiveStripHeight();
+
+    char json[4096]{};
+    std::snprintf(
+        json, sizeof(json),
+        "{\n"
+        "  \"directComposition\": %s,\n"
+        "  \"dockItemCount\": %zu,\n"
+        "  \"fullSurface\": { \"width\": %d, \"height\": %d, \"pixels\": %lld },\n"
+        "  \"activeDCompStrip\": { \"width\": %d, \"height\": %d, \"pixels\": %lld },\n"
+        "  \"idle5s\": {\n"
+        "    \"wallMs\": %.2f,\n"
+        "    \"cpuDeltaMs\": %.4f,\n"
+        "    \"cpuPercentOfOneCore\": %.5f,\n"
+        "    \"pageFaultDelta\": %llu,\n"
+        "    \"ioReadOpDelta\": %llu,\n"
+        "    \"ioOtherOpDelta\": %llu\n"
+        "  },\n"
+        "  \"dockHover240Hz1000Frames\": {\n"
+        "    \"frames\": %d,\n"
+        "    \"meanMs\": %.4f,\n"
+        "    \"p50Ms\": %.4f,\n"
+        "    \"p95Ms\": %.4f,\n"
+        "    \"p99Ms\": %.4f,\n"
+        "    \"maxMs\": %.4f\n"
+        "  },\n"
+        "  \"genie4K120Frames\": {\n"
+        "    \"usedGpu\": %s,\n"
+        "    \"frames\": %d,\n"
+        "    \"meanMs\": %.4f,\n"
+        "    \"p50Ms\": %.4f,\n"
+        "    \"p95Ms\": %.4f,\n"
+        "    \"p99Ms\": %.4f,\n"
+        "    \"maxMs\": %.4f,\n"
+        "    \"legacyCpu4KMeanMs\": %.4f,\n"
+        "    \"measuredSpeedupX\": %.2f\n"
+        "  },\n"
+        "  \"fileSearch100Queries\": {\n"
+        "    \"usedMappedV4\": %s,\n"
+        "    \"indexedDirs\": %u,\n"
+        "    \"indexedFiles\": %u,\n"
+        "    \"mappedBytes\": %llu,\n"
+        "    \"mmapLoadMs\": %.4f,\n"
+        "    \"queries\": %d,\n"
+        "    \"totalHits\": %d,\n"
+        "    \"meanMs\": %.4f,\n"
+        "    \"p50Ms\": %.4f,\n"
+        "    \"p95Ms\": %.4f,\n"
+        "    \"p99Ms\": %.4f,\n"
+        "    \"maxMs\": %.4f\n"
+        "  },\n"
+        "  \"processResources\": {\n"
+        "    \"privateBytesMB\": %.2f,\n"
+        "    \"workingSetMB\": %.2f,\n"
+        "    \"handles\": %lu,\n"
+        "    \"gdiObjects\": %lu,\n"
+        "    \"userObjects\": %lu\n"
+        "  }\n"
+        "}\n",
+        dcompBound ? "true" : "false",
+        items_.size(),
+        physicalWidth, physicalHeight, static_cast<long long>(physicalWidth) * physicalHeight,
+        stripW, stripH, static_cast<long long>(stripW) * stripH,
+        idleWallMs,
+        idleCpuDeltaMs,
+        idleCpuPctOneCore,
+        static_cast<unsigned long long>(idlePageFaultDelta),
+        static_cast<unsigned long long>(idleReadOpDelta),
+        static_cast<unsigned long long>(idleOtherOpDelta),
+        kHoverFrames,
+        hoverSumMs / static_cast<double>(kHoverFrames),
+        pctVec(hoverSamples, 0.50),
+        pctVec(hoverSamples, 0.95),
+        pctVec(hoverSamples, 0.99),
+        hoverSamples.empty() ? 0.0 : hoverSamples.back(),
+        genieStats.usedGpu ? "true" : "false",
+        genieStats.frames,
+        genieStats.meanMs,
+        genieStats.p50Ms,
+        genieStats.p95Ms,
+        genieStats.p99Ms,
+        genieStats.maxMs,
+        genieStats.cpuReferenceMeanMs,
+        (genieStats.p50Ms > 0.0) ? (genieStats.cpuReferenceMeanMs / genieStats.p50Ms) : 0.0,
+        searchStats.usedMappedV4 ? "true" : "false",
+        searchStats.indexedDirs,
+        searchStats.indexedFiles,
+        static_cast<unsigned long long>(searchStats.mappedBytes),
+        searchStats.loadMs,
+        searchStats.queryCount,
+        searchStats.totalHits,
+        searchStats.meanMs,
+        searchStats.p50Ms,
+        searchStats.p95Ms,
+        searchStats.p99Ms,
+        searchStats.maxMs,
+        static_cast<double>(pmcFinal.PrivateUsage) / (1024.0 * 1024.0),
+        static_cast<double>(pmcFinal.WorkingSetSize) / (1024.0 * 1024.0),
+        static_cast<unsigned long>(handleCount),
+        static_cast<unsigned long>(gdiObjects),
+        static_cast<unsigned long>(userObjects));
+
+    WriteFileAtomically(reportPath, json);
+
+    items_.clear();
+    pointers_.clear();
+    renderer_.Shutdown();
+    DestroyWindow(benchHwnd);
+    GenieEffect::ClearCache();
+
+    if (SUCCEEDED(com))
+    {
+        OleUninitialize();
+    }
+    return 0;
 }
 
 

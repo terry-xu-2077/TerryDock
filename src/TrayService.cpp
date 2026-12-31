@@ -9,9 +9,12 @@
 #include <windowsx.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <cwctype>
+#include <memory>
+#include <mutex>
 
 namespace ld
 {
@@ -97,6 +100,7 @@ constexpr UINT_PTR kTimerRefreshIcons = 1;
 constexpr UINT_PTR kTimerMenuWatch = 2;
 constexpr UINT_PTR kTimerOpenAnim = 3;
 constexpr UINT_PTR kTimerMediaPoll = 4;
+constexpr UINT kMsgAsyncTrayStatusReady = WM_APP + 31;
 
 // Standard Windows SndVolSSO tray icon GUID: {7820AE73-23E3-4229-82C1-E41CB67D5B9C}
 constexpr GUID kWindowsVolumeTrayGuid = {
@@ -222,7 +226,7 @@ struct BthDeviceInfo
 BluetoothStatus QueryBluetoothStatus()
 {
     BluetoothStatus st;
-    HMODULE mod = LoadLibraryW(L"Bthprops.cpl");
+    static HMODULE mod = LoadLibraryW(L"Bthprops.cpl");
     if (!mod)
     {
         return st;
@@ -235,12 +239,12 @@ BluetoothStatus QueryBluetoothStatus()
     using FindNextDeviceFn = BOOL(WINAPI*)(HANDLE, BthDeviceInfo*);
     using FindDeviceCloseFn = BOOL(WINAPI*)(HANDLE);
 
-    auto findFirstRadio = reinterpret_cast<FindFirstRadioFn>(GetProcAddress(mod, "BluetoothFindFirstRadio"));
-    auto findRadioClose = reinterpret_cast<FindRadioCloseFn>(GetProcAddress(mod, "BluetoothFindRadioClose"));
-    auto isConnectable = reinterpret_cast<IsConnectableFn>(GetProcAddress(mod, "BluetoothIsConnectable"));
-    auto findFirstDev = reinterpret_cast<FindFirstDeviceFn>(GetProcAddress(mod, "BluetoothFindFirstDevice"));
-    auto findNextDev = reinterpret_cast<FindNextDeviceFn>(GetProcAddress(mod, "BluetoothFindNextDevice"));
-    auto findDevClose = reinterpret_cast<FindDeviceCloseFn>(GetProcAddress(mod, "BluetoothFindDeviceClose"));
+    static auto findFirstRadio = reinterpret_cast<FindFirstRadioFn>(GetProcAddress(mod, "BluetoothFindFirstRadio"));
+    static auto findRadioClose = reinterpret_cast<FindRadioCloseFn>(GetProcAddress(mod, "BluetoothFindRadioClose"));
+    static auto isConnectable = reinterpret_cast<IsConnectableFn>(GetProcAddress(mod, "BluetoothIsConnectable"));
+    static auto findFirstDev = reinterpret_cast<FindFirstDeviceFn>(GetProcAddress(mod, "BluetoothFindFirstDevice"));
+    static auto findNextDev = reinterpret_cast<FindNextDeviceFn>(GetProcAddress(mod, "BluetoothFindNextDevice"));
+    static auto findDevClose = reinterpret_cast<FindDeviceCloseFn>(GetProcAddress(mod, "BluetoothFindDeviceClose"));
 
     if (findFirstRadio && findRadioClose)
     {
@@ -285,7 +289,6 @@ BluetoothStatus QueryBluetoothStatus()
             findRadioClose(hFind);
         }
     }
-    FreeLibrary(mod);
     return st;
 }
 
@@ -537,40 +540,68 @@ void QueryGsmtcOnMta(GsmtcRawResult& out)
 
 bool QueryGsmtc(MediaPlaybackStatus& out, IWICImagingFactory* wic)
 {
-    auto* rawPtr = new GsmtcRawResult();
-    // Run WinRT GSMTC async calls on a short-lived MTA thread so OpenReadAsync
-    // and RequestAsync never deadlock against the UI thread's STA.
-    HANDLE thread = CreateThread(nullptr, 0, [](LPVOID param) -> DWORD
+    struct SharedTask
     {
-        auto* res = static_cast<GsmtcRawResult*>(param);
-        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        QueryGsmtcOnMta(*res);
-        CoUninitialize();
-        return 0;
-    }, rawPtr, 0, nullptr);
-    if (!thread)
+        GsmtcRawResult result{};
+        HANDLE doneEvent = nullptr;
+        ~SharedTask()
+        {
+            if (doneEvent)
+            {
+                CloseHandle(doneEvent);
+            }
+        }
+    };
+
+    auto shared = std::make_shared<SharedTask>();
+    shared->doneEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!shared->doneEvent)
     {
-        delete rawPtr;
         return false;
     }
-    const DWORD waitRes = WaitForSingleObject(thread, 800);
-    CloseHandle(thread);
-    if (waitRes != WAIT_OBJECT_0)
+
+    auto* holder = new (std::nothrow) std::shared_ptr<SharedTask>(shared);
+    if (!holder)
     {
-        // Thread will still finish its short bounded timeout; avoid UAF by not deleting early.
         return false;
     }
-    const bool ok = rawPtr->ok;
+
+    // Run WinRT GSMTC async calls on a pool MTA worker; std::shared_ptr guarantees
+    // zero memory leaks on timeout and zero use-after-free.
+    if (!QueueUserWorkItem([](LPVOID param) -> DWORD
+        {
+            std::unique_ptr<std::shared_ptr<SharedTask>> owned(
+                static_cast<std::shared_ptr<SharedTask>*>(param));
+            std::shared_ptr<SharedTask> task = *owned;
+            const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            QueryGsmtcOnMta(task->result);
+            if (SUCCEEDED(hr))
+            {
+                CoUninitialize();
+            }
+            SetEvent(task->doneEvent);
+            return 0;
+        }, holder, WT_EXECUTEDEFAULT))
+    {
+        delete holder;
+        return false;
+    }
+
+    if (WaitForSingleObject(shared->doneEvent, 650) != WAIT_OBJECT_0)
+    {
+        return false;
+    }
+
+    const bool ok = shared->result.ok;
     if (ok)
     {
-        out.playing = rawPtr->playing;
-        out.hasSession = rawPtr->hasSession;
-        out.title = std::move(rawPtr->title);
-        out.artist = std::move(rawPtr->artist);
-        out.appName = std::move(rawPtr->appName);
-        out.thumbnail = DecodeBytesToWic(rawPtr->thumbBytes, wic);
+        out.playing = shared->result.playing;
+        out.hasSession = shared->result.hasSession;
+        out.title = std::move(shared->result.title);
+        out.artist = std::move(shared->result.artist);
+        out.appName = std::move(shared->result.appName);
+        out.thumbnail = DecodeBytesToWic(shared->result.thumbBytes, wic);
     }
-    delete rawPtr;
     return ok;
 }
 
@@ -890,10 +921,110 @@ HWND FindRealExplorerTray()
 
 // --- Custom Tray Popup Window ----------------------------------------------
 
+std::mutex gCachedTrayStatusMutex;
+BluetoothStatus gCachedBtStatus{};
+MediaPlaybackStatus gCachedMediaStatus{};
+
+struct AsyncTrayStatusPayload
+{
+    bool hasBluetooth = false;
+    BluetoothStatus bt{};
+    MediaPlaybackStatus media{};
+};
+
+struct AsyncPopupToken
+{
+    std::atomic<HWND> hwnd{nullptr};
+    std::atomic<bool> inFlight{false};
+};
+
+void RequestAsyncTrayStatusRefresh(const std::shared_ptr<AsyncPopupToken>& token,
+                                   bool includeBluetooth)
+{
+    if (!token)
+    {
+        return;
+    }
+    bool expected = false;
+    if (!token->inFlight.compare_exchange_strong(expected, true, std::memory_order_acq_rel))
+    {
+        return;
+    }
+
+    struct RequestArgs
+    {
+        std::shared_ptr<AsyncPopupToken> token;
+        bool includeBluetooth = false;
+    };
+    auto* args = new (std::nothrow) RequestArgs{token, includeBluetooth};
+    if (!args || !QueueUserWorkItem([](LPVOID param) -> DWORD
+        {
+            std::unique_ptr<RequestArgs> req(static_cast<RequestArgs*>(param));
+            struct InFlightGuard
+            {
+                std::shared_ptr<AsyncPopupToken> tok;
+                ~InFlightGuard()
+                {
+                    if (tok) tok->inFlight.store(false, std::memory_order_release);
+                }
+            } guard{req ? req->token : nullptr};
+
+            if (!req || !req->token || !req->token->hwnd.load(std::memory_order_acquire))
+            {
+                return 0;
+            }
+
+            const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            ComPtr<IWICImagingFactory> localWic;
+            CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                             IID_PPV_ARGS(localWic.AddressOf()));
+
+            auto payload = std::make_unique<AsyncTrayStatusPayload>();
+            if (req->includeBluetooth)
+            {
+                payload->hasBluetooth = true;
+                payload->bt = QueryBluetoothStatus();
+            }
+            payload->media = QueryActiveMediaStatus(localWic.Get());
+
+            {
+                std::lock_guard<std::mutex> lock(gCachedTrayStatusMutex);
+                if (payload->hasBluetooth)
+                {
+                    gCachedBtStatus = payload->bt;
+                }
+                gCachedMediaStatus = payload->media;
+            }
+
+            HWND target = req->token->hwnd.load(std::memory_order_acquire);
+            if (target && IsWindow(target))
+            {
+                AsyncTrayStatusPayload* raw = payload.release();
+                if (!PostMessageW(target, kMsgAsyncTrayStatusReady, 0,
+                                  reinterpret_cast<LPARAM>(raw)))
+                {
+                    delete raw;
+                }
+            }
+
+            localWic.Reset();
+            if (SUCCEEDED(comHr))
+            {
+                CoUninitialize();
+            }
+            return 0;
+        }, args, WT_EXECUTEDEFAULT))
+    {
+        delete args;
+        token->inFlight.store(false, std::memory_order_release);
+    }
+}
+
 struct TrayPopupState
 {
     TrayService* service = nullptr;
     HWND hwnd = nullptr;
+    std::shared_ptr<AsyncPopupToken> asyncToken = std::make_shared<AsyncPopupToken>();
     bool english = false;
     float dpi = 1.0f;
     std::vector<TrayIconEntry> entries;
@@ -2232,25 +2363,13 @@ LRESULT CALLBACK TrayPopupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
                 KillTimer(hwnd, kTimerMediaPoll);
                 return 0;
             }
-            MediaPlaybackStatus fresh =
-                QueryActiveMediaStatus(s->service ? s->service->WicFactory() : nullptr);
-            if (fresh.playing != s->mediaStatus.playing
-                || fresh.title != s->mediaStatus.title
-                || fresh.artist != s->mediaStatus.artist
-                || fresh.hasSession != s->mediaStatus.hasSession)
-            {
-                s->mediaStatus = std::move(fresh);
-                s->mediaThumbDirty = true;
-                PaintTrayPopup(*s);
-            }
+            RequestAsyncTrayStatusRefresh(s->asyncToken, false);
             return 0;
         }
         if (wParam == kTimerRefreshIcons)
         {
             KillTimer(hwnd, kTimerRefreshIcons);
-            s->mediaStatus = QueryActiveMediaStatus(s->service ? s->service->WicFactory() : nullptr);
-            s->mediaThumbDirty = true;
-            s->btStatus = QueryBluetoothStatus();
+            RequestAsyncTrayStatusRefresh(s->asyncToken, true);
             if (s->service)
             {
                 s->entries = s->service->VisibleEntries();
@@ -2329,7 +2448,55 @@ LRESULT CALLBACK TrayPopupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
         }
         break;
 
+    case kMsgAsyncTrayStatusReady:
+    {
+        std::unique_ptr<AsyncTrayStatusPayload> payload(
+            reinterpret_cast<AsyncTrayStatusPayload*>(lParam));
+        if (!payload || s->closing)
+        {
+            return 0;
+        }
+        bool changed = false;
+        const bool sessionLayoutChanged =
+            (payload->media.hasSession != s->mediaStatus.hasSession);
+        if (payload->hasBluetooth)
+        {
+            if (payload->bt.available != s->btStatus.available
+                || payload->bt.enabled != s->btStatus.enabled
+                || payload->bt.connectedCount != s->btStatus.connectedCount
+                || payload->bt.connectedDevice != s->btStatus.connectedDevice)
+            {
+                s->btStatus = std::move(payload->bt);
+                changed = true;
+            }
+        }
+        if (payload->media.playing != s->mediaStatus.playing
+            || payload->media.hasSession != s->mediaStatus.hasSession
+            || payload->media.title != s->mediaStatus.title
+            || payload->media.artist != s->mediaStatus.artist
+            || payload->media.appName != s->mediaStatus.appName
+            || (payload->media.thumbnail != nullptr) != (s->mediaStatus.thumbnail != nullptr))
+        {
+            s->mediaStatus = std::move(payload->media);
+            s->mediaThumbDirty = true;
+            changed = true;
+        }
+        if (sessionLayoutChanged)
+        {
+            ResizePopupKeepBottom(*s);
+        }
+        else if (changed)
+        {
+            PaintTrayPopup(*s);
+        }
+        return 0;
+    }
+
     case WM_NCDESTROY:
+        if (s->asyncToken)
+        {
+            s->asyncToken->hwnd.store(nullptr, std::memory_order_release);
+        }
         if (s->service)
         {
             s->service->OnPopupDestroyed(hwnd);
@@ -2768,8 +2935,11 @@ void TrayService::TogglePopup(HWND owner,
     if (state->dpi < 0.75f) state->dpi = 1.0f;
     state->entries = VisibleEntries();
     QuerySystemVolume(state->volumeLevel, state->volumeMuted);
-    state->btStatus = QueryBluetoothStatus();
-    state->mediaStatus = QueryActiveMediaStatus(wic_);
+    {
+        std::lock_guard<std::mutex> lock(gCachedTrayStatusMutex);
+        state->btStatus = gCachedBtStatus;
+        state->mediaStatus = gCachedMediaStatus;
+    }
     state->mediaThumbDirty = true;
     state->onQuickSettings = std::move(onQuickSettings);
     state->onNotifications = std::move(onNotifications);
@@ -2823,6 +2993,8 @@ void TrayService::TogglePopup(HWND owner,
     }
 
     popupHwnd_ = popup;
+    state->asyncToken->hwnd.store(popup, std::memory_order_release);
+    RequestAsyncTrayStatusRefresh(state->asyncToken, true);
     state->targetWinPos = state->winPos;
     state->openedTick = GetTickCount64();
     state->openAlpha = 0;

@@ -12,9 +12,13 @@ namespace
 
 const wchar_t kWindowClassName[] = L"LightDock_Window_Class";
 const wchar_t kHideIndicatorClassName[] = L"LightDock_Hide_Indicator";
+const wchar_t kSensorClassName[] = L"LightDock_Input_Sensor";
 constexpr UINT kAppBarCallback = WM_APP + 8;
 constexpr UINT kTrashChanged = WM_APP + 9;
+constexpr WPARAM kShellWindowCreated = 1;         // HSHELL_WINDOWCREATED
+constexpr WPARAM kShellWindowDestroyed = 2;       // HSHELL_WINDOWDESTROYED
 constexpr WPARAM kShellWindowActivated = 4;       // HSHELL_WINDOWACTIVATED
+constexpr WPARAM kShellRedraw = 6;                // HSHELL_REDRAW (title / icon change)
 constexpr WPARAM kShellRudeAppActivated = 0x8004; // HSHELL_RUDEAPPACTIVATED
 constexpr WPARAM kShellFlash = 0x8006;            // HSHELL_FLASH (HSHELL_REDRAW | HSHELL_HIGHBIT)
 
@@ -185,8 +189,10 @@ bool DockWindow::Create(HINSTANCE instance, Host* host)
 
     RegisterClassExW(&windowClass);
 
+    directCompositionMode_ = true;
+    clickThrough_ = false;
     hwnd_ = CreateWindowExW(
-        WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+        WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
         kWindowClassName,
         L"LightDock",
         WS_POPUP,
@@ -271,6 +277,28 @@ void DockWindow::Destroy()
         DestroyWindow(hideIndicator_);
         hideIndicator_ = nullptr;
     }
+
+    auto destroySensor = [](HWND& sensor, bool& vis, bool dropRegistered)
+    {
+        if (sensor)
+        {
+            if (dropRegistered)
+            {
+                RevokeDragDrop(sensor);
+            }
+            DestroyWindow(sensor);
+            sensor = nullptr;
+        }
+        vis = false;
+    };
+    destroySensor(hitGate_, hitGateVisible_, true);
+    destroySensor(edgeSensor_, edgeSensorVisible_, true);
+    destroySensor(cornerSensor_, cornerSensorVisible_, false);
+    hitGateRect_ = {};
+    hitGateRadius_ = -1;
+    edgeSensorRect_ = {};
+    cornerSensorRect_ = {};
+    SetImeRawInputMonitoring(false);
 
     if (hideIndicatorDC_)
     {
@@ -690,7 +718,32 @@ void GlassLayer::Reset()
 void DockWindow::UpdateGlass(bool enabled, bool visible,
                              const D2D1_RECT_F& panel, float radius)
 {
-    backdrop_.Update(hwnd_, enabled, visible, panel, radius);
+    D2D1_RECT_F clippedPanel = panel;
+    if (hasClippedBounds_)
+    {
+        if (!visible || IsRectEmpty(&visibleBounds_))
+        {
+            backdrop_.Update(hwnd_, enabled, false, D2D1::RectF(), 0.0f);
+            return;
+        }
+        const float ox = static_cast<float>(sourceOrigin_.x);
+        const float oy = static_cast<float>(sourceOrigin_.y);
+        const float visW = static_cast<float>(
+            visibleBounds_.right - visibleBounds_.left);
+        const float visH = static_cast<float>(
+            visibleBounds_.bottom - visibleBounds_.top);
+        clippedPanel.left = (std::max)(0.0f, panel.left - ox);
+        clippedPanel.top = (std::max)(0.0f, panel.top - oy);
+        clippedPanel.right = (std::min)(visW, panel.right - ox);
+        clippedPanel.bottom = (std::min)(visH, panel.bottom - oy);
+        if (clippedPanel.right <= clippedPanel.left
+            || clippedPanel.bottom <= clippedPanel.top)
+        {
+            backdrop_.Update(hwnd_, enabled, false, D2D1::RectF(), 0.0f);
+            return;
+        }
+    }
+    backdrop_.Update(hwnd_, enabled, visible, clippedPanel, radius);
 }
 
 void GlassLayer::Update(HWND foreground, bool enabled, bool visible,
@@ -788,6 +841,29 @@ void GlassLayer::Sync(HWND foreground, bool reshape)
     }
 }
 
+void DockWindow::EnableLayeredFallback()
+{
+    if (!hwnd_ || !directCompositionMode_)
+    {
+        return;
+    }
+    directCompositionMode_ = false;
+    LONG_PTR exStyle = GetWindowLongPtrW(hwnd_, GWL_EXSTYLE);
+    exStyle &= ~WS_EX_NOREDIRECTIONBITMAP;
+    exStyle |= WS_EX_LAYERED;
+    if (clickThrough_)
+    {
+        exStyle |= WS_EX_TRANSPARENT;
+    }
+    else
+    {
+        exStyle &= ~WS_EX_TRANSPARENT;
+    }
+    SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, exStyle);
+    SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+}
+
 void DockWindow::SetClickThrough(bool clickThrough)
 {
     if (!hwnd_ || clickThrough_ == clickThrough)
@@ -798,22 +874,358 @@ void DockWindow::SetClickThrough(bool clickThrough)
     LONG_PTR exStyle = GetWindowLongPtrW(hwnd_, GWL_EXSTYLE);
     if (clickThrough)
     {
-        exStyle |= WS_EX_TRANSPARENT;
+        if (directCompositionMode_)
+        {
+            // win32k requires WS_EX_LAYERED | WS_EX_TRANSPARENT to pass mouse
+            // hit-testing across process boundaries while DirectComposition
+            // continues driving visual output unaffected.
+            exStyle |= (WS_EX_LAYERED | WS_EX_TRANSPARENT);
+        }
+        else
+        {
+            exStyle |= WS_EX_TRANSPARENT;
+        }
+        trackingMouseLeave_ = false;
     }
     else
     {
-        exStyle &= ~WS_EX_TRANSPARENT;
+        if (directCompositionMode_)
+        {
+            exStyle &= ~(WS_EX_LAYERED | WS_EX_TRANSPARENT);
+        }
+        else
+        {
+            exStyle &= ~WS_EX_TRANSPARENT;
+        }
     }
     SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, exStyle);
     clickThrough_ = clickThrough;
 }
 
-void DockWindow::SetBounds(int x, int y, int width, int height)
+void DockWindow::ArmMouseLeaveTracking()
+{
+    if (!hwnd_ || clickThrough_ || trackingMouseLeave_)
+    {
+        return;
+    }
+    TRACKMOUSEEVENT tme{};
+    tme.cbSize = sizeof(tme);
+    tme.dwFlags = TME_LEAVE;
+    tme.hwndTrack = hwnd_;
+    if (TrackMouseEvent(&tme))
+    {
+        trackingMouseLeave_ = true;
+    }
+}
+
+void DockWindow::SetImeRawInputMonitoring(bool enabled)
+{
+    if (!hwnd_ || imeRawInputRegistered_ == enabled)
+    {
+        return;
+    }
+
+    RAWINPUTDEVICE rid{};
+    rid.usUsagePage = 0x01; // Generic Desktop Controls
+    rid.usUsage = 0x06;     // Keyboard
+    if (enabled)
+    {
+        rid.dwFlags = RIDEV_INPUTSINK;
+        rid.hwndTarget = hwnd_;
+        if (RegisterRawInputDevices(&rid, 1, sizeof(rid)))
+        {
+            imeRawInputRegistered_ = true;
+        }
+    }
+    else
+    {
+        rid.dwFlags = RIDEV_REMOVE;
+        rid.hwndTarget = nullptr;
+        RegisterRawInputDevices(&rid, 1, sizeof(rid));
+        imeRawInputRegistered_ = false;
+    }
+}
+
+LRESULT CALLBACK DockWindow::SensorWndProc(HWND hwnd, UINT message,
+                                           WPARAM wParam, LPARAM lParam)
+{
+    DockWindow* self = nullptr;
+    if (message == WM_NCCREATE)
+    {
+        const auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        self = static_cast<DockWindow*>(cs ? cs->lpCreateParams : nullptr);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+        return TRUE;
+    }
+    self = reinterpret_cast<DockWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (!self)
+    {
+        return DefWindowProcW(hwnd, message, wParam, lParam);
+    }
+    return self->HandleSensorMessage(hwnd, message, wParam, lParam);
+}
+
+LRESULT DockWindow::HandleSensorMessage(HWND sensor, UINT message,
+                                        WPARAM wParam, LPARAM lParam)
+{
+    switch (message)
+    {
+    case WM_MOUSEACTIVATE:
+        return MA_NOACTIVATE;
+
+    case WM_ERASEBKGND:
+        return 1;
+
+    case WM_SETCURSOR:
+        SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+        return TRUE;
+
+    case WM_MOUSEMOVE:
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONUP:
+    case WM_RBUTTONUP:
+    case WM_MBUTTONUP:
+    {
+        if (sensor == hitGate_)
+        {
+            POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            ClientToScreen(sensor, &pt);
+            const RECT bounds = GetBounds();
+            const float x = static_cast<float>(pt.x - bounds.left);
+            const float y = static_cast<float>(pt.y - bounds.top);
+
+            if (hitGateVisible_)
+            {
+                ShowWindow(hitGate_, SW_HIDE);
+                hitGateVisible_ = false;
+                hitGateTrackingLeave_ = false;
+            }
+            SetClickThrough(false);
+            ArmMouseLeaveTracking();
+
+            if (host_)
+            {
+                if (message == WM_MOUSEMOVE)
+                {
+                    host_->OnMouseMove(x, y);
+                }
+                else
+                {
+                    const bool down = (message == WM_LBUTTONDOWN);
+                    const int button = (message == WM_RBUTTONUP)
+                        ? 1 : ((message == WM_MBUTTONUP) ? 2 : 0);
+                    host_->OnMouseMove(x, y);
+                    host_->OnMouseButton(button, down, x, y);
+                }
+            }
+            return 0;
+        }
+
+        if (sensor == edgeSensor_)
+        {
+            if (!edgeSensorTrackingLeave_)
+            {
+                TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, sensor, 0};
+                if (TrackMouseEvent(&tme))
+                {
+                    edgeSensorTrackingLeave_ = true;
+                }
+            }
+            if (host_)
+            {
+                host_->OnEdgeSensorMouse(true);
+            }
+            return 0;
+        }
+
+        if (sensor == cornerSensor_)
+        {
+            if (!cornerSensorTrackingLeave_)
+            {
+                TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, sensor, 0};
+                if (TrackMouseEvent(&tme))
+                {
+                    cornerSensorTrackingLeave_ = true;
+                }
+            }
+            if (host_)
+            {
+                host_->OnCornerSensorMouse(true);
+            }
+            return 0;
+        }
+        break;
+    }
+
+    case WM_MOUSELEAVE:
+        if (sensor == hitGate_)
+        {
+            hitGateTrackingLeave_ = false;
+        }
+        else if (sensor == edgeSensor_)
+        {
+            edgeSensorTrackingLeave_ = false;
+            if (host_) host_->OnEdgeSensorMouse(false);
+        }
+        else if (sensor == cornerSensor_)
+        {
+            cornerSensorTrackingLeave_ = false;
+            if (host_) host_->OnCornerSensorMouse(false);
+        }
+        return 0;
+    }
+    return DefWindowProcW(sensor, message, wParam, lParam);
+}
+
+void DockWindow::UpdateInputSensors(bool enableHitGate,
+                                    const RECT& hitGateRect,
+                                    int hitGateCornerRadius,
+                                    bool enableEdgeSensor,
+                                    const RECT& edgeSensorRect,
+                                    bool enableCornerSensor,
+                                    const RECT& cornerSensorRect)
 {
     if (!hwnd_)
     {
         return;
     }
+
+    static bool classRegistered = false;
+    HINSTANCE instance = GetModuleHandleW(nullptr);
+    if (!classRegistered)
+    {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = &DockWindow::SensorWndProc;
+        wc.hInstance = instance;
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.lpszClassName = kSensorClassName;
+        RegisterClassExW(&wc);
+        classRegistered = true;
+    }
+
+    auto ensureSensor = [&](HWND& sensor, bool registerDrop) -> bool
+    {
+        if (sensor && IsWindow(sensor))
+        {
+            return true;
+        }
+        sensor = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            kSensorClassName, L"", WS_POPUP,
+            0, 0, 1, 1, nullptr, nullptr, instance, this);
+        if (!sensor)
+        {
+            return false;
+        }
+        // Alpha = 1/255 (~0.39%): completely invisible visually while allowing
+        // win32k to deliver instant zero-polling WM_MOUSEMOVE / OLE DragEnter.
+        SetLayeredWindowAttributes(sensor, 0, 1, LWA_ALPHA);
+        if (registerDrop)
+        {
+            RegisterDragDrop(sensor, this);
+        }
+        return true;
+    };
+
+    auto syncSensor = [&](HWND& sensor, bool& vis, bool& tracking,
+                          RECT& cachedRect, bool enabled, const RECT& desired,
+                          bool registerDrop, int radius, int* cachedRadius)
+    {
+        const int w = desired.right - desired.left;
+        const int h = desired.bottom - desired.top;
+        if (!enabled || w <= 0 || h <= 0)
+        {
+            if (vis && sensor && IsWindow(sensor))
+            {
+                ShowWindow(sensor, SW_HIDE);
+            }
+            vis = false;
+            tracking = false;
+            return;
+        }
+
+        if (!ensureSensor(sensor, registerDrop))
+        {
+            return;
+        }
+
+        const bool sizeChanged = (w != (cachedRect.right - cachedRect.left))
+            || (h != (cachedRect.bottom - cachedRect.top));
+        const bool posChanged = (desired.left != cachedRect.left)
+            || (desired.top != cachedRect.top);
+        const bool radiusChanged = cachedRadius && (*cachedRadius != radius);
+
+        if (cachedRadius && (sizeChanged || radiusChanged || !vis))
+        {
+            *cachedRadius = radius;
+            HRGN rgn = radius > 0
+                ? CreateRoundRectRgn(0, 0, w + 1, h + 1, radius * 2, radius * 2)
+                : CreateRectRgn(0, 0, w, h);
+            if (rgn && !SetWindowRgn(sensor, rgn, FALSE))
+            {
+                DeleteObject(rgn);
+            }
+        }
+
+        if (!vis || sizeChanged || posChanged)
+        {
+            cachedRect = desired;
+            SetWindowPos(sensor, HWND_TOPMOST,
+                         desired.left, desired.top, w, h,
+                         SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+            vis = true;
+        }
+    };
+
+    syncSensor(hitGate_, hitGateVisible_, hitGateTrackingLeave_,
+               hitGateRect_, enableHitGate, hitGateRect,
+               true, (std::max)(0, hitGateCornerRadius), &hitGateRadius_);
+    syncSensor(edgeSensor_, edgeSensorVisible_, edgeSensorTrackingLeave_,
+               edgeSensorRect_, enableEdgeSensor, edgeSensorRect,
+               true, 0, nullptr);
+    syncSensor(cornerSensor_, cornerSensorVisible_, cornerSensorTrackingLeave_,
+               cornerSensorRect_, enableCornerSensor, cornerSensorRect,
+               false, 0, nullptr);
+}
+
+void DockWindow::SetBounds(int x, int y, int width, int height,
+                           const RECT* clipRect)
+{
+    if (!hwnd_)
+    {
+        return;
+    }
+
+    logicalBounds_ = RECT{x, y, x + width, y + height};
+
+    if (clipRect && !IsRectEmpty(clipRect))
+    {
+        hasClippedBounds_ = true;
+        RECT clipped{};
+        if (!IntersectRect(&clipped, &logicalBounds_, clipRect)
+            || IsRectEmpty(&clipped))
+        {
+            visibleBounds_ = RECT{};
+            sourceOrigin_ = POINT{0, 0};
+            ShowWindow(hwnd_, SW_HIDE);
+            backdrop_.Update(hwnd_, true, false, D2D1::RectF(), 0.0f);
+            return;
+        }
+
+        visibleBounds_ = clipped;
+        sourceOrigin_ = POINT{clipped.left - x, clipped.top - y};
+        SetWindowPos(hwnd_, HWND_TOPMOST,
+                     clipped.left, clipped.top,
+                     clipped.right - clipped.left,
+                     clipped.bottom - clipped.top,
+                     SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+        return;
+    }
+
+    hasClippedBounds_ = false;
+    visibleBounds_ = logicalBounds_;
+    sourceOrigin_ = POINT{0, 0};
 
     // HWND_TOPMOST was previously paired with SWP_NOZORDER, which makes the
     // HWND_TOPMOST argument a no-op. That allowed Explorer's auto-hidden
@@ -843,6 +1255,11 @@ void DockWindow::EnsureTopmost()
 
 RECT DockWindow::GetBounds() const
 {
+    if (hasClippedBounds_)
+    {
+        return logicalBounds_;
+    }
+
     RECT bounds{};
     if (hwnd_)
     {
@@ -861,6 +1278,20 @@ bool DockWindow::Present(HDC surfaceDC, int width, int height)
 
     POINT origin{0, 0};
     SIZE size{width, height};
+    POINT* dstPosPtr = nullptr;
+    POINT dstPos{0, 0};
+    if (hasClippedBounds_)
+    {
+        if (IsRectEmpty(&visibleBounds_))
+        {
+            return false;
+        }
+        origin = sourceOrigin_;
+        dstPos = POINT{visibleBounds_.left, visibleBounds_.top};
+        dstPosPtr = &dstPos;
+        size = SIZE{visibleBounds_.right - visibleBounds_.left,
+                    visibleBounds_.bottom - visibleBounds_.top};
+    }
 
     BLENDFUNCTION blend{};
     blend.BlendOp = AC_SRC_OVER;
@@ -871,7 +1302,7 @@ bool DockWindow::Present(HDC surfaceDC, int width, int height)
     return UpdateLayeredWindow(
                hwnd_,
                nullptr,
-               nullptr,
+               dstPosPtr,
                &size,
                surfaceDC,
                &origin,
@@ -979,6 +1410,18 @@ LRESULT DockWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
             {
                 host_->OnWindowActivated(target);
             }
+            else if (wParam == kShellWindowCreated)
+            {
+                host_->OnShellWindowCreated(target);
+            }
+            else if (wParam == kShellWindowDestroyed)
+            {
+                host_->OnShellWindowDestroyed(target);
+            }
+            else if (wParam == kShellRedraw)
+            {
+                host_->OnShellWindowRedraw(target);
+            }
         }
         return 0;
     }
@@ -998,8 +1441,65 @@ LRESULT DockWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
         return 0;
 
     case kSearchHotkeyRequest:
+    case WM_HOTKEY:
         if (host_) host_->OnSearchHotkey();
         return 0;
+
+    case kAsyncWorkReady:
+        return 0;
+
+    case kDirectoryChanged:
+        if (host_) host_->OnDirectoryWatchTriggered();
+        return 0;
+
+    case kProcessExited:
+        if (host_) host_->OnWatchedProcessExited();
+        return 0;
+
+    case WM_INPUTLANGCHANGE:
+        if (host_) host_->OnInputLanguageChanged();
+        break;
+
+    case WM_INPUT:
+    {
+        if (host_ && imeRawInputRegistered_)
+        {
+            BYTE rawBuf[64]{};
+            UINT rawSize = sizeof(rawBuf);
+            if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lParam),
+                                RID_INPUT, rawBuf, &rawSize,
+                                sizeof(RAWINPUTHEADER)) != static_cast<UINT>(-1))
+            {
+                const auto* raw = reinterpret_cast<const RAWINPUT*>(rawBuf);
+                if (raw->header.dwType == RIM_TYPEKEYBOARD)
+                {
+                    const USHORT vk = raw->data.keyboard.VKey;
+                    if (vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT
+                        || vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL
+                        || vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU
+                        || vk == VK_LWIN || vk == VK_RWIN
+                        || vk == VK_CAPITAL || vk == VK_SPACE
+                        || vk == VK_KANJI || vk == VK_CONVERT
+                        || vk == VK_NONCONVERT || vk == VK_MODECHANGE)
+                    {
+                        const bool ctrlHeld = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+                        const bool altHeld = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+                        const bool winHeld = (GetAsyncKeyState(VK_LWIN) & 0x8000) != 0
+                            || (GetAsyncKeyState(VK_RWIN) & 0x8000) != 0;
+                        if (vk != VK_SPACE || ctrlHeld || altHeld || winHeld)
+                        {
+                            const bool profileHint = winHeld || altHeld
+                                || (vk == VK_SPACE && (ctrlHeld || winHeld))
+                                || ((vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT)
+                                    && (ctrlHeld || altHeld));
+                            host_->OnImeModifierKey(profileHint);
+                        }
+                    }
+                }
+            }
+        }
+        return DefWindowProcW(hwnd_, message, wParam, lParam);
+    }
 
     case kTrashChanged:
     {
@@ -1026,8 +1526,7 @@ LRESULT DockWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
     {
         POINT screen{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
 
-        RECT bounds{};
-        GetWindowRect(hwnd_, &bounds);
+        const RECT bounds = GetBounds();
 
         const float x = static_cast<float>(screen.x - bounds.left);
         const float y = static_cast<float>(screen.y - bounds.top);
@@ -1056,8 +1555,11 @@ LRESULT DockWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
 
     case WM_MOUSEMOVE:
     {
-        const float x = static_cast<float>(GET_X_LPARAM(lParam));
-        const float y = static_cast<float>(GET_Y_LPARAM(lParam));
+        ArmMouseLeaveTracking();
+        const float x = static_cast<float>(
+            GET_X_LPARAM(lParam) + (hasClippedBounds_ ? sourceOrigin_.x : 0));
+        const float y = static_cast<float>(
+            GET_Y_LPARAM(lParam) + (hasClippedBounds_ ? sourceOrigin_.y : 0));
 
         if (host_)
         {
@@ -1067,13 +1569,23 @@ LRESULT DockWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
         return 0;
     }
 
+    case WM_MOUSELEAVE:
+        trackingMouseLeave_ = false;
+        if (host_)
+        {
+            host_->OnMouseLeave();
+        }
+        return 0;
+
     case WM_LBUTTONDOWN:
     case WM_LBUTTONUP:
     case WM_RBUTTONUP:
     case WM_MBUTTONUP:
     {
-        const float x = static_cast<float>(GET_X_LPARAM(lParam));
-        const float y = static_cast<float>(GET_Y_LPARAM(lParam));
+        const float x = static_cast<float>(
+            GET_X_LPARAM(lParam) + (hasClippedBounds_ ? sourceOrigin_.x : 0));
+        const float y = static_cast<float>(
+            GET_Y_LPARAM(lParam) + (hasClippedBounds_ ? sourceOrigin_.y : 0));
 
         if (host_)
         {
@@ -1147,8 +1659,18 @@ LRESULT DockWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
     }
 
     case WM_SETTINGCHANGE:
-        // Avoid recreating the surface on our own AppBar changes.
-        if (wParam == SPI_SETWORKAREA) break;
+        if (wParam == SPI_SETWORKAREA)
+        {
+            if (host_ && !appBarUpdating_)
+            {
+                host_->OnDisplayConfigurationChanged();
+            }
+            return 0;
+        }
+        if (host_)
+        {
+            host_->OnInputLanguageChanged();
+        }
         [[fallthrough]];
     case WM_DWMCOMPOSITIONCHANGED:
     case WM_THEMECHANGED:
@@ -1293,8 +1815,7 @@ ULONG STDMETHODCALLTYPE DockWindow::Release()
 
 void DockWindow::DropPoint(POINTL point, float& x, float& y) const
 {
-    RECT bounds{};
-    GetWindowRect(hwnd_, &bounds);
+    const RECT bounds = GetBounds();
     x = static_cast<float>(point.x - bounds.left);
     y = static_cast<float>(point.y - bounds.top);
 }

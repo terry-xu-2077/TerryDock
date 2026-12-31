@@ -1181,16 +1181,10 @@ void Launcher::Show(Mode mode, const RECT& icon, DockEdge edge)
         else applications_.get();
     }
     if (mode_ == Mode::Search) bodyH_ = 0.0f;
-    const bool refreshLater = mode_ == Mode::Start
-        && !catalog_.Apps().empty() && catalog_.Stale();
-    if (mode_ == Mode::Search)
+    WarmApplications();
+    if (applications_.valid())
     {
-        WarmApplications();
-        if (applications_.valid()) SetTimer(hwnd_, kAppTimer, 30, nullptr);
-    }
-    else if (catalog_.Apps().empty())
-    {
-        catalog_.Refresh(true);
+        SetTimer(hwnd_, kAppTimer, 20, nullptr);
     }
     pins_ = host_ ? host_->LauncherPins() : std::vector<std::wstring>{};
     hidden_ = host_ ? host_->LauncherHidden() : std::vector<std::wstring>{};
@@ -1199,10 +1193,6 @@ void Launcher::Show(Mode mode, const RECT& icon, DockEdge edge)
     dragSlot_ = -1;
     query_.clear();
     UpdateResults();
-    if (refreshLater)
-    {
-        PostMessageW(hwnd_, kRefreshMessage, 0, 0);
-    }
 
     alpha_ = 0;
     shownAt_ = GetTickCount64();
@@ -2823,11 +2813,74 @@ ID2D1Bitmap* Launcher::ScaledIcon(AppCatalog::App& app, int pixels)
                 scaler.Get(), GUID_WICPixelFormat32bppPBGRA,
                 WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom)))
         {
+            IWICBitmapSource* uploadSrc = converter.Get();
+            ComPtr<IWICBitmap> maskedBmp;
+            if (SUCCEEDED(wic->CreateBitmapFromSource(
+                    converter.Get(), WICBitmapCacheOnLoad, &maskedBmp)) && maskedBmp)
+            {
+                const float halfPlate = static_cast<float>(pixels) * 0.5f;
+                const float r = static_cast<float>(pixels) * 0.225f;
+                const float inner = halfPlate - r;
+                const float cx = static_cast<float>(scaledWidth) * 0.5f;
+                const float cy = static_cast<float>(scaledHeight) * 0.5f;
+                const float qxMax = cx - inner;
+                const float qyMax = cy - inner;
+                const float oxMax = (std::max)(qxMax, 0.0f);
+                const float oyMax = (std::max)(qyMax, 0.0f);
+                const float cornerDist = std::sqrt(oxMax * oxMax + oyMax * oyMax)
+                    + (std::min)((std::max)(qxMax, qyMax), 0.0f) - r;
+
+                if (cornerDist > -0.5f)
+                {
+                    WICRect lockRc{0, 0, static_cast<INT>(scaledWidth), static_cast<INT>(scaledHeight)};
+                    ComPtr<IWICBitmapLock> lock;
+                    UINT stride = 0, bufSize = 0;
+                    BYTE* data = nullptr;
+                    if (SUCCEEDED(maskedBmp->Lock(&lockRc, WICBitmapLockWrite, &lock))
+                        && SUCCEEDED(lock->GetStride(&stride))
+                        && SUCCEEDED(lock->GetDataPointer(&bufSize, &data)) && data)
+                    {
+                        for (UINT y = 0; y < scaledHeight; ++y)
+                        {
+                            BYTE* row = data + static_cast<size_t>(y) * stride;
+                            const float qy = std::fabs((static_cast<float>(y) + 0.5f) - cy) - inner;
+                            const float oy = (std::max)(qy, 0.0f);
+                            for (UINT x = 0; x < scaledWidth; ++x)
+                            {
+                                const float qx = std::fabs((static_cast<float>(x) + 0.5f) - cx) - inner;
+                                if (qx <= 0.0f && qy <= 0.0f && (std::max)(qx, qy) - r <= -0.5f)
+                                {
+                                    continue;
+                                }
+                                const float ox = (std::max)(qx, 0.0f);
+                                const float dist = std::sqrt(ox * ox + oy * oy)
+                                    + (std::min)((std::max)(qx, qy), 0.0f) - r;
+                                const float cov = std::clamp(0.5f - dist, 0.0f, 1.0f);
+                                if (cov >= 1.0f) continue;
+                                BYTE* px = row + static_cast<size_t>(x) * 4;
+                                if (cov <= 0.0f)
+                                {
+                                    px[0] = px[1] = px[2] = px[3] = 0;
+                                }
+                                else
+                                {
+                                    for (int c = 0; c < 4; ++c)
+                                    {
+                                        px[c] = static_cast<BYTE>(static_cast<float>(px[c]) * cov + 0.5f);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                uploadSrc = maskedBmp.Get();
+            }
+
             const D2D1_BITMAP_PROPERTIES properties = D2D1::BitmapProperties(
                 D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
                                   D2D1_ALPHA_MODE_PREMULTIPLIED),
                 96.0f * scale_, 96.0f * scale_);
-            target_->CreateBitmapFromWicBitmap(converter.Get(), &properties, &bitmap);
+            target_->CreateBitmapFromWicBitmap(uploadSrc, &properties, &bitmap);
         }
     }
 
@@ -2880,9 +2933,7 @@ void Launcher::DrawIcon(AppCatalog::App& app, const D2D1_RECT_F& requested)
         target_->FillRoundedRectangle(shape, brush_.Get());
     }
 
-    ComPtr<ID2D1RoundedRectangleGeometry> clip;
-    if (bitmap && SUCCEEDED(ui::Direct2D()->CreateRoundedRectangleGeometry(
-            shape, &clip)))
+    if (bitmap)
     {
         const D2D1_SIZE_U artwork = bitmap->GetPixelSize();
         const int offsetX = (pixels - static_cast<int>(artwork.width)) / 2;
@@ -2891,10 +2942,8 @@ void Launcher::DrawIcon(AppCatalog::App& app, const D2D1_RECT_F& requested)
         const float y = rect.top + offsetY * hairline;
         const D2D1_RECT_F artworkRect = D2D1::RectF(
             x, y, x + artwork.width * hairline, y + artwork.height * hairline);
-        target_->PushLayer(D2D1::LayerParameters(rect, clip.Get()), nullptr);
         target_->DrawBitmap(bitmap, artworkRect, 1.0f,
-                            D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
-        target_->PopLayer();
+                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
     }
 
     brush_->SetColor(darkPlate || colored ? D2D1::ColorF(1, 1, 1, 0.10f)

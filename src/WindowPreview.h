@@ -30,6 +30,10 @@ public:
 
         /// User clicked the close (X) button on one of the preview cards.
         virtual void OnPreviewWindowClosed(int row) = 0;
+
+        /// Pointer moved across preview cards or left the preview popup.
+        virtual void OnPreviewMouseMove(int row) { (void)row; }
+        virtual void OnPreviewMouseLeave() {}
     };
 
     struct Entry
@@ -102,6 +106,7 @@ private:
     int lastClientWidth_ = 0;
     int lastClientHeight_ = 0;
     bool visible_ = false;
+    bool trackingMouseLeave_ = false;
 };
 
 } // namespace ld

@@ -23,6 +23,7 @@ std::wstring GetIconLibraryDir();
 bool EnsureDirectoryExists(const std::wstring& directory);
 bool FileExists(const std::wstring& path);
 bool DeleteFileIfExists(const std::wstring& path);
+bool WriteFileAtomically(const std::wstring& path, std::string_view content);
 
 /// Lower-cased extension including the dot, e.g. L".lnk". Empty when none.
 std::wstring GetFileExtension(const std::wstring& path);

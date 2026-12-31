@@ -608,12 +608,7 @@ void ToastSeenStore::Save() const
         root.Set(WideToUtf8(key), json::Value(std::to_string(ts)));
     }
     const std::string encoded = json::Serialize(root, true);
-    const std::wstring path = StorePath();
-    if (FILE* file = _wfopen(path.c_str(), L"wb"))
-    {
-        fwrite(encoded.data(), 1, encoded.size(), file);
-        fclose(file);
-    }
+    WriteFileAtomically(StorePath(), encoded);
 }
 
 int64_t ToastSeenStore::SeenAt(std::wstring_view key) const

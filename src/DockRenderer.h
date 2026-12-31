@@ -3,7 +3,13 @@
 #include "Common.h"
 #include "DockTransform.h"
 
+#include <d2d1_1.h>
+#include <d3d11.h>
+#include <dcomp.h>
+#include <dxgi1_2.h>
+
 #include <array>
+#include <string>
 #include <vector>
 
 namespace ld
@@ -11,29 +17,32 @@ namespace ld
 
 struct DigitalClockColors;
 
-/// Owns the off screen 32bpp premultiplied surface that is handed to
-/// UpdateLayeredWindow.
-///
-/// Pipeline:  HWND (WS_EX_LAYERED)
-///              -> Direct2D DC render target bound to a DIB section
-///              -> UpdateLayeredWindow
-///
-/// Nothing is drawn with GDI and no child controls exist, so the window keeps
-/// true per pixel alpha and clean anti aliased rounded corners.
+/// Hardware-accelerated Direct3D 11 + Direct2D 1.1 + DirectComposition renderer
+/// with a compact two-visual composition tree (`dockVisual_` for the active bar
+/// strip and `bubbleVisual_` for on-demand hover tooltips / preview frames),
+/// plus automatic fallback to `ID2D1DCRenderTarget` + `UpdateLayeredWindow`.
 class DockRenderer
 {
 public:
     ~DockRenderer();
 
     bool Initialize();
+    bool BindWindow(HWND hwnd);
+    bool IsDirectComposition() const { return dcompActive_; }
     void Shutdown();
 
-    /// Recreates the DIB + Direct2D render target for a new surface size.
+    /// Sets the active physical sub-rectangle occupied by the Dock bar + icon
+    /// magnification + bounce + shadow so the main GPU swapchain does not waste
+    /// memory or fillrate on empty tooltip/preview headroom.
+    void SetActiveBarRect(const RECT& barPhysicalRect);
+
+    /// Recreates or resizes the swapchain / render target for a new logical canvas.
     bool Resize(int width, int height);
     void SetOrientation(DockEdge edge, float logicalWidth, float logicalHeight);
 
     bool BeginDraw();
     bool EndDraw();
+    bool PresentComposition(POINT sourceOrigin);
 
     ID2D1RenderTarget* Target() const { return rt_.Get(); }
     IWICImagingFactory* Wic() const { return wic_.Get(); }
@@ -41,6 +50,8 @@ public:
     HDC SurfaceDC() const { return memoryDC_; }
     int Width() const { return width_; }
     int Height() const { return height_; }
+    int ActiveStripWidth() const { return dockStripW_; }
+    int ActiveStripHeight() const { return dockStripH_; }
 
     /// Panel style. The shadow is baked once for the widest panel the dock
     /// can ever reach and then stretched horizontally as the panel breathes.
@@ -171,12 +182,53 @@ public:
         TailSide side, D2D1_POINT_2F tip, float halfBase);
 
 private:
+    D2D1_MATRIX_3X2_F BasePhysicalTransform() const
+    {
+        return D2D1::Matrix3x2F::Translation(-renderOffsetX_, -renderOffsetY_);
+    }
+    D2D1_MATRIX_3X2_F LogicalTransform() const
+    {
+        return DockTransform(edge_, logicalWidth_, logicalHeight_).Matrix()
+            * BasePhysicalTransform();
+    }
+
+    bool EnsureDockSwapChain(int stripW, int stripH);
+    bool EnsureBubbleSwapChain(int reqW, int reqH);
+    void RenderBubbleOverlay();
+    void DrawTooltipImmediate(const std::wstring& text,
+                              float centerX,
+                              float bottom,
+                              float scale,
+                              float dpiScale,
+                              float cornerRadius,
+                              float opacity,
+                              bool arrowUp);
+    void DrawPreviewBubbleImmediate(const D2D1_RECT_F& body,
+                                    const D2D1_RECT_F& hole,
+                                    D2D1_POINT_2F tip,
+                                    DockEdge edge,
+                                    float scale,
+                                    float cornerRadius);
+    bool MeasureAndLayoutTooltip(const std::wstring& text,
+                                 float centerX,
+                                 float bottom,
+                                 float scale,
+                                 float dpiScale,
+                                 bool arrowUp,
+                                 D2D1_RECT_F& outBody,
+                                 D2D1_POINT_2F& outTip,
+                                 TailSide& outSide,
+                                 float& outHalfBase,
+                                 float& outPadX,
+                                 float& outPadY);
+
     void FillAndStrokeBubble(ID2D1Geometry* geometry,
                              ID2D1Brush* fill,
                              ID2D1Brush* border,
                              float strokeWidth);
 
     void ReleaseSurface();
+    void ReleaseDeviceResources();
     void EnsureBrushes();
     void EnsurePlateBrush(bool gradient,
                           const D2D1_COLOR_F& top,
@@ -187,9 +239,87 @@ private:
     void BuildShadow();
 
     ComPtr<ID2D1Factory> d2d_;
+    ComPtr<ID2D1Factory1> d2d1_;
     ComPtr<IDWriteFactory> dwrite_;
     ComPtr<IWICImagingFactory> wic_;
 
+    // Direct3D 11 + Direct2D 1.1 + DirectComposition zero-copy pipeline.
+    HWND boundHwnd_ = nullptr;
+    bool dcompActive_ = false;
+    bool dcompNeedsCommit_ = false;
+    ComPtr<ID3D11Device> d3dDevice_;
+    ComPtr<ID3D11DeviceContext> d3dContext_;
+    ComPtr<IDXGIDevice1> dxgiDevice_;
+    ComPtr<IDXGIFactory2> dxgiFactory_;
+    ComPtr<ID2D1Device> d2dDevice_;
+    ComPtr<ID2D1DeviceContext> dc_;
+    ComPtr<IDCompositionDevice> dcompDevice_;
+    ComPtr<IDCompositionTarget> dcompTarget_;
+    ComPtr<IDCompositionVisual> rootVisual_;
+    ComPtr<IDCompositionVisual> dockVisual_;
+    ComPtr<IDCompositionVisual> bubbleVisual_;
+
+    ComPtr<IDXGISwapChain1> dockSwapChain_;
+    ComPtr<ID2D1Bitmap1> dockTargetBitmap_;
+    int dockStripW_ = 0;
+    int dockStripH_ = 0;
+    bool dockNeedsPresent_ = false;
+    RECT activeBarRect_{};
+    bool hasActiveBarRect_ = false;
+    float lastDockOffsetX_ = -1e9f;
+    float lastDockOffsetY_ = -1e9f;
+
+    ComPtr<IDXGISwapChain1> bubbleSwapChain_;
+    ComPtr<ID2D1Bitmap1> bubbleTargetBitmap_;
+    int bubbleSwapW_ = 0;
+    int bubbleSwapH_ = 0;
+    bool bubbleVisibleInTree_ = false;
+    bool bubbleNeedsPresent_ = false;
+    float bubblePosX_ = 0.0f;
+    float bubblePosY_ = 0.0f;
+    float lastBubbleOffsetX_ = -1e9f;
+    float lastBubbleOffsetY_ = -1e9f;
+
+    float renderOffsetX_ = 0.0f;
+    float renderOffsetY_ = 0.0f;
+
+    struct PendingTooltip
+    {
+        bool active = false;
+        std::wstring text;
+        float centerX = 0.0f;
+        float bottom = 0.0f;
+        float scale = 1.0f;
+        float dpiScale = 1.0f;
+        float cornerRadius = 10.0f;
+        float opacity = 1.0f;
+        bool arrowUp = false;
+    } pendingTooltip_;
+
+    struct PendingPreviewBubble
+    {
+        bool active = false;
+        D2D1_RECT_F body{};
+        D2D1_RECT_F hole{};
+        D2D1_POINT_2F tip{};
+        DockEdge edge = DockEdge::Bottom;
+        float scale = 1.0f;
+        float cornerRadius = 10.0f;
+    } pendingPreview_;
+
+    // Cached bubble content key so moving the cursor across the same icon
+    // translates `bubbleVisual_` in hardware without re-rasterizing text.
+    std::wstring cachedBubbleText_;
+    float cachedBubbleFontSize_ = -1.0f;
+    float cachedBubbleRadius_ = -1.0f;
+    float cachedBubbleOpacity_ = -1.0f;
+    bool cachedBubbleArrowUp_ = false;
+    DockEdge cachedBubbleEdge_ = DockEdge::Bottom;
+    bool cachedBubbleIsTooltip_ = false;
+    float cachedBubbleLocalTipOffsetX_ = 0.0f;
+    float cachedBubbleLocalTipOffsetY_ = 0.0f;
+
+    // Fallback GDI + DCRenderTarget state.
     HDC screenDC_ = nullptr;
     HDC memoryDC_ = nullptr;
     HBITMAP dib_ = nullptr;
@@ -199,18 +329,36 @@ private:
     int width_ = 0;
     int height_ = 0;
 
-    ComPtr<ID2D1DCRenderTarget> rt_;
+    ComPtr<ID2D1RenderTarget> rt_;
+    ComPtr<ID2D1DCRenderTarget> dcRt_;
 
     ComPtr<ID2D1SolidColorBrush> backgroundBrush_;
     /// Custom panel background gradient (see SetPanelBackground).
     ComPtr<ID2D1LinearGradientBrush> panelGradient_;
+    ComPtr<ID2D1LinearGradientBrush> liquidSheenBrush_;
+    ComPtr<ID2D1LinearGradientBrush> liquidRimBrush_;
     /// Panel outline: one uniform hairline all the way around.
     ComPtr<ID2D1SolidColorBrush> edgeBrush_;
     /// Icon plate rim highlight, same idea but tuned for tile sized rects.
     ComPtr<ID2D1SolidColorBrush> rimBrush_;
     ComPtr<ID2D1SolidColorBrush> indicatorBrush_;
     ComPtr<ID2D1SolidColorBrush> badgeBrush_;
+    ComPtr<ID2D1SolidColorBrush> tooltipFillBrush_;
+    ComPtr<ID2D1SolidColorBrush> tooltipBorderBrush_;
+    ComPtr<ID2D1SolidColorBrush> tooltipInkBrush_;
+    ComPtr<ID2D1SolidColorBrush> previewFillBrush_;
+    ComPtr<ID2D1SolidColorBrush> previewBorderBrush_;
     ComPtr<ID2D1StrokeStyle> clockRoundStrokeStyle_;
+    ComPtr<ID2D1StrokeStyle> roundJoinStrokeStyle_;
+    ComPtr<IDWriteTextFormat> badgeTextFormat_;
+    int badgeTextFontKey_ = -1;
+    ComPtr<IDWriteTextFormat> tooltipTextFormat_;
+    int tooltipTextFontKey_ = -1;
+    ComPtr<IDWriteTextLayout> tooltipTextLayout_;
+    std::wstring tooltipLayoutText_;
+    int tooltipLayoutFontKey_ = -1;
+    float tooltipTextW_ = 1.0f;
+    float tooltipTextH_ = 1.0f;
     struct ClockDigit
     {
         ComPtr<ID2D1PathGeometry> outline;
@@ -221,17 +369,34 @@ private:
     ComPtr<ID2D1RadialGradientBrush> clockFaceBrush_;
     COLORREF clockBackground_ = 0;
     COLORREF clockGlow_ = 0;
-    /// Plate brushes, rebuilt whenever an icon asks for different colours.
-    ComPtr<ID2D1SolidColorBrush> plateSolid_;
-    ComPtr<ID2D1LinearGradientBrush> plateGradient_;
-    ComPtr<ID2D1RadialGradientBrush> plateRadialGradient_;
-    D2D1_COLOR_F plateTop_{};
-    D2D1_COLOR_F plateMiddle_{};
-    D2D1_COLOR_F plateBottom_{};
-    bool plateUseMiddle_ = false;
-    bool plateGradientActive_ = true;
-    int plateGradientStyle_ = 0;
-    bool plateReady_ = false;
+    /// Cached per-color plate brushes so multi-color Dock rows never recreate
+    /// D2D gradient stop collections or brushes during 240 Hz rendering.
+    struct PlateBrushSlot
+    {
+        ComPtr<ID2D1SolidColorBrush> solid;
+        ComPtr<ID2D1LinearGradientBrush> linear;
+        ComPtr<ID2D1RadialGradientBrush> radial;
+        D2D1_COLOR_F top{};
+        D2D1_COLOR_F middle{};
+        D2D1_COLOR_F bottom{};
+        bool useMiddle = false;
+        bool gradientActive = true;
+        int gradientStyle = 0;
+        uint64_t lastUsedTick = 0;
+        bool valid = false;
+    };
+    std::array<PlateBrushSlot, 24> plateBrushCache_{};
+    uint64_t plateBrushClock_ = 0;
+    int activePlateSlot_ = -1;
+
+    struct CachedDocLayerGeo
+    {
+        float sizeKey = -1.0f;
+        ComPtr<ID2D1PathGeometry> shadow1[3];
+        ComPtr<ID2D1PathGeometry> shadow2[3];
+        ComPtr<ID2D1PathGeometry> sheet[3];
+        ComPtr<ID2D1PathGeometry> fold[3];
+    } cachedDownloadGeo_;
 
     ComPtr<ID2D1Bitmap> shadow_;
     int shadowWidth_ = 0;

@@ -48,6 +48,34 @@ LONG WINAPI LightDockCrashFilter(EXCEPTION_POINTERS* ep)
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
 {
     SetUnhandledExceptionFilter(&LightDockCrashFilter);
+
+    for (int i = 1; i < __argc; ++i)
+    {
+        const std::wstring arg = __wargv[i] ? __wargv[i] : L"";
+        if (arg == L"--bench")
+        {
+            wchar_t exePath[MAX_PATH * 2]{};
+            std::wstring outPath = L"bench-report.json";
+            if (GetModuleFileNameW(nullptr, exePath, ARRAYSIZE(exePath)) > 0)
+            {
+                std::wstring dir(exePath);
+                const size_t slash = dir.find_last_of(L"\\/");
+                if (slash != std::wstring::npos)
+                {
+                    outPath = dir.substr(0, slash + 1) + L"bench-report.json";
+                }
+            }
+            ld::App benchApp;
+            return benchApp.RunBenchmarkSuite(instance, outPath);
+        }
+        const std::wstring prefix = L"--bench=";
+        if (arg.rfind(prefix, 0) == 0 && arg.size() > prefix.size())
+        {
+            ld::App benchApp;
+            return benchApp.RunBenchmarkSuite(instance, arg.substr(prefix.size()));
+        }
+    }
+
     ld::App app;
     return app.Run(instance);
 }

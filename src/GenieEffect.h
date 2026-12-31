@@ -17,6 +17,13 @@ public:
     /// Snapshots a visible foreground window into the small LRU cache.
     static void CaptureWindow(HWND hwnd);
 
+    /// Passively caches the minimize-button hit region on foreground changes
+    /// without capturing window bitmaps or polling UIA.
+    static void NotifyForegroundWindow(HWND hwnd);
+
+    /// Evicts any cached minimize snapshot for `hwnd` once restored or closed.
+    static void EvictWindow(HWND hwnd);
+
     /// Frees all cached snapshots immediately.
     static void ClearCache();
 
@@ -25,12 +32,18 @@ public:
     static void SetSystemMinimizeAnimation(bool enabled);
     static void RestoreSystemMinimizeAnimation();
 
-    /// Installs/removes a lightweight WH_MOUSE_LL hook that intercepts clicks
-    /// on standard minimize buttons (HTMINBUTTON) so the Genie overlay can be
-    /// placed over the still-visible window BEFORE calling SW_MINIMIZE (zero flash).
+    /// Installs/removes a lightweight WH_MOUSE_LL hook on a dedicated
+    /// real-time hook thread so UI work never stalls system mouse input.
     static void SetMinimizeInterceptHook(bool enabled,
                                          HWND notifyWindow,
                                          UINT notifyMessage);
+
+    /// Registers a global search shortcut via kernel `RegisterHotKey` first,
+    /// falling back to `WH_KEYBOARD_LL` on the isolated hook thread only for
+    /// OS-reserved Win+Key combinations.
+    static void SetSearchHotkey(HWND notifyWindow,
+                                UINT notifyMessage,
+                                const std::wstring& hotkeyStr);
 
     /// Returns true if `hwnd` was just minimized by our intercept hook (so the
     /// fallback EVENT_SYSTEM_MINIMIZESTART should not play a duplicate Genie).
@@ -56,6 +69,23 @@ public:
                             const RECT& iconScreenRect,
                             DockEdge dockEdge,
                             std::function<void()> onRevealWindow);
+
+    struct BenchmarkStats
+    {
+        bool usedGpu = false;
+        int frames = 0;
+        double meanMs = 0.0;
+        double p50Ms = 0.0;
+        double p95Ms = 0.0;
+        double p99Ms = 0.0;
+        double maxMs = 0.0;
+        double cpuReferenceMeanMs = 0.0;
+    };
+
+    /// Runs a deterministic offscreen 4K GPU strip-mesh Genie benchmark.
+    static BenchmarkStats RunBenchmark(int overlayWidth = 3840,
+                                       int overlayHeight = 2160,
+                                       int frames = 120);
 };
 
 } // namespace ld

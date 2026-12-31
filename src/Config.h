@@ -220,6 +220,13 @@ struct DockSettings
     /// When enabled, the dock overlays the desktop instead of reserving
     /// its bottom strip. Fullscreen apps hide the dock regardless.
     bool autoHide = false;
+    /// Overlay mode that keeps the dock visible without reserving desktop
+    /// work area and lets the user slide its position along the edge.
+    bool floatingMode = false;
+    /// Normalized position along the docked edge (0 = start, 0.5 = center, 1 = end).
+    float dockPosition = 0.5f;
+    /// Extra distance in logical pixels from the docked edge in floating mode.
+    int dockEdgeOffset = 0;
     int autoHideDelayMs = 531;
     int autoHideAnimationMs = 381;
     std::wstring hideIndicatorColor = L"#FFFFFF";
@@ -229,8 +236,9 @@ struct DockSettings
     bool multiWindowDots = false;
     bool liquidGlassRim = true;
     bool showOverFullscreen = false;
+    std::wstring fullscreenExclusions = L"DingTalk.exe";
     bool genieMinimize = true;
-    std::wstring searchHotkey = L"Win+Space";
+    std::wstring searchHotkey = L"Win+F";
     bool blockBottomTaskbar = true;
     bool trayCornerHotzone = true;
     bool launchAtStartup = true;

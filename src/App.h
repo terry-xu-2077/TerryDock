@@ -31,16 +31,25 @@ class App : public DockWindow::Host, public WindowPreview::Host,
             public Launcher::Host
 {
 public:
-    App() = default;
+    App();
+    ~App() override;
 
     int Run(HINSTANCE instance);
+    int RunBenchmarkSuite(HINSTANCE instance, const std::wstring& reportPath);
 
     // --- DockWindow::Host --------------------------------------------------
     bool HitTest(float x, float y) override;
     bool IsExternalDragActive() const override { return externalDragActive_; }
     void OnMouseMove(float x, float y) override;
+    void OnMouseLeave() override;
     void OnMouseButton(int button, bool down, float x, float y) override;
     void OnCaptureLost() override;
+    void OnEdgeSensorMouse(bool inside) override;
+    void OnCornerSensorMouse(bool inside) override;
+    void OnImeModifierKey(bool profileSwitchHint) override;
+    void OnInputLanguageChanged() override;
+    void OnDirectoryWatchTriggered() override;
+    void OnWatchedProcessExited() override;
     static void CALLBACK MinimizeEventProc(HWINEVENTHOOK hook,
                                            DWORD event,
                                            HWND hwnd,
@@ -48,7 +57,17 @@ public:
                                            LONG idChild,
                                            DWORD eventThread,
                                            DWORD eventTime);
+    static void CALLBACK WindowWinEventProc(HWINEVENTHOOK hook,
+                                            DWORD event,
+                                            HWND hwnd,
+                                            LONG idObject,
+                                            LONG idChild,
+                                            DWORD eventThread,
+                                            DWORD eventTime);
     void OnWindowMinimizeStart(HWND hwnd);
+    void OnWindowMinimizeEnd(HWND hwnd);
+    void OnForegroundWindowChanged(HWND hwnd);
+    void OnTopLevelWindowNameChanged(HWND hwnd);
     RECT ScreenRectForItem(const DockItem* item) const;
     bool ActivateWindowWithGenie(const DockItem& item, HWND target);
     void OnDpiChanged(int dpi) override;
@@ -56,6 +75,9 @@ public:
     void OnAppBarChanged() override;
     void OnWindowFlashed(HWND hwnd) override;
     void OnWindowActivated(HWND hwnd) override;
+    void OnShellWindowCreated(HWND hwnd) override;
+    void OnShellWindowDestroyed(HWND hwnd) override;
+    void OnShellWindowRedraw(HWND hwnd) override;
     void OnCommand(UINT id) override;
     void OnTrayNotify(LPARAM lParam) override;
     void OnDropFiles(HDROP drop) override;
@@ -75,6 +97,8 @@ public:
     // --- WindowPreview::Host -----------------------------------------------
     void OnPreviewWindowActivated(int row) override;
     void OnPreviewWindowClosed(int row) override;
+    void OnPreviewMouseMove(int row) override;
+    void OnPreviewMouseLeave() override;
 
     // --- Launcher::Host ------------------------------------------------------
     const wchar_t* LauncherText(const wchar_t* chinese) const override;
@@ -144,6 +168,9 @@ private:
         kMenuEdgeTop = 52,
         kMenuMinimizeGenie = 53,
         kMenuMinimizeScale = 54,
+        kMenuToggleDockIme = 55,
+        kMenuImeToggleNative = 56,
+        kMenuImeSettings = 57,
         kMenuRecentFolderBase = 200,
         kMenuAddRunningBase = 1000,
         kMenuCollectionRemoveEntryBase = 20000,
@@ -151,6 +178,8 @@ private:
 
         /// Monitor entries start here; kMenuMonitorBase + index.
         kMenuMonitorBase = 50000,
+        /// Input method entries start here; kMenuImeLayoutBase + index.
+        kMenuImeLayoutBase = 55000,
     };
 
     /// Settings window page indices.
@@ -198,6 +227,28 @@ private:
     bool HasBuiltInDockItem(DockItemKind kind) const;
     void ToggleBuiltInDockApp(DockItemKind kind);
     void RefreshClock();
+    struct ImeProfileEntry
+    {
+        DWORD profileType = 0;
+        LANGID langid = 0;
+        CLSID clsid{};
+        GUID guidProfile{};
+        HKL hkl = nullptr;
+        std::wstring languageName;
+        std::wstring profileName;
+        std::wstring badge;
+        bool isActive = false;
+        bool isChineseIme = false;
+        ComPtr<IWICBitmap> icon;
+    };
+    void RefreshImeSwitcher(bool force = false);
+    HWND TargetWindowForIme();
+    std::vector<ImeProfileEntry> EnumerateImeProfiles() const;
+    void EnsureImeProfilesCached(bool forceReload = false);
+    void SyncImeRawInputRegistration();
+    void QueryImeStatus(HWND target, HKL& layout, std::wstring& label,
+                        bool& isChineseIme, bool& nativeMode) const;
+    void ShowImeMenu(size_t itemIndex);
     void ReloadTrashIcons();
     void RefreshTrash(bool force = false);
     void RefreshDownloadStack();
@@ -300,11 +351,20 @@ private:
     // --- loop --------------------------------------------------------------
     void Tick(double dt);
     void Render();
-    void PollProcesses();
+    void PollProcesses(bool includeProcessSnapshot = false);
     void PollToasts();
     void ApplyToastQuery();
     void UpdateUnreadBadges();
     void CheckPointer();
+    void SyncInputSensors();
+    void ScheduleWindowSync(int delayMs = 45, bool needProcessCheck = false);
+    void SyncDirectoryWatches();
+    void ClearDirectoryWatches();
+    void SyncPinnedProcessWatches();
+    void ClearPinnedProcessWatches();
+    std::chrono::steady_clock::time_point ComputeNextWakeDeadline(
+        std::chrono::steady_clock::time_point now,
+        std::chrono::steady_clock::time_point nextFrame) const;
     float HoverStrength() const;
     void WakeAnimation();
     void RequestExit();
@@ -445,6 +505,9 @@ private:
         int languageIndex = 0;
 
         int magnify = 16;
+        int dockMode = 0; // 0 = fixed, 1 = auto-hide, 2 = floating slide
+        int dockPositionPercent = 50;
+        int dockEdgeOffset = 0;
         bool autoHide = false;
         bool autoHideDetailsExpanded = false;
         int autoHideDelay = 250;
@@ -456,8 +519,9 @@ private:
         bool multiWindowDots = false;
         bool liquidGlassRim = true;
         bool showOverFullscreen = false;
+        std::wstring fullscreenExclusions = L"DingTalk.exe";
         bool genieMinimize = true;
-        std::wstring searchHotkey = L"Win+Space";
+        std::wstring searchHotkey = L"Win+F";
         bool blockBottomTaskbar = false;
         bool trayCornerHotzone = true;
         bool launchAtStartup = true;
@@ -636,7 +700,31 @@ private:
     bool hideAnimationActive_ = false;
     Spring hideIndicatorVisibility_;
     HWINEVENTHOOK minimizeHook_ = nullptr;
+    HWINEVENTHOOK foregroundHook_ = nullptr;
+    HWINEVENTHOOK windowLifecycleHook_ = nullptr;
+    HWINEVENTHOOK windowStateHook_ = nullptr;
+    HWINEVENTHOOK windowCloakHook_ = nullptr;
+    HWND currentForegroundRoot_ = nullptr;
     bool fullscreenActive_ = false;
+    bool fullscreenVerifyPending_ = false;
+    std::chrono::steady_clock::time_point fullscreenVerifyAt_{};
+    bool fullscreenLocationRecheckPending_ = false;
+    std::chrono::steady_clock::time_point fullscreenLocationRecheckAt_{};
+    bool windowSyncPending_ = false;
+    bool windowSyncNeedProcessSnapshot_ = false;
+    std::chrono::steady_clock::time_point windowSyncAt_{};
+    std::chrono::steady_clock::time_point nextFallbackProcessReconcileAt_{};
+    bool imeCheckPending_ = false;
+    bool imeProfileQueryNeeded_ = true;
+    std::chrono::steady_clock::time_point imeCheckAt_{};
+    bool dirSyncPending_ = false;
+    bool toastDirDirty_ = false;
+    bool folderDirDirty_ = false;
+    std::chrono::steady_clock::time_point dirSyncAt_{};
+    struct DirectoryWatchState;
+    std::vector<std::unique_ptr<DirectoryWatchState>> directoryWatches_;
+    struct PinnedProcessWatchState;
+    std::vector<std::unique_ptr<PinnedProcessWatchState>> processWatches_;
     bool fullscreenEdgeDwellActive_ = false;
     std::chrono::steady_clock::time_point fullscreenEdgeDwellStart_{};
     int fullscreenCandidateChecks_ = 0;
@@ -707,6 +795,23 @@ private:
     int clockMonth_ = 1;
     int clockDayOfMonth_ = 1;
     int clockDay_ = -1;
+    HWND lastExternalForeground_ = nullptr;
+    HKL lastImeLayout_ = nullptr;
+    int lastImeNative_ = -1;
+    std::wstring lastImeLabel_;
+    std::wstring lastImeKey_;
+    bool imeProfilesCached_ = false;
+    std::vector<ImeProfileEntry> cachedImeProfiles_;
+    CLSID lastImeActiveClsid_{};
+    GUID lastImeActiveGuid_{};
+    LANGID lastImeActiveLangId_ = 0;
+    DWORD lastImeActiveType_ = 0;
+    HKL lastImeActiveHkl_ = nullptr;
+    bool lastImeHasActiveProfile_ = false;
+    std::vector<ImeProfileEntry> menuImeProfiles_;
+    std::vector<HKL> menuImeLayouts_;
+    bool menuImeCanToggleNative_ = false;
+    bool menuImeNative_ = false;
     std::future<std::pair<int64_t, int64_t>> trashQuery_;
     struct DownloadPreview
     {

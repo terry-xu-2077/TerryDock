@@ -198,6 +198,7 @@ void WindowPreview::Shutdown()
     owner_ = nullptr;
     host_ = nullptr;
     visible_ = false;
+    trackingMouseLeave_ = false;
     hoveredRow_ = -1;
     pressedRow_ = -1;
     pressedCloseRow_ = -1;
@@ -518,6 +519,7 @@ void WindowPreview::Hide()
     }
 
     visible_ = false;
+    trackingMouseLeave_ = false;
     hoveredRow_ = -1;
     pressedRow_ = -1;
     pressedCloseRow_ = -1;
@@ -1113,8 +1115,24 @@ LRESULT WindowPreview::HandleMessage(UINT message,
 
     case WM_MOUSEMOVE:
     {
+        if (!trackingMouseLeave_ && hwnd_)
+        {
+            TRACKMOUSEEVENT tme{};
+            tme.cbSize = sizeof(tme);
+            tme.dwFlags = TME_LEAVE;
+            tme.hwndTrack = hwnd_;
+            if (TrackMouseEvent(&tme))
+            {
+                trackingMouseLeave_ = true;
+            }
+        }
         const int x = GET_X_LPARAM(lParam);
         const int y = GET_Y_LPARAM(lParam);
+        const int row = EntryAtPoint(x, y);
+        if (row != hoveredRow_)
+        {
+            SetHoveredRow(row);
+        }
         const bool nextHot = PointInCloseButton(hoveredRow_, x, y);
         if (nextHot != closeHovered_)
         {
@@ -1125,8 +1143,29 @@ LRESULT WindowPreview::HandleMessage(UINT message,
                 InvalidateRect(hwnd_, &closeRc, FALSE);
             }
         }
+        if (host_)
+        {
+            host_->OnPreviewMouseMove(row);
+        }
         return 0;
     }
+
+    case WM_MOUSELEAVE:
+        trackingMouseLeave_ = false;
+        if (closeHovered_)
+        {
+            closeHovered_ = false;
+            const RECT closeRc = CloseButtonRect(hoveredRow_);
+            if (closeRc.right > closeRc.left)
+            {
+                InvalidateRect(hwnd_, &closeRc, FALSE);
+            }
+        }
+        if (host_)
+        {
+            host_->OnPreviewMouseLeave();
+        }
+        return 0;
 
     case WM_LBUTTONDOWN:
     {

@@ -1,5 +1,7 @@
 #include "AppInternal.h"
 
+#include <d2d1.h>
+#include <dwrite.h>
 #include <exdisp.h>
 #include <objectarray.h>
 #include <shlwapi.h>
@@ -859,11 +861,36 @@ int VisibleTaskbarInset(const RECT& monitor, DockEdge edge)
 void WaitForInputOrFrame(HANDLE timer, std::chrono::steady_clock::time_point deadline)
 {
     using namespace std::chrono;
+    if (deadline == steady_clock::time_point::max())
+    {
+        if (timer)
+        {
+            CancelWaitableTimer(timer);
+        }
+        MsgWaitForMultipleObjectsEx(0, nullptr, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        return;
+    }
+
     const auto remaining = deadline - steady_clock::now();
     if (remaining <= steady_clock::duration::zero())
     {
         return;
     }
+
+    // Coarse deadlines (such as the next clock minute boundary) do not need a
+    // high-resolution kernel timer interrupt; let Windows coalesce them cleanly.
+    if (remaining > milliseconds(100))
+    {
+        if (timer)
+        {
+            CancelWaitableTimer(timer);
+        }
+        const auto ms = ceil<milliseconds>(remaining).count();
+        const DWORD timeout = ms > 0x7FFFFFFFLL ? 0x7FFFFFFFu : static_cast<DWORD>(ms);
+        MsgWaitForMultipleObjectsEx(0, nullptr, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        return;
+    }
+
     LARGE_INTEGER due{};
     due.QuadPart = -(std::max)(1LL, duration_cast<nanoseconds>(remaining).count() / 100);
     if (timer && SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE))
@@ -952,6 +979,10 @@ ComPtr<IWICBitmap> CreateSystemDockGlyph(IWICImagingFactory* wic,
     if (!wic)
     {
         return {};
+    }
+    if (glyph == SystemDockGlyph::Ime)
+    {
+        return CreateImeDockGlyph(wic, L"\u4E2D", true);
     }
 
     constexpr UINT kSize = 256;
@@ -1700,6 +1731,157 @@ ComPtr<IWICBitmap> CreateSystemDockGlyph(IWICImagingFactory* wic,
         }
     }
 
+    return bitmap;
+}
+
+ComPtr<IWICBitmap> CreateImeDockGlyph(IWICImagingFactory* wic,
+                                      const std::wstring& label,
+                                      bool activeAccent)
+{
+    if (!wic)
+    {
+        return {};
+    }
+
+    const std::wstring text = label.empty() ? L"EN" : label;
+    const std::wstring cacheKey = (activeAccent ? L"1:" : L"0:") + text;
+
+    struct SharedImeGlyphResources
+    {
+        ComPtr<ID2D1Factory> d2dFactory;
+        ComPtr<IDWriteFactory> dwriteFactory;
+        ComPtr<IDWriteTextFormat> fmt1;
+        ComPtr<IDWriteTextFormat> fmt2;
+        ComPtr<IDWriteTextFormat> fmt3;
+        std::vector<std::pair<std::wstring, ComPtr<IWICBitmap>>> cache;
+    };
+    static SharedImeGlyphResources shared;
+
+    for (const auto& [k, bmp] : shared.cache)
+    {
+        if (k == cacheKey && bmp)
+        {
+            return bmp;
+        }
+    }
+
+    constexpr UINT kSize = 256;
+    ComPtr<IWICBitmap> bitmap;
+    if (FAILED(wic->CreateBitmap(
+            kSize, kSize, GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapCacheOnLoad, bitmap.AddressOf())))
+    {
+        return {};
+    }
+
+    if (!shared.d2dFactory)
+    {
+        D2D1CreateFactory(
+            D2D1_FACTORY_TYPE_SINGLE_THREADED, shared.d2dFactory.AddressOf());
+    }
+    if (!shared.dwriteFactory)
+    {
+        DWriteCreateFactory(
+            DWRITE_FACTORY_TYPE_SHARED,
+            __uuidof(IDWriteFactory),
+            reinterpret_cast<IUnknown**>(shared.dwriteFactory.AddressOf()));
+    }
+    if (!shared.d2dFactory || !shared.dwriteFactory)
+    {
+        return bitmap;
+    }
+
+    D2D1_RENDER_TARGET_PROPERTIES rtProps = D2D1::RenderTargetProperties(
+        D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
+                          D2D1_ALPHA_MODE_PREMULTIPLIED),
+        96.0f, 96.0f);
+    ComPtr<ID2D1RenderTarget> target;
+    if (FAILED(shared.d2dFactory->CreateWicBitmapRenderTarget(
+            bitmap.Get(), &rtProps, target.AddressOf())))
+    {
+        return bitmap;
+    }
+
+    ComPtr<IDWriteTextFormat>& fmtSlot = text.size() <= 1 ? shared.fmt1
+        : (text.size() == 2 ? shared.fmt2 : shared.fmt3);
+    if (!fmtSlot)
+    {
+        const float fontSize = text.size() <= 1 ? 128.0f
+            : (text.size() == 2 ? 96.0f : 72.0f);
+        if (FAILED(shared.dwriteFactory->CreateTextFormat(
+                L"Microsoft YaHei UI", nullptr,
+                DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL, fontSize, L"zh-CN",
+                fmtSlot.AddressOf())))
+        {
+            return bitmap;
+        }
+        fmtSlot->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        fmtSlot->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        fmtSlot->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    }
+
+    target->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    target->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+    target->BeginDraw();
+    target->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+
+    constexpr float kMargin = 0.0f;
+    constexpr float kRadius = 56.0f;
+    const D2D1_ROUNDED_RECT tile = D2D1::RoundedRect(
+        D2D1::RectF(kMargin, kMargin,
+                    static_cast<float>(kSize) - kMargin,
+                    static_cast<float>(kSize) - kMargin),
+        kRadius, kRadius);
+
+    D2D1_GRADIENT_STOP stops[2]{};
+    if (activeAccent)
+    {
+        stops[0] = D2D1::GradientStop(0.0f, D2D1::ColorF(0x368BFF, 1.0f));
+        stops[1] = D2D1::GradientStop(1.0f, D2D1::ColorF(0x1655C7, 1.0f));
+    }
+    else
+    {
+        stops[0] = D2D1::GradientStop(0.0f, D2D1::ColorF(0xF8FAFC, 1.0f));
+        stops[1] = D2D1::GradientStop(1.0f, D2D1::ColorF(0xDCE3ED, 1.0f));
+    }
+    ComPtr<ID2D1GradientStopCollection> stopCollection;
+    ComPtr<ID2D1LinearGradientBrush> bgBrush;
+    if (SUCCEEDED(target->CreateGradientStopCollection(
+            stops, 2, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP,
+            stopCollection.AddressOf()))
+        && SUCCEEDED(target->CreateLinearGradientBrush(
+               D2D1::LinearGradientBrushProperties(
+                   D2D1::Point2F(0.0f, kMargin),
+                   D2D1::Point2F(0.0f, static_cast<float>(kSize) - kMargin)),
+               stopCollection.Get(), bgBrush.AddressOf())))
+    {
+        target->FillRoundedRectangle(tile, bgBrush.Get());
+    }
+
+    ComPtr<ID2D1SolidColorBrush> textBrush;
+    const D2D1_COLOR_F textColor = activeAccent
+        ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f)
+        : D2D1::ColorF(0x1E293B, 1.0f);
+    if (SUCCEEDED(target->CreateSolidColorBrush(
+            textColor, textBrush.AddressOf())))
+    {
+        const D2D1_RECT_F textRect = D2D1::RectF(
+            0.0f, text.size() <= 1 ? -8.0f : -2.0f,
+            static_cast<float>(kSize),
+            static_cast<float>(kSize));
+        target->DrawTextW(text.c_str(), static_cast<UINT32>(text.size()),
+                          fmtSlot.Get(), textRect, textBrush.Get());
+    }
+
+    target->EndDraw();
+
+    if (shared.cache.size() >= 32)
+    {
+        shared.cache.erase(shared.cache.begin());
+    }
+    shared.cache.emplace_back(cacheKey, bitmap);
     return bitmap;
 }
 

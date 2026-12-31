@@ -817,6 +817,7 @@ void App::AddFolderCollection(const std::wstring& folderPath,
         : transientBegin;
     items_.insert(insertPos, std::move(item));
     RebuildItemPointers();
+    SyncDirectoryWatches();
 
     SaveConfiguration();
     UpdateSurfaceAndGeometry();
@@ -1448,6 +1449,7 @@ void App::OpenCollectionMenu(size_t index)
     Render();
     const UINT cmd = RunMenu(menu, options.bubbleTip(), options);
     collectionMenuOpen_ = false;
+    CheckPointer();
     WakeAnimation();
     lastCollectionMenuClosedAt_ = GetTickCount64();
     lastCollectionMenuId_ = itemId;

@@ -2,57 +2,481 @@
 #include "GenieEffect.h"
 #include "NotificationBadges.h"
 
+#include <atomic>
+#include <mutex>
+#include <unordered_map>
+#include <unordered_set>
+
 namespace ld
 {
 
-void App::PollProcesses()
+namespace
 {
-    RefreshClock();
-    RefreshTrash();
-    RefreshDownloadStack();
-    if (config_.settings.genieMinimize && !exitRequested_)
+
+struct CachedWindowIdentity
+{
+    DWORD processId = 0;
+    bool isShellUi = false;
+    bool isFrameHost = false;
+    std::wstring path;
+    std::wstring appUserModelId;
+    std::wstring applicationName;
+};
+
+std::mutex gWindowIdentityMutex;
+std::unordered_map<HWND, CachedWindowIdentity> gWindowIdentityCache;
+
+void EvictCachedWindowIdentity(HWND hwnd)
+{
+    if (!hwnd)
     {
-        HWND fg = GetForegroundWindow();
-        if (fg && fg != window_.Handle())
+        return;
+    }
+    std::lock_guard<std::mutex> lock(gWindowIdentityMutex);
+    gWindowIdentityCache.erase(hwnd);
+}
+
+std::wstring LocalNotificationsDir()
+{
+    DWORD needed = GetEnvironmentVariableW(L"LOCALAPPDATA", nullptr, 0);
+    if (needed <= 1)
+    {
+        return {};
+    }
+    std::wstring buf(needed, L'\0');
+    DWORD written = GetEnvironmentVariableW(L"LOCALAPPDATA", buf.data(), needed);
+    if (written == 0)
+    {
+        return {};
+    }
+    buf.resize(written);
+    return buf + L"\\Microsoft\\Windows\\Notifications";
+}
+
+} // namespace
+
+struct App::DirectoryWatchState
+{
+    std::wstring path;
+    bool isToastDir = false;
+    HWND notifyHwnd = nullptr;
+    HANDLE changeHandle = INVALID_HANDLE_VALUE;
+    PTP_WAIT wait = nullptr;
+    std::atomic<bool> stopping{false};
+
+    ~DirectoryWatchState()
+    {
+        Stop();
+    }
+
+    void Stop()
+    {
+        stopping.store(true, std::memory_order_release);
+        if (wait)
         {
-            GenieEffect::CaptureWindow(fg);
+            SetThreadpoolWait(wait, nullptr, nullptr);
+            WaitForThreadpoolWaitCallbacks(wait, TRUE);
+            CloseThreadpoolWait(wait);
+            wait = nullptr;
+        }
+        if (changeHandle != INVALID_HANDLE_VALUE)
+        {
+            FindCloseChangeNotification(changeHandle);
+            changeHandle = INVALID_HANDLE_VALUE;
         }
     }
-    for (auto& item : items_)
+
+    static VOID CALLBACK OnChanged(PTP_CALLBACK_INSTANCE,
+                                   PVOID context,
+                                   PTP_WAIT waitObj,
+                                   TP_WAIT_RESULT)
+    {
+        auto* self = static_cast<DirectoryWatchState*>(context);
+        if (!self || self->stopping.load(std::memory_order_acquire))
+        {
+            return;
+        }
+        if (self->changeHandle != INVALID_HANDLE_VALUE)
+        {
+            FindNextChangeNotification(self->changeHandle);
+        }
+        if (self->notifyHwnd && IsWindow(self->notifyHwnd))
+        {
+            PostMessageW(self->notifyHwnd, DockWindow::kDirectoryChanged,
+                         self->isToastDir ? 1 : 0, 0);
+        }
+        if (!self->stopping.load(std::memory_order_acquire)
+            && self->changeHandle != INVALID_HANDLE_VALUE)
+        {
+            SetThreadpoolWait(waitObj, self->changeHandle, nullptr);
+        }
+    }
+
+    bool Start(const std::wstring& dirPath, bool toastDir, HWND targetHwnd)
+    {
+        path = NormalizeFolderPath(dirPath);
+        isToastDir = toastDir;
+        notifyHwnd = targetHwnd;
+        if (path.empty() || !IsDirectoryPath(path))
+        {
+            return false;
+        }
+
+        const DWORD filter = FILE_NOTIFY_CHANGE_FILE_NAME
+            | FILE_NOTIFY_CHANGE_DIR_NAME
+            | FILE_NOTIFY_CHANGE_LAST_WRITE
+            | FILE_NOTIFY_CHANGE_SIZE;
+        changeHandle = FindFirstChangeNotificationW(path.c_str(), FALSE, filter);
+        if (changeHandle == INVALID_HANDLE_VALUE || !changeHandle)
+        {
+            changeHandle = INVALID_HANDLE_VALUE;
+            return false;
+        }
+
+        wait = CreateThreadpoolWait(&DirectoryWatchState::OnChanged, this, nullptr);
+        if (!wait)
+        {
+            FindCloseChangeNotification(changeHandle);
+            changeHandle = INVALID_HANDLE_VALUE;
+            return false;
+        }
+        SetThreadpoolWait(wait, changeHandle, nullptr);
+        return true;
+    }
+};
+
+struct App::PinnedProcessWatchState
+{
+    DWORD pid = 0;
+    std::wstring lowerProcessName;
+    HWND notifyHwnd = nullptr;
+    HANDLE processHandle = nullptr;
+    PTP_WAIT wait = nullptr;
+    std::atomic<bool> stopping{false};
+
+    ~PinnedProcessWatchState()
+    {
+        Stop();
+    }
+
+    void Stop()
+    {
+        stopping.store(true, std::memory_order_release);
+        if (wait)
+        {
+            SetThreadpoolWait(wait, nullptr, nullptr);
+            WaitForThreadpoolWaitCallbacks(wait, TRUE);
+            CloseThreadpoolWait(wait);
+            wait = nullptr;
+        }
+        if (processHandle)
+        {
+            CloseHandle(processHandle);
+            processHandle = nullptr;
+        }
+    }
+
+    bool IsAlive() const
+    {
+        return processHandle
+            && WaitForSingleObject(processHandle, 0) == WAIT_TIMEOUT;
+    }
+
+    static VOID CALLBACK OnExited(PTP_CALLBACK_INSTANCE,
+                                  PVOID context,
+                                  PTP_WAIT,
+                                  TP_WAIT_RESULT)
+    {
+        auto* self = static_cast<PinnedProcessWatchState*>(context);
+        if (!self || self->stopping.load(std::memory_order_acquire))
+        {
+            return;
+        }
+        if (self->notifyHwnd && IsWindow(self->notifyHwnd))
+        {
+            PostMessageW(self->notifyHwnd, DockWindow::kProcessExited, 0, 0);
+        }
+    }
+
+    bool Start(DWORD targetPid, std::wstring lowerName, HWND targetHwnd)
+    {
+        pid = targetPid;
+        lowerProcessName = std::move(lowerName);
+        notifyHwnd = targetHwnd;
+        processHandle = OpenProcess(SYNCHRONIZE, FALSE, targetPid);
+        if (!processHandle)
+        {
+            return false;
+        }
+        if (WaitForSingleObject(processHandle, 0) != WAIT_TIMEOUT)
+        {
+            CloseHandle(processHandle);
+            processHandle = nullptr;
+            return false;
+        }
+        wait = CreateThreadpoolWait(&PinnedProcessWatchState::OnExited, this, nullptr);
+        if (!wait)
+        {
+            CloseHandle(processHandle);
+            processHandle = nullptr;
+            return false;
+        }
+    SetThreadpoolWait(wait, processHandle, nullptr);
+        return true;
+    }
+};
+
+App::App() = default;
+App::~App() = default;
+
+void App::ClearDirectoryWatches()
+{
+    directoryWatches_.clear();
+}
+
+void App::SyncDirectoryWatches()
+{
+    if (exitRequested_ || !window_.Handle())
+    {
+        ClearDirectoryWatches();
+        return;
+    }
+
+    struct WantedDir
+    {
+        std::wstring path;
+        bool isToast = false;
+    };
+    std::vector<WantedDir> wanted;
+    auto addUnique = [&](const std::wstring& raw, bool isToast)
+    {
+        const std::wstring norm = NormalizeFolderPath(raw);
+        if (norm.empty() || !IsDirectoryPath(norm))
+        {
+            return;
+        }
+        for (auto& w : wanted)
+        {
+            if (EqualsIgnoreCase(w.path, norm))
+            {
+                w.isToast = w.isToast || isToast;
+                return;
+            }
+        }
+        wanted.push_back({norm, isToast});
+    };
+
+    if (config_.settings.showUnreadBadges)
+    {
+        const std::wstring toastDir = LocalNotificationsDir();
+        if (!toastDir.empty())
+        {
+            addUnique(toastDir, true);
+        }
+    }
+
+    if (HasBuiltInDockItem(DockItemKind::DownloadsWidget)
+        && config_.settings.downloadDisplay != 0)
+    {
+        for (const std::wstring& dir : config_.settings.downloadFolders)
+        {
+            addUnique(dir, false);
+        }
+    }
+
+    for (const auto& item : items_)
     {
         if (item->kind == DockItemKind::Collection && item->collectionIsFolder)
         {
-            const ULONGLONG stamp = FolderWriteStamp(item->targetPath);
-            if (stamp != 0 && stamp != item->collectionFolderStamp)
+            addUnique(item->targetPath, false);
+        }
+    }
+
+    // Fast check if current watch set already matches `wanted`.
+    if (directoryWatches_.size() == wanted.size())
+    {
+        bool allMatch = true;
+        for (const auto& w : wanted)
+        {
+            const bool found = std::any_of(
+                directoryWatches_.begin(), directoryWatches_.end(),
+                [&](const std::unique_ptr<DirectoryWatchState>& existing)
+                {
+                    return existing && existing->isToastDir == w.isToast
+                        && EqualsIgnoreCase(existing->path, w.path);
+                });
+            if (!found)
             {
-                RefreshCollectionPreview(*item, true);
+                allMatch = false;
+                break;
+            }
+        }
+        if (allMatch)
+        {
+            return;
+        }
+    }
+
+    ClearDirectoryWatches();
+    directoryWatches_.reserve(wanted.size());
+    for (const auto& w : wanted)
+    {
+        auto state = std::make_unique<DirectoryWatchState>();
+        if (state->Start(w.path, w.isToast, window_.Handle()))
+        {
+            directoryWatches_.push_back(std::move(state));
+        }
+    }
+}
+
+void App::ClearPinnedProcessWatches()
+{
+    processWatches_.clear();
+}
+
+void App::SyncPinnedProcessWatches()
+{
+    if (exitRequested_ || !window_.Handle())
+    {
+        ClearPinnedProcessWatches();
+        return;
+    }
+
+    // Prune dead watched processes.
+    std::erase_if(processWatches_, [](const std::unique_ptr<PinnedProcessWatchState>& w)
+    {
+        return !w || !w->IsAlive();
+    });
+
+    // Ensure every visible window belonging to a Pinned item has its PID watched
+    // so that even if it later hides to the system tray, we know in O(1) whether
+    // its process is still alive and wake immediately when it exits.
+    for (const auto& item : items_)
+    {
+        if (item->kind != DockItemKind::Pinned || item->processName.empty())
+        {
+            continue;
+        }
+        if (AppLauncher::IsApplicationFrameHostPath(item->processName)
+            || EqualsIgnoreCase(item->processName, L"explorer.exe"))
+        {
+            continue;
+        }
+        const std::wstring lowerName = ToLower(item->processName);
+        for (const DockWindowEntry& win : item->windows)
+        {
+            DWORD pid = 0;
+            if (!win.hwnd || !GetWindowThreadProcessId(win.hwnd, &pid) || pid == 0)
+            {
+                continue;
+            }
+            const bool already = std::any_of(
+                processWatches_.begin(), processWatches_.end(),
+                [pid](const std::unique_ptr<PinnedProcessWatchState>& existing)
+                {
+                    return existing && existing->pid == pid;
+                });
+            if (!already && processWatches_.size() < 64)
+            {
+                auto state = std::make_unique<PinnedProcessWatchState>();
+                if (state->Start(pid, lowerName, window_.Handle()))
+                {
+                    processWatches_.push_back(std::move(state));
+                }
             }
         }
     }
+}
+
+void App::ScheduleWindowSync(int delayMs, bool needProcessCheck)
+{
+    if (exitRequested_)
+    {
+        return;
+    }
+    const auto target = std::chrono::steady_clock::now()
+        + std::chrono::milliseconds((std::max)(0, delayMs));
+    if (!windowSyncPending_ || target < windowSyncAt_)
+    {
+        windowSyncAt_ = target;
+    }
+    windowSyncPending_ = true;
+    if (needProcessCheck)
+    {
+        windowSyncNeedProcessSnapshot_ = true;
+    }
+}
+
+void App::PollProcesses(bool includeProcessSnapshot)
+{
+    RefreshClock();
     if (processQuery_.valid() || exitRequested_ || draggingIndex_ >= 0 || externalDragActive_)
     {
+        if (includeProcessSnapshot)
+        {
+            windowSyncNeedProcessSnapshot_ = true;
+        }
         return;
     }
 
     std::vector<std::wstring> names;
+    std::vector<bool> knownAlive;
     for (const auto& item : items_)
     {
         if (item->kind == DockItemKind::Pinned)
         {
             names.push_back(item->processName);
+            const std::wstring lower = ToLower(item->processName);
+            const bool watchedAlive = !lower.empty() && std::any_of(
+                processWatches_.begin(), processWatches_.end(),
+                [&lower](const std::unique_ptr<PinnedProcessWatchState>& w)
+                {
+                    return w && w->lowerProcessName == lower && w->IsAlive();
+                });
+            knownAlive.push_back(watchedAlive);
         }
     }
+
     discardProcessQuery_ = false;
+    const HWND notifyHwnd = window_.Handle();
     processQuery_ = QueueShellQuery<ProcessSnapshot>(
-        [dock = window_.Handle(), names = std::move(names)]() mutable
+        [dock = notifyHwnd,
+         names = std::move(names),
+         knownAlive = std::move(knownAlive),
+         includeProcessSnapshot]() mutable
         {
             ProcessSnapshot snapshot;
             snapshot.names = std::move(names);
             snapshot.windows = FindRunningTaskbarWindows(dock);
-            snapshot.explorerFolders = QueryOpenExplorerFolders();
-            ProcessMonitor::Query(snapshot.names, snapshot.running);
+
+            if (includeProcessSnapshot)
+            {
+                ProcessMonitor::Query(snapshot.names, snapshot.running);
+            }
+            else
+            {
+                snapshot.running = std::move(knownAlive);
+                for (const RunningWindowInfo& win : snapshot.windows)
+                {
+                    const std::wstring exe = GetFileName(win.path);
+                    if (exe.empty() || EqualsIgnoreCase(exe, L"explorer.exe"))
+                    {
+                        continue;
+                    }
+                    for (size_t i = 0; i < snapshot.names.size(); ++i)
+                    {
+                        if (!snapshot.running[i]
+                            && !snapshot.names[i].empty()
+                            && EqualsIgnoreCase(snapshot.names[i], exe))
+                        {
+                            snapshot.running[i] = true;
+                        }
+                    }
+                }
+            }
             return snapshot;
-        });
+        },
+        notifyHwnd);
 }
 
 void App::ApplyProcessQuery()
@@ -108,6 +532,7 @@ void App::ApplyProcessQuery()
         return pid != info.processId;
     });
     RefreshRunningApplications(snapshot.windows);
+    SyncPinnedProcessWatches();
 
     const auto& running = snapshot.running;
     size_t nextPin = 0;
@@ -199,6 +624,21 @@ void App::RefreshRunningApplications(const std::vector<RunningWindowInfo>& windo
 {
 
     const HWND foreground = GetForegroundWindow();
+
+    // Snapshot the currently open preview menu's windows so we only repaint on
+    // non-geometry refreshes if the visible preview cards actually changed.
+    std::vector<DockWindowEntry> prevPreviewWindows;
+    if (windowMenuVisible_ && !windowMenuItemId_.empty())
+    {
+        for (const auto& item : items_)
+        {
+            if (item->id == windowMenuItemId_)
+            {
+                prevPreviewWindows = item->windows;
+                break;
+            }
+        }
+    }
 
     // First clear window lists on persistent launchers. They will be rebuilt
     // from the current taskbar-window snapshot below.
@@ -795,11 +1235,40 @@ void App::RefreshRunningApplications(const std::vector<RunningWindowInfo>& windo
     }
     else
     {
-        // Window titles, minimized state and the active window can all change
-        // without changing the number of dock icons. Refresh once after each
-        // 1 Hz window snapshot so an open hover stack never goes stale.
         (void)contentChanged;
-        needsRender_ = true;
+        bool previewDirty = false;
+        if (windowMenuVisible_ && !windowMenuItemId_.empty())
+        {
+            for (const auto& item : items_)
+            {
+                if (item->id == windowMenuItemId_)
+                {
+                    if (item->windows.size() != prevPreviewWindows.size())
+                    {
+                        previewDirty = true;
+                    }
+                    else
+                    {
+                        for (size_t k = 0; k < item->windows.size(); ++k)
+                        {
+                            if (item->windows[k].hwnd != prevPreviewWindows[k].hwnd
+                                || item->windows[k].minimized != prevPreviewWindows[k].minimized
+                                || item->windows[k].active != prevPreviewWindows[k].active
+                                || item->windows[k].title != prevPreviewWindows[k].title)
+                            {
+                                previewDirty = true;
+                                break;
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        if (previewDirty)
+        {
+            needsRender_ = true;
+        }
     }
 }
 
@@ -847,8 +1316,24 @@ DockItem* App::FindItemForWindow(HWND hwnd) const
         }
     }
 
-    // Pass 2: packaged/UWP AUMID match.
-    const std::wstring aumid = ApplicationUserModelIdFromWindow(root);
+    // Pass 2: check cached identity before touching cross-process properties.
+    std::wstring aumid;
+    std::wstring path;
+    {
+        std::lock_guard<std::mutex> lock(gWindowIdentityMutex);
+        auto it = gWindowIdentityCache.find(root);
+        if (it != gWindowIdentityCache.end())
+        {
+            aumid = it->second.appUserModelId;
+            path = it->second.path;
+        }
+    }
+    if (aumid.empty() && path.empty())
+    {
+        aumid = ApplicationUserModelIdFromWindow(root);
+        path = WindowProcessPath(root);
+    }
+
     if (!aumid.empty())
     {
         for (const auto& item : items_)
@@ -869,7 +1354,10 @@ DockItem* App::FindItemForWindow(HWND hwnd) const
     }
 
     // Pass 3: exact executable path match.
-    const std::wstring path = WindowProcessPath(root);
+    if (path.empty())
+    {
+        path = WindowProcessPath(root);
+    }
     if (!path.empty())
     {
         for (const auto& item : items_)
@@ -1038,7 +1526,8 @@ void App::PollToasts()
         []()
         {
             return QueryActionCenterToasts();
-        });
+        },
+        window_.Handle());
 }
 
 void App::ApplyToastQuery()
@@ -1188,18 +1677,17 @@ void App::OnWindowActivated(HWND hwnd)
 namespace
 {
 
-struct TaskbarWindowRecord
+struct TaskbarWindowCandidate
 {
     HWND hwnd = nullptr;
     DWORD processId = 0;
-    std::wstring path;
     std::wstring title;
 };
 
 struct TaskbarWindowContext
 {
     HWND dock = nullptr;
-    std::vector<TaskbarWindowRecord> windows;
+    std::vector<TaskbarWindowCandidate> candidates;
 };
 
 bool IsShellUiProcess(const std::wstring& path)
@@ -1224,9 +1712,6 @@ BOOL CALLBACK CollectTaskbarWindow(HWND hwnd, LPARAM parameter)
     const LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
     const HWND owner = GetWindow(hwnd, GW_OWNER);
 
-    // Match normal taskbar eligibility more closely: owned windows are
-    // normally secondary/tool surfaces unless WS_EX_APPWINDOW explicitly
-    // asks for taskbar presence.
     if (owner != nullptr && (exStyle & WS_EX_APPWINDOW) == 0)
     {
         return TRUE;
@@ -1259,36 +1744,11 @@ BOOL CALLBACK CollectTaskbarWindow(HWND hwnd, LPARAM parameter)
         return TRUE;
     }
 
-    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,
-                                 FALSE, processId);
-    if (!process)
-    {
-        return TRUE;
-    }
-
-    wchar_t path[32768]{};
-    DWORD pathLength = ARRAYSIZE(path);
-    const BOOL gotPath = QueryFullProcessImageNameW(
-        process, 0, path, &pathLength);
-    CloseHandle(process);
-
-    if (!gotPath || pathLength == 0)
-    {
-        return TRUE;
-    }
-
-    std::wstring candidate(path, pathLength);
-    if (IsShellUiProcess(candidate))
-    {
-        return TRUE;
-    }
-
-    TaskbarWindowRecord record;
-    record.hwnd = hwnd;
-    record.processId = processId;
-    record.path = std::move(candidate);
-    record.title.assign(title, static_cast<size_t>(titleLength));
-    context->windows.push_back(std::move(record));
+    TaskbarWindowCandidate candidate;
+    candidate.hwnd = hwnd;
+    candidate.processId = processId;
+    candidate.title.assign(title, static_cast<size_t>(titleLength));
+    context->candidates.push_back(std::move(candidate));
     return TRUE;
 }
 
@@ -1301,34 +1761,283 @@ std::vector<App::RunningWindowInfo> App::FindRunningTaskbarWindows(HWND dock)
     EnumWindows(CollectTaskbarWindow, reinterpret_cast<LPARAM>(&context));
 
     std::vector<RunningWindowInfo> result;
-    result.reserve(context.windows.size());
+    result.reserve(context.candidates.size());
 
-    for (auto& record : context.windows)
+    std::unordered_set<HWND> aliveHwnds;
+    aliveHwnds.reserve(context.candidates.size() * 2 + 1);
+
+    for (auto& cand : context.candidates)
     {
+        aliveHwnds.insert(cand.hwnd);
+
+        CachedWindowIdentity cached{};
+        bool foundInCache = false;
+        {
+            std::lock_guard<std::mutex> lock(gWindowIdentityMutex);
+            auto it = gWindowIdentityCache.find(cand.hwnd);
+            if (it != gWindowIdentityCache.end()
+                && it->second.processId == cand.processId)
+            {
+                cached = it->second;
+                foundInCache = true;
+            }
+        }
+
+        bool cacheUpdated = false;
+        if (!foundInCache)
+        {
+            cached.processId = cand.processId;
+            HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,
+                                         FALSE, cand.processId);
+            if (process)
+            {
+                wchar_t pathBuf[32768]{};
+                DWORD pathLen = ARRAYSIZE(pathBuf);
+                if (QueryFullProcessImageNameW(process, 0, pathBuf, &pathLen)
+                    && pathLen > 0)
+                {
+                    cached.path.assign(pathBuf, pathLen);
+                }
+                CloseHandle(process);
+            }
+
+            if (cached.path.empty())
+            {
+                continue;
+            }
+
+            cached.isShellUi = IsShellUiProcess(cached.path);
+            cached.isFrameHost = EqualsIgnoreCase(
+                GetFileName(cached.path), L"ApplicationFrameHost.exe");
+            if (!cached.isShellUi)
+            {
+                cached.appUserModelId = ApplicationUserModelIdFromWindow(cand.hwnd);
+                if (!cached.appUserModelId.empty())
+                {
+                    cached.applicationName =
+                        LocalizedApplicationNameFromAumid(cached.appUserModelId);
+                }
+                if (cached.applicationName.empty())
+                {
+                    cached.applicationName =
+                        LocalizedApplicationNameFromWindow(cand.hwnd, false);
+                }
+            }
+            cacheUpdated = true;
+        }
+        else if (!cached.isShellUi && cached.isFrameHost && cached.appUserModelId.empty())
+        {
+            // UWP CoreWindow child may attach shortly after outer frame creation.
+            cached.appUserModelId = ApplicationUserModelIdFromWindow(cand.hwnd);
+            if (!cached.appUserModelId.empty())
+            {
+                cached.applicationName =
+                    LocalizedApplicationNameFromAumid(cached.appUserModelId);
+                cacheUpdated = true;
+            }
+        }
+
+        if (cacheUpdated)
+        {
+            std::lock_guard<std::mutex> lock(gWindowIdentityMutex);
+            gWindowIdentityCache[cand.hwnd] = cached;
+        }
+
+        if (cached.isShellUi || cached.path.empty())
+        {
+            continue;
+        }
+
         RunningWindowInfo info;
-        info.hwnd = record.hwnd;
-        info.processId = record.processId;
-        info.path = std::move(record.path);
-        info.title = std::move(record.title);
-
-        info.appUserModelId =
-            ApplicationUserModelIdFromWindow(info.hwnd);
-        if (!info.appUserModelId.empty())
-        {
-            info.applicationName =
-                LocalizedApplicationNameFromAumid(
-                    info.appUserModelId);
-        }
-        if (info.applicationName.empty())
-        {
-            info.applicationName =
-                LocalizedApplicationNameFromWindow(info.hwnd, false);
-        }
-
+        info.hwnd = cand.hwnd;
+        info.processId = cand.processId;
+        info.path = std::move(cached.path);
+        info.title = std::move(cand.title);
+        info.appUserModelId = std::move(cached.appUserModelId);
+        info.applicationName = std::move(cached.applicationName);
         result.push_back(std::move(info));
     }
 
+    // Periodically prune stale HWNDs if cache grew beyond active window set.
+    {
+        std::lock_guard<std::mutex> lock(gWindowIdentityMutex);
+        if (gWindowIdentityCache.size() > aliveHwnds.size() + 32)
+        {
+            std::erase_if(gWindowIdentityCache,
+                          [&aliveHwnds](const auto& kv)
+                          {
+                              return !aliveHwnds.contains(kv.first)
+                                  && !IsWindow(kv.first);
+                          });
+        }
+    }
+
     return result;
+}
+
+void App::OnTopLevelWindowNameChanged(HWND hwnd)
+{
+    if (!hwnd || hwnd == window_.Handle() || exitRequested_)
+    {
+        return;
+    }
+
+    bool foundTracked = false;
+    bool unreadCandidate = false;
+    bool previewUpdated = false;
+
+    wchar_t titleBuf[512]{};
+    const int titleLen = GetWindowTextW(hwnd, titleBuf, ARRAYSIZE(titleBuf));
+    std::wstring newTitle = titleLen > 0
+        ? std::wstring(titleBuf, static_cast<size_t>(titleLen))
+        : std::wstring();
+
+    for (auto& item : items_)
+    {
+        for (DockWindowEntry& win : item->windows)
+        {
+            if (win.hwnd == hwnd)
+            {
+                foundTracked = true;
+                if (win.title != newTitle)
+                {
+                    win.title = newTitle;
+                    if (item->windowHandle == hwnd)
+                    {
+                        item->windowTitle = newTitle;
+                    }
+                    if (config_.settings.showUnreadBadges
+                        && IsMessagingApp(item->processName, item->appUserModelId))
+                    {
+                        unreadCandidate = true;
+                    }
+                    if (windowMenuVisible_ && windowMenuItemId_ == item->id)
+                    {
+                        previewUpdated = true;
+                    }
+                }
+                break;
+            }
+        }
+        if (foundTracked)
+        {
+            break;
+        }
+    }
+
+    if (unreadCandidate)
+    {
+        UpdateUnreadBadges();
+    }
+    if (previewUpdated)
+    {
+        needsRender_ = true;
+        WakeAnimation();
+    }
+
+    // A newly created window often sets its non-empty title right after ShowWindow.
+    if (!foundTracked && titleLen > 0 && IsWindowVisible(hwnd))
+    {
+        const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        if ((style & WS_CHILD) == 0)
+        {
+            const LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            const HWND owner = GetWindow(hwnd, GW_OWNER);
+            if ((owner == nullptr || (exStyle & WS_EX_APPWINDOW) != 0)
+                && ((exStyle & WS_EX_TOOLWINDOW) == 0 || (exStyle & WS_EX_APPWINDOW) != 0))
+            {
+                ScheduleWindowSync(45);
+            }
+        }
+    }
+}
+
+void App::OnShellWindowCreated(HWND hwnd)
+{
+    if (!hwnd || hwnd == window_.Handle() || exitRequested_)
+    {
+        return;
+    }
+    ScheduleWindowSync(35);
+}
+
+void App::OnShellWindowDestroyed(HWND hwnd)
+{
+    if (!hwnd || exitRequested_)
+    {
+        return;
+    }
+    EvictCachedWindowIdentity(hwnd);
+    GenieEffect::EvictWindow(hwnd);
+    ScheduleWindowSync(35);
+}
+
+void App::OnShellWindowRedraw(HWND hwnd)
+{
+    if (!hwnd || hwnd == window_.Handle() || exitRequested_)
+    {
+        return;
+    }
+    OnTopLevelWindowNameChanged(hwnd);
+    if (hwnd == currentForegroundRoot_)
+    {
+        fullscreenLocationRecheckPending_ = true;
+        fullscreenLocationRecheckAt_ =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(120);
+        WakeAnimation();
+    }
+}
+
+void CALLBACK App::WindowWinEventProc(HWINEVENTHOOK,
+                                      DWORD event,
+                                      HWND hwnd,
+                                      LONG idObject,
+                                      LONG idChild,
+                                      DWORD,
+                                      DWORD)
+{
+    App* self = activeApp_;
+    if (!self || !hwnd || self->exitRequested_)
+    {
+        return;
+    }
+
+    if (event == EVENT_SYSTEM_FOREGROUND)
+    {
+        self->OnForegroundWindowChanged(hwnd);
+        return;
+    }
+
+    if (idObject != OBJID_WINDOW || idChild != CHILDID_SELF)
+    {
+        return;
+    }
+
+    if (event == EVENT_SYSTEM_MOVESIZEEND)
+    {
+        if (hwnd == self->currentForegroundRoot_)
+        {
+            self->fullscreenLocationRecheckPending_ = true;
+            self->fullscreenLocationRecheckAt_ =
+                std::chrono::steady_clock::now() + std::chrono::milliseconds(60);
+            self->WakeAnimation();
+        }
+        return;
+    }
+
+    if (hwnd == self->window_.Handle())
+    {
+        return;
+    }
+
+    if (event == EVENT_OBJECT_CLOAKED || event == EVENT_OBJECT_UNCLOAKED)
+    {
+        const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        if ((style & WS_CHILD) == 0)
+        {
+            self->ScheduleWindowSync(45);
+        }
+    }
 }
 
 

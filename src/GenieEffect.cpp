@@ -1,7 +1,7 @@
 #include "GenieEffect.h"
+#include "Utils.h"
 
 #include <d3d11.h>
-#include <d3dcompiler.h>
 #include <dcomp.h>
 #include <dwmapi.h>
 #include <dxgi1_2.h>
@@ -14,13 +14,10 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <vector>
-
-#ifndef WS_EX_NOREDIRECTIONBITMAP
-#define WS_EX_NOREDIRECTIONBITMAP 0x00200000L
-#endif
 
 namespace ld
 {
@@ -29,12 +26,13 @@ namespace
 {
 
 constexpr wchar_t kGenieClass[] = L"LightDock_GenieOverlay";
-constexpr UINT_PTR kGenieTimerId = 1;
+constexpr UINT kGenieMsgReveal = WM_APP + 101;
+constexpr UINT kGenieMsgFinish = WM_APP + 102;
+constexpr UINT kGenieMsgCpuTick = WM_APP + 103;
 constexpr double kMinimizeDurationSec = 0.92;
 constexpr double kRestoreDurationSec = 0.62;
 constexpr size_t kMaxCachedSnapshots = 8;
-constexpr int kMaxSnapDim = 1280;
-constexpr ULONGLONG kBgCaptureFreshMs = 5000;
+constexpr int kMaxSnapDim = 1440;
 constexpr float kPi = 3.14159265358979323846f;
 
 inline float SmoothStep(float t)
@@ -94,30 +92,187 @@ std::deque<CachedSnapshot> gCache;
 bool gSavedMinAnimValid = false;
 int gSavedMinAnim = 1;
 
-HHOOK gMouseHook = nullptr;
-HWND gHookNotifyWindow = nullptr;
-UINT gHookNotifyMsg = 0;
-HWND gArmedMinHwnd = nullptr;
-HWND gLastInterceptedHwnd = nullptr;
-ULONGLONG gLastInterceptedAt = 0;
+constexpr int kSearchHotkeyRegisteredId = 0x4C44484B; // 'LDHK'
+constexpr UINT kHookThreadSyncMsg = WM_APP + 41;
+constexpr UINT kHookThreadQuitMsg = WM_APP + 42;
 
 struct CachedMinButton
 {
     HWND hwnd = nullptr;
-    RECT winRect{};
-    RECT btnRect{};
+    int winW = 0;
+    int winH = 0;
+    int relRightLeft = 0;  // winRect.right - btnRect.left
+    int relRightRight = 0; // winRect.right - btnRect.right
+    int relTop = 0;        // btnRect.top - winRect.top
+    int relBottom = 0;     // btnRect.bottom - winRect.top
     bool hasBtn = false;
-    ULONGLONG queriedAt = 0;
 };
+constexpr size_t kMaxMinBtnCache = 64;
 std::mutex gMinBtnMutex;
-CachedMinButton gCachedMinBtn;
+std::deque<CachedMinButton> gMinBtnCache;
 std::atomic<bool> gUiaWorkerBusy{false};
+
+struct ParsedSearchHotkey
+{
+    bool valid = false;
+    bool needWin = false;
+    bool needCtrl = false;
+    bool needAlt = false;
+    bool needShift = false;
+    UINT vk = 0;
+};
+
+ParsedSearchHotkey ParseSearchHotkeyString(const std::wstring& raw)
+{
+    ParsedSearchHotkey hk;
+    if (raw.empty())
+    {
+        return hk;
+    }
+    size_t start = 0;
+    while (start < raw.size())
+    {
+        const size_t plus = raw.find(L'+', start);
+        std::wstring tok = (plus == std::wstring::npos)
+            ? raw.substr(start) : raw.substr(start, plus - start);
+        start = (plus == std::wstring::npos) ? raw.size() : plus + 1;
+        while (!tok.empty() && tok.front() == L' ') tok.erase(tok.begin());
+        while (!tok.empty() && tok.back() == L' ') tok.pop_back();
+        if (tok.empty()) continue;
+
+        if (EqualsIgnoreCase(tok, L"Win")) hk.needWin = true;
+        else if (EqualsIgnoreCase(tok, L"Ctrl")) hk.needCtrl = true;
+        else if (EqualsIgnoreCase(tok, L"Alt")) hk.needAlt = true;
+        else if (EqualsIgnoreCase(tok, L"Shift")) hk.needShift = true;
+        else if (EqualsIgnoreCase(tok, L"Space")) hk.vk = VK_SPACE;
+        else if (EqualsIgnoreCase(tok, L"Tab")) hk.vk = VK_TAB;
+        else if (EqualsIgnoreCase(tok, L"Enter")) hk.vk = VK_RETURN;
+        else if (tok.size() == 1)
+        {
+            const wchar_t c = static_cast<wchar_t>(towupper(tok[0]));
+            if ((c >= L'A' && c <= L'Z') || (c >= L'0' && c <= L'9'))
+            {
+                hk.vk = static_cast<UINT>(c);
+            }
+        }
+        else if ((tok[0] == L'F' || tok[0] == L'f') && tok.size() <= 3)
+        {
+            const int n = _wtoi(tok.c_str() + 1);
+            if (n >= 1 && n <= 12) hk.vk = static_cast<UINT>(VK_F1 + n - 1);
+        }
+    }
+    hk.valid = (hk.vk != 0) && (hk.needWin || hk.needCtrl || hk.needAlt || hk.needShift);
+    return hk;
+}
+
+struct HookThreadState
+{
+    std::mutex mutex;
+    HANDLE thread = nullptr;
+    DWORD threadId = 0;
+    HANDLE readyEvent = nullptr;
+
+    bool wantMouseHook = false;
+    HWND mouseNotifyHwnd = nullptr;
+    UINT mouseNotifyMsg = 0;
+
+    bool wantKeyHook = false;
+    HWND keyNotifyHwnd = nullptr;
+    UINT keyNotifyMsg = 0;
+    ParsedSearchHotkey hotkey{};
+
+    bool hotkeyRegisteredWithOs = false;
+    HWND hotkeyOsOwner = nullptr;
+};
+
+HookThreadState gHooks;
+HHOOK gThreadMouseHook = nullptr;
+HHOOK gThreadKeyHook = nullptr;
+std::atomic<HWND> gFastMouseNotifyHwnd{nullptr};
+std::atomic<UINT> gFastMouseNotifyMsg{0};
+std::atomic<HWND> gLastInterceptedHwndAtom{nullptr};
+std::atomic<ULONGLONG> gLastInterceptedAtAtom{0};
+HWND gHookThreadArmedMinHwnd = nullptr;
+bool gHookThreadWinUsed = false;
 
 struct UiaQueryRequest
 {
     HWND root = nullptr;
     RECT winRect{};
 };
+
+bool SearchTitlebarMinButtonBounded(IUIAutomationTreeWalker* walker,
+                                    IUIAutomationElement* parent,
+                                    const RECT& winRect,
+                                    int depth,
+                                    RECT& outRect)
+{
+    if (!walker || !parent || depth > 4)
+    {
+        return false;
+    }
+
+    ComPtr<IUIAutomationElement> child;
+    if (FAILED(walker->GetFirstChildElement(parent, child.AddressOf())) || !child)
+    {
+        return false;
+    }
+
+    int siblingCount = 0;
+    while (child && siblingCount < 32)
+    {
+        ++siblingCount;
+        RECT br{};
+        const bool hasRect = SUCCEEDED(child->get_CurrentBoundingRectangle(&br))
+            && br.right > br.left && br.bottom > br.top;
+
+        // Prune any subtree completely below the top 110 px titlebar band.
+        if (!hasRect || br.top <= winRect.top + 110)
+        {
+            CONTROLTYPEID ctrlType = 0;
+            if (hasRect && SUCCEEDED(child->get_CurrentControlType(&ctrlType))
+                && ctrlType == UIA_ButtonControlTypeId)
+            {
+                const int bw = br.right - br.left;
+                const int bh = br.bottom - br.top;
+                if (bw >= 12 && bw <= 120 && bh >= 12 && bh <= 90
+                    && br.top >= winRect.top - 8
+                    && br.bottom <= winRect.top + 100
+                    && br.left >= winRect.right - 360
+                    && br.right <= winRect.right + 8)
+                {
+                    BSTR name = nullptr;
+                    if (SUCCEEDED(child->get_CurrentName(&name)) && name)
+                    {
+                        const bool match = (wcscmp(name, L"最小化") == 0
+                            || _wcsicmp(name, L"Minimize") == 0);
+                        SysFreeString(name);
+                        if (match)
+                        {
+                            outRect = br;
+                            return true;
+                        }
+                    }
+                }
+            }
+            else if (depth < 4)
+            {
+                if (SearchTitlebarMinButtonBounded(walker, child.Get(), winRect, depth + 1, outRect))
+                {
+                    return true;
+                }
+            }
+        }
+
+        ComPtr<IUIAutomationElement> next;
+        if (FAILED(walker->GetNextSiblingElement(child.Get(), next.AddressOf())))
+        {
+            break;
+        }
+        child = std::move(next);
+    }
+    return false;
+}
 
 DWORD WINAPI UiaMinButtonWorker(LPVOID param)
 {
@@ -139,60 +294,14 @@ DWORD WINAPI UiaMinButtonWorker(LPVOID param)
                                        IID_PPV_ARGS(uia.AddressOf()))) && uia)
         {
             ComPtr<IUIAutomationElement> winElem;
-            if (SUCCEEDED(uia->ElementFromHandle(req->root, winElem.AddressOf())) && winElem)
+            ComPtr<IUIAutomationTreeWalker> walker;
+            if (SUCCEEDED(uia->ElementFromHandle(req->root, winElem.AddressOf()))
+                && winElem
+                && SUCCEEDED(uia->get_ControlViewWalker(walker.AddressOf()))
+                && walker)
             {
-                VARIANT vBtn{};
-                vBtn.vt = VT_I4;
-                vBtn.lVal = UIA_ButtonControlTypeId;
-                ComPtr<IUIAutomationCondition> condBtn;
-                if (SUCCEEDED(uia->CreatePropertyCondition(
-                        UIA_ControlTypePropertyId, vBtn, condBtn.AddressOf())) && condBtn)
-                {
-                    auto makeNameCond = [&](const wchar_t* text) -> ComPtr<IUIAutomationCondition>
-                    {
-                        VARIANT v{};
-                        v.vt = VT_BSTR;
-                        v.bstrVal = SysAllocString(text);
-                        ComPtr<IUIAutomationCondition> c;
-                        if (v.bstrVal)
-                        {
-                            uia->CreatePropertyCondition(UIA_NamePropertyId, v, c.AddressOf());
-                            SysFreeString(v.bstrVal);
-                        }
-                        return c;
-                    };
-                    ComPtr<IUIAutomationCondition> cZh = makeNameCond(L"最小化");
-                    ComPtr<IUIAutomationCondition> cEn = makeNameCond(L"Minimize");
-                    ComPtr<IUIAutomationCondition> cNameOr;
-                    ComPtr<IUIAutomationCondition> condAll;
-                    if (cZh && cEn
-                        && SUCCEEDED(uia->CreateOrCondition(cZh.Get(), cEn.Get(), cNameOr.AddressOf()))
-                        && cNameOr
-                        && SUCCEEDED(uia->CreateAndCondition(condBtn.Get(), cNameOr.Get(), condAll.AddressOf()))
-                        && condAll)
-                    {
-                        ComPtr<IUIAutomationElement> found;
-                        if (SUCCEEDED(winElem->FindFirst(TreeScope_Descendants, condAll.Get(), found.AddressOf()))
-                            && found)
-                        {
-                            RECT br{};
-                            if (SUCCEEDED(found->get_CurrentBoundingRectangle(&br)))
-                            {
-                                const int bw = br.right - br.left;
-                                const int bh = br.bottom - br.top;
-                                if (bw >= 12 && bw <= 120 && bh >= 12 && bh <= 90
-                                    && br.top >= req->winRect.top - 8
-                                    && br.bottom <= req->winRect.top + 100
-                                    && br.left >= req->winRect.right - 360
-                                    && br.right <= req->winRect.right + 8)
-                                {
-                                    foundRect = br;
-                                    foundBtn = true;
-                                }
-                            }
-                        }
-                    }
-                }
+                foundBtn = SearchTitlebarMinButtonBounded(
+                    walker.Get(), winElem.Get(), req->winRect, 1, foundRect);
             }
         }
     }
@@ -202,17 +311,39 @@ DWORD WINAPI UiaMinButtonWorker(LPVOID param)
         CoUninitialize();
     }
 
+    const int winW = req->winRect.right - req->winRect.left;
+    const int winH = req->winRect.bottom - req->winRect.top;
+
     std::lock_guard<std::mutex> lock(gMinBtnMutex);
-    gCachedMinBtn.hwnd = req->root;
-    gCachedMinBtn.winRect = req->winRect;
-    gCachedMinBtn.btnRect = foundRect;
-    gCachedMinBtn.hasBtn = foundBtn;
-    gCachedMinBtn.queriedAt = GetTickCount64();
+    gMinBtnCache.erase(
+        std::remove_if(gMinBtnCache.begin(), gMinBtnCache.end(),
+                       [root = req->root](const CachedMinButton& e)
+                       {
+                           return e.hwnd == root || !IsWindow(e.hwnd);
+                       }),
+        gMinBtnCache.end());
+    while (gMinBtnCache.size() >= kMaxMinBtnCache)
+    {
+        gMinBtnCache.pop_front();
+    }
+
+    CachedMinButton entry{};
+    entry.hwnd = req->root;
+    entry.winW = winW;
+    entry.winH = winH;
+    entry.hasBtn = foundBtn;
+    if (foundBtn)
+    {
+        entry.relRightLeft = req->winRect.right - foundRect.left;
+        entry.relRightRight = req->winRect.right - foundRect.right;
+        entry.relTop = foundRect.top - req->winRect.top;
+        entry.relBottom = foundRect.bottom - req->winRect.top;
+    }
+    gMinBtnCache.push_back(entry);
     return 0;
 }
 
-// Schedules UIA lookup on a background thread so the main UI thread and
-// WH_MOUSE_LL hook are NEVER blocked (even on huge File Explorer trees).
+// Schedules bounded shallow UIA lookup at most ONCE per (hwnd, windowSize).
 void RefreshCachedUiaMinButton(HWND root, const RECT& winRect)
 {
     if (!root || !IsWindow(root))
@@ -220,27 +351,87 @@ void RefreshCachedUiaMinButton(HWND root, const RECT& winRect)
         return;
     }
 
-    // Standard Win32 / Explorer windows already return HTMINBUTTON via
-    // WM_NCHITTEST; skip UIA completely so large folder views are never walked.
+    const int winW = winRect.right - winRect.left;
+    const int winH = winRect.bottom - winRect.top;
+    if (winW <= 0 || winH <= 0)
+    {
+        return;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(gMinBtnMutex);
+        for (const auto& entry : gMinBtnCache)
+        {
+            if (entry.hwnd == root && entry.winW == winW && entry.winH == winH)
+            {
+                return; // Both positive AND negative results are permanently cached for this size.
+            }
+        }
+    }
+
+    // Standard Win32 / Explorer / classic caption windows already answer
+    // WM_NCHITTEST -> HTMINBUTTON; record negative UIA entry immediately with
+    // zero COM / UIA calls.
+    bool skipUia = false;
     wchar_t cls[64]{};
     if (GetClassNameW(root, cls, ARRAYSIZE(cls)) > 0)
     {
         if (wcscmp(cls, L"CabinetWClass") == 0
             || wcscmp(cls, L"ExploreWClass") == 0
-            || wcscmp(cls, L"Notepad") == 0)
+            || wcscmp(cls, L"Notepad") == 0
+            || wcscmp(cls, L"#32770") == 0
+            || wcscmp(cls, L"ConsoleWindowClass") == 0)
         {
-            return;
+            skipUia = true;
         }
     }
 
-    const ULONGLONG now = GetTickCount64();
+    if (!skipUia)
+    {
+        TITLEBARINFO tbi{};
+        tbi.cbSize = sizeof(tbi);
+        const LONG_PTR style = GetWindowLongPtrW(root, GWL_STYLE);
+        if ((style & WS_CAPTION) == WS_CAPTION
+            && (style & WS_MINIMIZEBOX) != 0
+            && GetTitleBarInfo(root, &tbi)
+            && (tbi.rgstate[2] & (STATE_SYSTEM_INVISIBLE | STATE_SYSTEM_OFFSCREEN | STATE_SYSTEM_UNAVAILABLE)) == 0
+            && tbi.rcTitleBar.bottom > tbi.rcTitleBar.top)
+        {
+            // Check whether WM_NCHITTEST at the standard minimize button spot returns HTMINBUTTON.
+            // Chromium / Electron with custom captions still carry WS_CAPTION, so only skip UIA
+            // when the OS non-client bar is actually present.
+            const int probeX = tbi.rcTitleBar.right - 120;
+            const int probeY = (tbi.rcTitleBar.top + tbi.rcTitleBar.bottom) / 2;
+            DWORD_PTR hit = HTNOWHERE;
+            if (probeX > tbi.rcTitleBar.left
+                && SendMessageTimeoutW(root, WM_NCHITTEST, 0, MAKELPARAM(probeX, probeY),
+                                       SMTO_ABORTIFHUNG | SMTO_NOTIMEOUTIFNOTHUNG, 10, &hit)
+                && (hit == HTMINBUTTON || hit == HTMAXBUTTON || hit == HTCLOSE || hit == HTCAPTION))
+            {
+                // Keep UIA fallback for custom-caption Chromium/Electron if probe didn't hit a button;
+                // only skip immediately if it's pure classic Win32 non-client caption.
+                if (hit == HTMINBUTTON)
+                {
+                    skipUia = true;
+                }
+            }
+        }
+    }
+
+    if (skipUia)
     {
         std::lock_guard<std::mutex> lock(gMinBtnMutex);
-        if (gCachedMinBtn.hwnd == root && EqualRect(&gCachedMinBtn.winRect, &winRect)
-            && (gCachedMinBtn.hasBtn || (now - gCachedMinBtn.queriedAt) < 4000))
+        while (gMinBtnCache.size() >= kMaxMinBtnCache)
         {
-            return;
+            gMinBtnCache.pop_front();
         }
+        CachedMinButton entry{};
+        entry.hwnd = root;
+        entry.winW = winW;
+        entry.winH = winH;
+        entry.hasBtn = false;
+        gMinBtnCache.push_back(entry);
+        return;
     }
 
     bool expected = false;
@@ -250,16 +441,16 @@ void RefreshCachedUiaMinButton(HWND root, const RECT& winRect)
     }
 
     auto* req = new (std::nothrow) UiaQueryRequest{root, winRect};
-    if (!req || !QueueUserWorkItem(UiaMinButtonWorker, req, WT_EXECUTELONGFUNCTION))
+    if (!req || !QueueUserWorkItem(UiaMinButtonWorker, req, WT_EXECUTEDEFAULT))
     {
         delete req;
         gUiaWorkerBusy.store(false, std::memory_order_release);
     }
 }
 
-bool IsPointOnMinButton(HWND root, HWND child, POINT pt)
+bool IsPointOnMinButton(HWND root, HWND child, POINT pt, HWND dockNotifyHwnd)
 {
-    if (!root || !IsWindow(root) || IsIconic(root) || root == gHookNotifyWindow)
+    if (!root || !IsWindow(root) || IsIconic(root) || root == dockNotifyHwnd)
     {
         return false;
     }
@@ -274,17 +465,28 @@ bool IsPointOnMinButton(HWND root, HWND child, POINT pt)
         return false;
     }
 
-    // 1. Pure-memory cached UIA minimize button hit test (try_lock so
-    //    WH_MOUSE_LL never waits on the background UIA worker).
+    // 1. Pure-memory cached UIA minimize button hit test (window-relative so
+    //    moving the window keeps the cached button valid).
     {
         std::unique_lock<std::mutex> lock(gMinBtnMutex, std::try_to_lock);
-        if (lock.owns_lock() && gCachedMinBtn.hasBtn && gCachedMinBtn.hwnd == root)
+        if (lock.owns_lock())
         {
-            RECT r = gCachedMinBtn.btnRect;
-            InflateRect(&r, 2, 2);
-            if (PtInRect(&r, pt))
+            for (const auto& entry : gMinBtnCache)
             {
-                return true;
+                if (entry.hwnd == root && entry.hasBtn)
+                {
+                    RECT r{
+                        wr.right - entry.relRightLeft - 2,
+                        wr.top + entry.relTop - 2,
+                        wr.right - entry.relRightRight + 2,
+                        wr.top + entry.relBottom + 2,
+                    };
+                    if (PtInRect(&r, pt))
+                    {
+                        return true;
+                    }
+                    break;
+                }
             }
         }
     }
@@ -314,44 +516,246 @@ bool IsPointOnMinButton(HWND root, HWND child, POINT pt)
 
 LRESULT CALLBACK GenieMouseHookProc(int code, WPARAM wParam, LPARAM lParam)
 {
-    if (code == HC_ACTION && lParam && gHookNotifyWindow && gHookNotifyMsg != 0)
+    // Fast-path: 99.99% of hook traffic is WM_MOUSEMOVE / wheel; exit in 2
+    // integer instructions without touching memory or locks.
+    if (code == HC_ACTION
+        && (wParam == WM_LBUTTONDOWN || wParam == WM_LBUTTONUP
+            || wParam == WM_RBUTTONDOWN || wParam == WM_MBUTTONDOWN)
+        && lParam)
     {
+        const HWND notifyHwnd = gFastMouseNotifyHwnd.load(std::memory_order_relaxed);
+        const UINT notifyMsg = gFastMouseNotifyMsg.load(std::memory_order_relaxed);
         const auto* ms = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam);
-        // Ignore injected events.
-        if ((ms->flags & LLMHF_INJECTED) == 0)
+        if (notifyHwnd && notifyMsg != 0 && (ms->flags & LLMHF_INJECTED) == 0)
         {
             if (wParam == WM_LBUTTONDOWN)
             {
-                gArmedMinHwnd = nullptr;
+                gHookThreadArmedMinHwnd = nullptr;
                 HWND w = WindowFromPoint(ms->pt);
                 HWND root = w ? GetAncestor(w, GA_ROOT) : nullptr;
-                if (root && IsPointOnMinButton(root, w, ms->pt))
+                if (root && IsPointOnMinButton(root, w, ms->pt, notifyHwnd))
                 {
-                    gArmedMinHwnd = root;
+                    gHookThreadArmedMinHwnd = root;
                     return 1; // swallow until mouse-up so real window stays visible
                 }
             }
-            else if (wParam == WM_LBUTTONUP && gArmedMinHwnd)
+            else if (wParam == WM_LBUTTONUP && gHookThreadArmedMinHwnd)
             {
-                HWND target = gArmedMinHwnd;
-                gArmedMinHwnd = nullptr;
+                HWND target = gHookThreadArmedMinHwnd;
+                gHookThreadArmedMinHwnd = nullptr;
                 HWND w = WindowFromPoint(ms->pt);
-                if (IsPointOnMinButton(target, w, ms->pt))
+                if (IsPointOnMinButton(target, w, ms->pt, notifyHwnd))
                 {
-                    gLastInterceptedHwnd = target;
-                    gLastInterceptedAt = GetTickCount64();
-                    PostMessageW(gHookNotifyWindow, gHookNotifyMsg,
+                    gLastInterceptedHwndAtom.store(target, std::memory_order_relaxed);
+                    gLastInterceptedAtAtom.store(GetTickCount64(), std::memory_order_relaxed);
+                    PostMessageW(notifyHwnd, notifyMsg,
                                  reinterpret_cast<WPARAM>(target), 0);
                 }
                 return 1; // swallow release
             }
-            else if (wParam == WM_RBUTTONDOWN || wParam == WM_MBUTTONDOWN)
+            else
             {
-                gArmedMinHwnd = nullptr;
+                gHookThreadArmedMinHwnd = nullptr;
             }
         }
     }
-    return CallNextHookEx(gMouseHook, code, wParam, lParam);
+    return CallNextHookEx(gThreadMouseHook, code, wParam, lParam);
+}
+
+LRESULT CALLBACK SearchKeyHookProc(int code, WPARAM wParam, LPARAM lParam)
+{
+    if (code == HC_ACTION && lParam)
+    {
+        const auto* kb = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
+        if ((kb->flags & LLKHF_INJECTED) == 0)
+        {
+            const bool isDown = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
+            const bool isUp = (wParam == WM_KEYUP || wParam == WM_SYSKEYUP);
+
+            if (isUp && gHookThreadWinUsed
+                && (kb->vkCode == VK_LWIN || kb->vkCode == VK_RWIN))
+            {
+                gHookThreadWinUsed = false;
+                keybd_event(0xE8, 0, 0, 0);
+                keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
+            }
+
+            ParsedSearchHotkey hk{};
+            HWND notifyHwnd = nullptr;
+            UINT notifyMsg = 0;
+            {
+                std::lock_guard<std::mutex> lock(gHooks.mutex);
+                hk = gHooks.hotkey;
+                notifyHwnd = gHooks.keyNotifyHwnd;
+                notifyMsg = gHooks.keyNotifyMsg;
+            }
+
+            if (isDown && hk.valid && notifyHwnd && kb->vkCode == hk.vk)
+            {
+                const bool winDown = (GetAsyncKeyState(VK_LWIN) & 0x8000) != 0
+                    || (GetAsyncKeyState(VK_RWIN) & 0x8000) != 0;
+                const bool ctrlDown = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+                const bool altDown = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+                const bool shiftDown = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+
+                if (winDown == hk.needWin
+                    && ctrlDown == hk.needCtrl
+                    && altDown == hk.needAlt
+                    && shiftDown == hk.needShift)
+                {
+                    if (hk.needWin)
+                    {
+                        gHookThreadWinUsed = true;
+                        keybd_event(0xE8, 0, 0, 0);
+                        keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
+                    }
+                    PostMessageW(notifyHwnd, notifyMsg, 0, 0);
+                    return 1;
+                }
+            }
+        }
+    }
+    return CallNextHookEx(gThreadKeyHook, code, wParam, lParam);
+}
+
+void ApplyHooksOnHookThread()
+{
+    bool wantMouse = false;
+    bool wantKey = false;
+    {
+        std::lock_guard<std::mutex> lock(gHooks.mutex);
+        wantMouse = gHooks.wantMouseHook && gHooks.mouseNotifyHwnd && gHooks.mouseNotifyMsg != 0;
+        wantKey = gHooks.wantKeyHook && gHooks.hotkey.valid && gHooks.keyNotifyHwnd;
+        gFastMouseNotifyHwnd.store(wantMouse ? gHooks.mouseNotifyHwnd : nullptr,
+                                   std::memory_order_relaxed);
+        gFastMouseNotifyMsg.store(wantMouse ? gHooks.mouseNotifyMsg : 0,
+                                  std::memory_order_relaxed);
+    }
+
+    HINSTANCE mod = GetModuleHandleW(nullptr);
+    if (wantMouse && !gThreadMouseHook)
+    {
+        gThreadMouseHook = SetWindowsHookExW(WH_MOUSE_LL, GenieMouseHookProc, mod, 0);
+    }
+    else if (!wantMouse && gThreadMouseHook)
+    {
+        UnhookWindowsHookEx(gThreadMouseHook);
+        gThreadMouseHook = nullptr;
+        gHookThreadArmedMinHwnd = nullptr;
+    }
+
+    if (wantKey && !gThreadKeyHook)
+    {
+        gThreadKeyHook = SetWindowsHookExW(WH_KEYBOARD_LL, SearchKeyHookProc, mod, 0);
+    }
+    else if (!wantKey && gThreadKeyHook)
+    {
+        UnhookWindowsHookEx(gThreadKeyHook);
+        gThreadKeyHook = nullptr;
+        gHookThreadWinUsed = false;
+    }
+}
+
+DWORD WINAPI DedicatedHookThreadProc(LPVOID)
+{
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+
+    // Force win32k message queue creation before signaling readyEvent.
+    MSG msg{};
+    PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
+    ApplyHooksOnHookThread();
+    if (gHooks.readyEvent)
+    {
+        SetEvent(gHooks.readyEvent);
+    }
+
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0)
+    {
+        if (msg.message == kHookThreadSyncMsg)
+        {
+            ApplyHooksOnHookThread();
+        }
+        else if (msg.message == kHookThreadQuitMsg)
+        {
+            break;
+        }
+        else
+        {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    if (gThreadMouseHook)
+    {
+        UnhookWindowsHookEx(gThreadMouseHook);
+        gThreadMouseHook = nullptr;
+    }
+    if (gThreadKeyHook)
+    {
+        UnhookWindowsHookEx(gThreadKeyHook);
+        gThreadKeyHook = nullptr;
+    }
+    gHookThreadArmedMinHwnd = nullptr;
+    gHookThreadWinUsed = false;
+    return 0;
+}
+
+void SyncDedicatedHookThread()
+{
+    HANDLE threadToJoin = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(gHooks.mutex);
+        const bool needThread =
+            (gHooks.wantMouseHook && gHooks.mouseNotifyHwnd && gHooks.mouseNotifyMsg != 0)
+            || (gHooks.wantKeyHook && gHooks.hotkey.valid && gHooks.keyNotifyHwnd);
+
+        if (needThread)
+        {
+            if (!gHooks.thread)
+            {
+                if (!gHooks.readyEvent)
+                {
+                    gHooks.readyEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+                }
+                DWORD tid = 0;
+                HANDLE th = CreateThread(
+                    nullptr, 65536, DedicatedHookThreadProc, nullptr,
+                    STACK_SIZE_PARAM_IS_A_RESERVATION, &tid);
+                if (th)
+                {
+                    gHooks.thread = th;
+                    gHooks.threadId = tid;
+                    if (gHooks.readyEvent)
+                    {
+                        WaitForSingleObject(gHooks.readyEvent, 1000);
+                    }
+                }
+            }
+            else if (gHooks.threadId != 0)
+            {
+                PostThreadMessageW(gHooks.threadId, kHookThreadSyncMsg, 0, 0);
+            }
+        }
+        else if (gHooks.thread)
+        {
+            gFastMouseNotifyHwnd.store(nullptr, std::memory_order_relaxed);
+            gFastMouseNotifyMsg.store(0, std::memory_order_relaxed);
+            if (gHooks.threadId != 0)
+            {
+                PostThreadMessageW(gHooks.threadId, kHookThreadQuitMsg, 0, 0);
+            }
+            threadToJoin = gHooks.thread;
+            gHooks.thread = nullptr;
+            gHooks.threadId = 0;
+        }
+    }
+
+    if (threadToJoin)
+    {
+        WaitForSingleObject(threadToJoin, 1000);
+        CloseHandle(threadToJoin);
+    }
 }
 
 bool QueryVisibleWindowRect(HWND hwnd, RECT& out)
@@ -418,16 +822,33 @@ bool CaptureBitmapToPixels(HWND hwnd,
     const int snapH = (std::max)(32, static_cast<int>(std::lround(extH * snapScale)));
 
     HDC screenDc = GetDC(nullptr);
-    if (!screenDc)
+    HDC rawDc = CreateCompatibleDC(screenDc);
+    BITMAPINFO rawInfo{};
+    rawInfo.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    rawInfo.bmiHeader.biWidth = rawW;
+    rawInfo.bmiHeader.biHeight = -rawH;
+    rawInfo.bmiHeader.biPlanes = 1;
+    rawInfo.bmiHeader.biBitCount = 32;
+    rawInfo.bmiHeader.biCompression = BI_RGB;
+    void* rawBits = nullptr;
+    HBITMAP rawBmp = CreateDIBSection(screenDc, &rawInfo, DIB_RGB_COLORS, &rawBits, nullptr, 0);
+    if (!rawDc || !rawBmp || !rawBits)
     {
+        if (rawBmp) DeleteObject(rawBmp);
+        if (rawDc) DeleteDC(rawDc);
+        ReleaseDC(nullptr, screenDc);
         return false;
     }
 
-    // For the active foreground window (uncovered on screen), StretchBlt directly
-    // from the desktop DC at extRect into the compact snapshot DIB — avoiding a
-    // 33 MB 4K intermediate DIB allocation and copy — but ONLY when `allowScreenBlt`
-    // is true, the window is uncloaked, and WindowFromPoint at its center confirms
-    // it is actually composited on top (never grabbing a window behind it).
+    HGDIOBJ oldRaw = SelectObject(rawDc, rawBmp);
+    int srcX = 0;
+    int srcY = 0;
+    BOOL captured = FALSE;
+
+    // For the active foreground window (uncovered on screen), BitBlt directly
+    // from the desktop DC at extRect — but ONLY when `allowScreenBlt` is true,
+    // the window is uncloaked, and WindowFromPoint at its center confirms it is
+    // actually composited on top (never grabbing a window behind it).
     bool canScreenBlt = allowScreenBlt && hwnd == GetForegroundWindow()
         && !IsIconic(hwnd) && IsWindowVisible(hwnd);
     if (canScreenBlt)
@@ -453,106 +874,91 @@ bool CaptureBitmapToPixels(HWND hwnd,
         }
     }
 
-    HDC snapDc = CreateCompatibleDC(screenDc);
-    BITMAPINFO snapInfo{};
-    snapInfo.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    snapInfo.bmiHeader.biWidth = snapW;
-    snapInfo.bmiHeader.biHeight = -snapH;
-    snapInfo.bmiHeader.biPlanes = 1;
-    snapInfo.bmiHeader.biBitCount = 32;
-    snapInfo.bmiHeader.biCompression = BI_RGB;
-    void* snapBits = nullptr;
-    HBITMAP snapBmp = CreateDIBSection(screenDc, &snapInfo, DIB_RGB_COLORS, &snapBits, nullptr, 0);
-    if (!snapDc || !snapBmp || !snapBits)
-    {
-        if (snapBmp) DeleteObject(snapBmp);
-        if (snapDc) DeleteDC(snapDc);
-        ReleaseDC(nullptr, screenDc);
-        return false;
-    }
-
-    HGDIOBJ oldSnap = SelectObject(snapDc, snapBmp);
-    SetStretchBltMode(snapDc, HALFTONE);
-    SetBrushOrgEx(snapDc, 0, 0, nullptr);
-
-    BOOL captured = FALSE;
     if (canScreenBlt)
     {
-        captured = StretchBlt(snapDc, 0, 0, snapW, snapH,
-                              screenDc, extRect.left, extRect.top, extW, extH, SRCCOPY);
+        captured = BitBlt(rawDc, 0, 0, extW, extH,
+                          screenDc, extRect.left, extRect.top, SRCCOPY);
     }
 
     if (!captured)
     {
-        HDC rawDc = CreateCompatibleDC(screenDc);
-        BITMAPINFO rawInfo{};
-        rawInfo.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        rawInfo.bmiHeader.biWidth = rawW;
-        rawInfo.bmiHeader.biHeight = -rawH;
-        rawInfo.bmiHeader.biPlanes = 1;
-        rawInfo.bmiHeader.biBitCount = 32;
-        rawInfo.bmiHeader.biCompression = BI_RGB;
-        void* rawBits = nullptr;
-        HBITMAP rawBmp = CreateDIBSection(screenDc, &rawInfo, DIB_RGB_COLORS, &rawBits, nullptr, 0);
-        if (rawDc && rawBmp && rawBits)
+        srcX = cropX;
+        srcY = cropY;
+        captured = PrintWindow(hwnd, rawDc, PW_RENDERFULLCONTENT);
+        if (captured)
         {
-            HGDIOBJ oldRaw = SelectObject(rawDc, rawBmp);
-            captured = PrintWindow(hwnd, rawDc, PW_RENDERFULLCONTENT);
-            if (captured)
+            // Verify PrintWindow did not return an all-black GPU surface.
+            const auto* px = static_cast<const uint32_t*>(rawBits);
+            size_t lit = 0;
+            const size_t totalCheck = static_cast<size_t>(extW) * static_cast<size_t>(extH);
+            const size_t step = (std::max)(size_t{1}, totalCheck / 4096);
+            size_t sampled = 0;
+            for (int y = 0; y < extH; y += static_cast<int>((std::max)(size_t{1}, step / (std::max)(1, extW))))
             {
-                // Verify PrintWindow did not return an all-black GPU surface.
-                const auto* px = static_cast<const uint32_t*>(rawBits);
-                size_t lit = 0;
-                const size_t totalCheck = static_cast<size_t>(extW) * static_cast<size_t>(extH);
-                const size_t step = (std::max)(size_t{1}, totalCheck / 4096);
-                size_t sampled = 0;
-                for (int y = 0; y < extH; y += static_cast<int>((std::max)(size_t{1}, step / (std::max)(1, extW))))
+                const uint32_t* row = px + static_cast<size_t>(srcY + y) * rawW + srcX;
+                for (int x = 0; x < extW; x += 8)
                 {
-                    const uint32_t* row = px + static_cast<size_t>(cropY + y) * rawW + cropX;
-                    for (int x = 0; x < extW; x += 8)
+                    if ((row[x] & 0x00F0F0F0u) != 0)
                     {
-                        if ((row[x] & 0x00F0F0F0u) != 0)
-                        {
-                            ++lit;
-                        }
-                        ++sampled;
+                        ++lit;
                     }
-                }
-                if (sampled > 0 && lit * 100 <= sampled)
-                {
-                    captured = FALSE;
+                    ++sampled;
                 }
             }
-            if (captured)
+            if (sampled > 0 && lit * 100 <= sampled)
             {
-                captured = StretchBlt(snapDc, 0, 0, snapW, snapH,
-                                      rawDc, cropX, cropY, extW, extH, SRCCOPY);
+                captured = FALSE;
             }
-            SelectObject(rawDc, oldRaw);
         }
-        if (rawBmp) DeleteObject(rawBmp);
-        if (rawDc) DeleteDC(rawDc);
     }
 
-    SelectObject(snapDc, oldSnap);
+    if (!captured && canScreenBlt)
+    {
+        srcX = 0;
+        srcY = 0;
+        captured = BitBlt(rawDc, 0, 0, extW, extH,
+                          screenDc, extRect.left, extRect.top, SRCCOPY);
+    }
 
     bool ok = false;
     if (captured)
     {
-        const size_t total = static_cast<size_t>(snapW) * static_cast<size_t>(snapH);
-        outPixels.resize(total);
-        const auto* srcPx = static_cast<const uint32_t*>(snapBits);
-        for (size_t i = 0; i < total; ++i)
+        HDC snapDc = CreateCompatibleDC(screenDc);
+        BITMAPINFO snapInfo{};
+        snapInfo.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        snapInfo.bmiHeader.biWidth = snapW;
+        snapInfo.bmiHeader.biHeight = -snapH;
+        snapInfo.bmiHeader.biPlanes = 1;
+        snapInfo.bmiHeader.biBitCount = 32;
+        snapInfo.bmiHeader.biCompression = BI_RGB;
+        void* snapBits = nullptr;
+        HBITMAP snapBmp = CreateDIBSection(screenDc, &snapInfo, DIB_RGB_COLORS, &snapBits, nullptr, 0);
+        if (snapDc && snapBmp && snapBits)
         {
-            outPixels[i] = srcPx[i] | 0xFF000000u;
+            HGDIOBJ oldSnap = SelectObject(snapDc, snapBmp);
+            SetStretchBltMode(snapDc, HALFTONE);
+            StretchBlt(snapDc, 0, 0, snapW, snapH,
+                       rawDc, srcX, srcY, extW, extH, SRCCOPY);
+            SelectObject(snapDc, oldSnap);
+
+            const size_t total = static_cast<size_t>(snapW) * static_cast<size_t>(snapH);
+            outPixels.resize(total);
+            const auto* srcPx = static_cast<const uint32_t*>(snapBits);
+            for (size_t i = 0; i < total; ++i)
+            {
+                outPixels[i] = srcPx[i] | 0xFF000000u;
+            }
+            outW = snapW;
+            outH = snapH;
+            ok = true;
         }
-        outW = snapW;
-        outH = snapH;
-        ok = true;
+        if (snapBmp) DeleteObject(snapBmp);
+        if (snapDc) DeleteDC(snapDc);
     }
 
-    DeleteObject(snapBmp);
-    DeleteDC(snapDc);
+    SelectObject(rawDc, oldRaw);
+    DeleteObject(rawBmp);
+    DeleteDC(rawDc);
     ReleaseDC(nullptr, screenDc);
     return ok;
 }
@@ -606,313 +1012,277 @@ inline uint32_t PackPremulBgra(float b, float g, float r, float alpha)
     return pb | (pg << 8) | (pr << 16) | (pa << 24);
 }
 
-// ---------------------------------------------------------------------------
-// Direct3D 11 + DirectComposition GPU renderer for 4K/high-DPI Genie animation
-// ---------------------------------------------------------------------------
+// --- Hardware D3D11 + DirectComposition Strip-Mesh Genie Pipeline ----------
 
-struct GenieGpuConstants
+constexpr int kGenieSlices = 192;
+constexpr int kGenieCrossSections = kGenieSlices + 3; // +2 outer 1px AA end caps
+constexpr int kGenieVertexCount = kGenieCrossSections * 4;
+constexpr int kGenieIndexCount = (kGenieCrossSections - 1) * 3 * 6;
+
+struct GenieVertex
 {
-    float srcRect[4];    // left, top, right, bottom (overlay-local pixels)
-    float dstRect[4];    // left, top, right, bottom (overlay-local pixels)
-    float phases[4];     // pinchPhase, nearPhase, farPhase, alpha
-    float velocities[4]; // nearVel, farVel, snapW, snapH
-    float layout[4];     // verticalDock (0/1), toPositiveEdge (0/1), 0, 0
+    float x;
+    float y;
+    float u;
+    float v;
+    float cov;
+    float blur;
 };
-static_assert(sizeof(GenieGpuConstants) == 80, "16-byte aligned cbuffer");
 
-constexpr char kGenieVsHlsl[] = R"(
-struct VSOut {
-    float4 pos : SV_Position;
+struct alignas(16) GenieShaderCB
+{
+    float invViewW;
+    float invViewH;
+    float blurDirX;
+    float blurDirY;
 };
-VSOut main(uint vid : SV_VertexID) {
-    VSOut o;
-    float2 uv = float2((vid << 1) & 2, vid & 2);
-    o.pos = float4(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f, 0.0f, 1.0f);
+
+using FnD3DCompile = HRESULT(WINAPI*)(
+    LPCVOID pSrcData,
+    SIZE_T SrcDataSize,
+    LPCSTR pSourceName,
+    const D3D_SHADER_MACRO* pDefines,
+    ID3DInclude* pInclude,
+    LPCSTR pEntrypoint,
+    LPCSTR pTarget,
+    UINT Flags1,
+    UINT Flags2,
+    ID3DBlob** ppCode,
+    ID3DBlob** ppErrorMsgs);
+
+constexpr char kGenieHlsl[] = R"(
+cbuffer GenieCB : register(b0)
+{
+    float2 invView;
+    float2 blurDir;
+};
+Texture2D snapTex : register(t0);
+SamplerState linSamp : register(s0);
+
+struct VSIn
+{
+    float2 pos  : POSITION;
+    float2 uv   : TEXCOORD0;
+    float  cov  : TEXCOORD1;
+    float  blur : TEXCOORD2;
+};
+
+struct PSIn
+{
+    float4 svPos : SV_POSITION;
+    float2 uv    : TEXCOORD0;
+    float  cov   : TEXCOORD1;
+    float  blur  : TEXCOORD2;
+};
+
+PSIn VSMain(VSIn v)
+{
+    PSIn o;
+    o.svPos = float4(v.pos.x * invView.x * 2.0 - 1.0,
+                     1.0 - v.pos.y * invView.y * 2.0,
+                     0.0, 1.0);
+    o.uv = v.uv;
+    o.cov = v.cov;
+    o.blur = v.blur;
     return o;
 }
-)";
 
-constexpr char kGeniePsHlsl[] = R"(
-Texture2D<float4> gSnap : register(t0);
-SamplerState gSamp : register(s0);
-
-cbuffer GenieParams : register(b0) {
-    float4 srcRect;    // (srcL, srcT, srcR, srcB)
-    float4 dstRect;    // (dstL, dstT, dstR, dstB)
-    float4 phases;     // (pinchPhase, nearPhase, farPhase, alpha)
-    float4 velocities; // (nearVel, farVel, snapW, snapH)
-    float4 layout;     // (verticalDock, toPositiveEdge, 0, 0)
-};
-
-float4 main(float4 pos : SV_Position) : SV_Target {
-    const float kPi = 3.14159265358979323846f;
-    float px = pos.x;
-    float py = pos.y;
-    float pinchPhase = phases.x;
-    float nearPhase  = phases.y;
-    float farPhase   = phases.z;
-    float alpha      = phases.w;
-    float nearVel    = velocities.x;
-    float farVel     = velocities.y;
-    float snapW      = velocities.z;
-    float snapH      = velocities.w;
-
-    if (layout.x < 0.5f) {
-        bool toBottom    = (layout.y > 0.5f);
-        float targetY    = toBottom ? dstRect.y : dstRect.w;
-        float startNearY = toBottom ? srcRect.w : srcRect.y;
-        float startFarY  = toBottom ? srcRect.y : srcRect.w;
-
-        float curNearY = lerp(startNearY, targetY, nearPhase);
-        float curFarY  = lerp(startFarY,  targetY, farPhase);
-        float topY = min(curNearY, curFarY);
-        float botY = max(curNearY, curFarY);
-        float spanY = botY - topY;
-        if (spanY < 1.0f) return float4(0, 0, 0, 0);
-
-        float covY = saturate(py + 0.5f - topY) * saturate(botY - (py - 0.5f));
-        float rowAlpha = alpha * covY;
-        if (rowAlpha <= 0.002f) return float4(0, 0, 0, 0);
-
-        float uRaw = saturate((py - topY) / spanY);
-        float uFromFar = toBottom ? uRaw : (1.0f - uRaw);
-        float totalTravel = max(1.0f, abs(targetY - startFarY));
-        float funnelT = saturate(abs(py - startFarY) / totalTravel);
-        float cosS = 0.5f * (1.0f - cos(kPi * funnelT));
-        float wallMix = max(cosS * pinchPhase, farPhase * (0.45f + 0.55f * uFromFar));
-
-        float xL = lerp(srcRect.x, dstRect.x, wallMix);
-        float xR = lerp(srcRect.z, dstRect.z, wallMix);
-        float rowW = xR - xL;
-        if (rowW < 0.75f) return float4(0, 0, 0, 0);
-
-        float covX = saturate(px + 0.5f - xL) * saturate(xR - (px - 0.5f));
-        float cov = rowAlpha * covX;
-        if (cov <= 0.002f) return float4(0, 0, 0, 0);
-
-        float u = (((px - xL) / rowW) * (snapW - 1.0f) + 0.5f) / snapW;
-        float v = (uRaw * (snapH - 1.0f) + 0.5f) / snapH;
-        float rowVel = farVel * (1.0f - uFromFar) + nearVel * uFromFar;
-        float blurRadius = clamp(rowVel * 4.2f, 0.0f, 22.0f);
-
-        float3 rgb;
-        if (blurRadius > 3.5f) {
-            float s1 = (blurRadius * 0.5f) / snapH;
-            float s2 = blurRadius / snapH;
-            rgb = 0.10f * gSnap.Sample(gSamp, float2(u, v - s2)).rgb
-                + 0.22f * gSnap.Sample(gSamp, float2(u, v - s1)).rgb
-                + 0.36f * gSnap.Sample(gSamp, float2(u, v)).rgb
-                + 0.22f * gSnap.Sample(gSamp, float2(u, v + s1)).rgb
-                + 0.10f * gSnap.Sample(gSamp, float2(u, v + s2)).rgb;
-        } else if (blurRadius > 0.6f) {
-            float s = blurRadius / snapH;
-            rgb = 0.25f * gSnap.Sample(gSamp, float2(u, v - s)).rgb
-                + 0.50f * gSnap.Sample(gSamp, float2(u, v)).rgb
-                + 0.25f * gSnap.Sample(gSamp, float2(u, v + s)).rgb;
-        } else {
-            rgb = gSnap.Sample(gSamp, float2(u, v)).rgb;
-        }
-        return float4(rgb * cov, cov);
-    } else {
-        bool toRight     = (layout.y > 0.5f);
-        float targetX    = toRight ? dstRect.x : dstRect.z;
-        float startNearX = toRight ? srcRect.z : srcRect.x;
-        float startFarX  = toRight ? srcRect.x : srcRect.z;
-
-        float curNearX = lerp(startNearX, targetX, nearPhase);
-        float curFarX  = lerp(startFarX,  targetX, farPhase);
-        float leftX = min(curNearX, curFarX);
-        float rightX = max(curNearX, curFarX);
-        float spanX = rightX - leftX;
-        if (spanX < 1.0f) return float4(0, 0, 0, 0);
-
-        float covX = saturate(px + 0.5f - leftX) * saturate(rightX - (px - 0.5f));
-        float colAlpha = alpha * covX;
-        if (colAlpha <= 0.002f) return float4(0, 0, 0, 0);
-
-        float uRaw = saturate((px - leftX) / spanX);
-        float uFromFar = toRight ? uRaw : (1.0f - uRaw);
-        float totalTravel = max(1.0f, abs(targetX - startFarX));
-        float funnelT = saturate(abs(px - startFarX) / totalTravel);
-        float cosS = 0.5f * (1.0f - cos(kPi * funnelT));
-        float wallMix = max(cosS * pinchPhase, farPhase * (0.45f + 0.55f * uFromFar));
-
-        float yT = lerp(srcRect.y, dstRect.y, wallMix);
-        float yB = lerp(srcRect.w, dstRect.w, wallMix);
-        float colH = yB - yT;
-        if (colH < 0.75f) return float4(0, 0, 0, 0);
-
-        float covY = saturate(py + 0.5f - yT) * saturate(yB - (py - 0.5f));
-        float cov = colAlpha * covY;
-        if (cov <= 0.002f) return float4(0, 0, 0, 0);
-
-        float u = (uRaw * (snapW - 1.0f) + 0.5f) / snapW;
-        float v = (((py - yT) / colH) * (snapH - 1.0f) + 0.5f) / snapH;
-        float colVel = farVel * (1.0f - uFromFar) + nearVel * uFromFar;
-        float blurRadius = clamp(colVel * 4.2f, 0.0f, 22.0f);
-
-        float3 rgb;
-        if (blurRadius > 3.5f) {
-            float s1 = (blurRadius * 0.5f) / snapW;
-            float s2 = blurRadius / snapW;
-            rgb = 0.10f * gSnap.Sample(gSamp, float2(u - s2, v)).rgb
-                + 0.22f * gSnap.Sample(gSamp, float2(u - s1, v)).rgb
-                + 0.36f * gSnap.Sample(gSamp, float2(u, v)).rgb
-                + 0.22f * gSnap.Sample(gSamp, float2(u + s1, v)).rgb
-                + 0.10f * gSnap.Sample(gSamp, float2(u + s2, v)).rgb;
-        } else if (blurRadius > 0.6f) {
-            float s = blurRadius / snapW;
-            rgb = 0.25f * gSnap.Sample(gSamp, float2(u - s, v)).rgb
-                + 0.50f * gSnap.Sample(gSamp, float2(u, v)).rgb
-                + 0.25f * gSnap.Sample(gSamp, float2(u + s, v)).rgb;
-        } else {
-            rgb = gSnap.Sample(gSamp, float2(u, v)).rgb;
-        }
-        return float4(rgb * cov, cov);
+float4 PSMain(PSIn p) : SV_TARGET
+{
+    float a = saturate(p.cov);
+    if (a <= 0.001) return float4(0.0, 0.0, 0.0, 0.0);
+    float2 d = blurDir * p.blur;
+    float3 col;
+    if (p.blur > 0.0012)
+    {
+        float3 c0 = snapTex.Sample(linSamp, p.uv - d).rgb;
+        float3 c1 = snapTex.Sample(linSamp, p.uv - d * 0.5).rgb;
+        float3 c2 = snapTex.Sample(linSamp, p.uv).rgb;
+        float3 c3 = snapTex.Sample(linSamp, p.uv + d * 0.5).rgb;
+        float3 c4 = snapTex.Sample(linSamp, p.uv + d).rgb;
+        col = c0 * 0.10 + c1 * 0.22 + c2 * 0.36 + c3 * 0.22 + c4 * 0.10;
     }
+    else
+    {
+        col = snapTex.Sample(linSamp, p.uv).rgb;
+    }
+    return float4(col * a, a);
 }
 )";
 
-struct GenieGpuContext
+struct GenieGpuPipeline
 {
-    bool attempted = false;
-    bool ready = false;
-    HMODULE compilerMod = nullptr;
+    bool initialized = false;
+    bool failed = false;
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
+    ComPtr<IDXGIDevice1> dxgiDevice;
     ComPtr<IDXGIFactory2> dxgiFactory;
     ComPtr<IDCompositionDevice> dcompDevice;
     ComPtr<ID3D11VertexShader> vs;
     ComPtr<ID3D11PixelShader> ps;
-    ComPtr<ID3D11Buffer> cbuffer;
+    ComPtr<ID3D11InputLayout> layout;
+    ComPtr<ID3D11Buffer> vertexBuffer;
+    ComPtr<ID3D11Buffer> indexBuffer;
+    ComPtr<ID3D11Buffer> constantBuffer;
     ComPtr<ID3D11SamplerState> sampler;
-    ComPtr<ID3D11BlendState> blendState;
+    ComPtr<ID3D11RasterizerState> rasterizer;
 
-    void Reset()
+    bool EnsureInitialized(bool requireDComp = true)
     {
-        blendState.Reset();
-        sampler.Reset();
-        cbuffer.Reset();
-        ps.Reset();
-        vs.Reset();
-        dcompDevice.Reset();
-        dxgiFactory.Reset();
-        context.Reset();
-        device.Reset();
-        ready = false;
-        attempted = false;
-    }
-
-    bool EnsureInitialized()
-    {
-        if (ready)
+        if (initialized)
         {
-            if (device && SUCCEEDED(device->GetDeviceRemovedReason()))
-            {
-                return true;
-            }
-            Reset();
+            return !requireDComp || (dcompDevice != nullptr && dxgiFactory != nullptr);
         }
-        if (attempted)
+        if (failed)
         {
             return false;
         }
-        attempted = true;
 
-        if (!compilerMod)
-        {
-            compilerMod = LoadLibraryW(L"d3dcompiler_47.dll");
-        }
+        HMODULE compilerMod = LoadLibraryW(L"d3dcompiler_47.dll");
         auto compileFn = compilerMod
-            ? reinterpret_cast<pD3DCompile>(GetProcAddress(compilerMod, "D3DCompile"))
+            ? reinterpret_cast<FnD3DCompile>(GetProcAddress(compilerMod, "D3DCompile"))
             : nullptr;
         if (!compileFn)
         {
+            failed = true;
             return false;
         }
 
-        const D3D_FEATURE_LEVEL levels[] = {
+        static constexpr D3D_FEATURE_LEVEL kLevels[] = {
             D3D_FEATURE_LEVEL_11_1,
             D3D_FEATURE_LEVEL_11_0,
             D3D_FEATURE_LEVEL_10_1,
             D3D_FEATURE_LEVEL_10_0,
         };
-        const UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+        D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
         HRESULT hr = D3D11CreateDevice(
-            nullptr,
-            D3D_DRIVER_TYPE_HARDWARE,
-            nullptr,
-            flags,
-            levels,
-            ARRAYSIZE(levels),
-            D3D11_SDK_VERSION,
-            device.AddressOf(),
-            nullptr,
-            context.AddressOf());
+            nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            kLevels, ARRAYSIZE(kLevels), D3D11_SDK_VERSION,
+            device.AddressOf(), &level, context.AddressOf());
         if (FAILED(hr) || !device || !context)
         {
-            Reset();
-            attempted = true;
+            failed = true;
             return false;
         }
 
-        ComPtr<IDXGIDevice> dxgiDevice;
-        ComPtr<IDXGIAdapter> adapter;
-        if (FAILED(device->QueryInterface(IID_PPV_ARGS(dxgiDevice.AddressOf()))) || !dxgiDevice
-            || FAILED(dxgiDevice->GetAdapter(adapter.AddressOf())) || !adapter
-            || FAILED(adapter->GetParent(IID_PPV_ARGS(dxgiFactory.AddressOf()))) || !dxgiFactory)
+        if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(dxgiDevice.AddressOf())))
+            && dxgiDevice)
         {
-            Reset();
-            attempted = true;
-            return false;
-        }
-
-        if (FAILED(DCompositionCreateDevice(
-                dxgiDevice.Get(), IID_PPV_ARGS(dcompDevice.AddressOf())))
-            || !dcompDevice)
-        {
-            Reset();
-            attempted = true;
-            return false;
+            dxgiDevice->SetMaximumFrameLatency(1);
+            ComPtr<IDXGIAdapter> adapter;
+            if (SUCCEEDED(dxgiDevice->GetAdapter(adapter.AddressOf())) && adapter)
+            {
+                adapter->GetParent(IID_PPV_ARGS(dxgiFactory.AddressOf()));
+            }
+            DCompositionCreateDevice(
+                dxgiDevice.Get(), __uuidof(IDCompositionDevice),
+                reinterpret_cast<void**>(dcompDevice.AddressOf()));
         }
 
         ComPtr<ID3DBlob> vsBlob;
         ComPtr<ID3DBlob> psBlob;
-        if (FAILED(compileFn(kGenieVsHlsl, std::strlen(kGenieVsHlsl), "GenieVS",
-                             nullptr, nullptr, "main", "vs_4_0",
-                             D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
-                             vsBlob.AddressOf(), nullptr))
-            || !vsBlob
-            || FAILED(compileFn(kGeniePsHlsl, std::strlen(kGeniePsHlsl), "GeniePS",
-                                nullptr, nullptr, "main", "ps_4_0",
-                                D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
-                                psBlob.AddressOf(), nullptr))
+        ComPtr<ID3DBlob> errBlob;
+        constexpr UINT kCompileOptimizationLevel3 = (1u << 15);
+        if (FAILED(compileFn(kGenieHlsl, sizeof(kGenieHlsl) - 1, "Genie.hlsl",
+                             nullptr, nullptr, "VSMain", "vs_4_0",
+                             kCompileOptimizationLevel3, 0,
+                             vsBlob.AddressOf(), errBlob.AddressOf()))
+            || !vsBlob)
+        {
+            failed = true;
+            return false;
+        }
+        errBlob.Reset();
+        if (FAILED(compileFn(kGenieHlsl, sizeof(kGenieHlsl) - 1, "Genie.hlsl",
+                             nullptr, nullptr, "PSMain", "ps_4_0",
+                             kCompileOptimizationLevel3, 0,
+                             psBlob.AddressOf(), errBlob.AddressOf()))
             || !psBlob)
         {
-            Reset();
-            attempted = true;
+            failed = true;
             return false;
         }
 
         if (FAILED(device->CreateVertexShader(
-                vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, vs.AddressOf()))
+                vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(),
+                nullptr, vs.AddressOf()))
             || FAILED(device->CreatePixelShader(
-                psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, ps.AddressOf())))
+                psBlob->GetBufferPointer(), psBlob->GetBufferSize(),
+                nullptr, ps.AddressOf())))
         {
-            Reset();
-            attempted = true;
+            failed = true;
+            return false;
+        }
+
+        static constexpr D3D11_INPUT_ELEMENT_DESC kInputDesc[] = {
+            {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0,  D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 8,  D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"TEXCOORD", 1, DXGI_FORMAT_R32_FLOAT,    0, 16, D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"TEXCOORD", 2, DXGI_FORMAT_R32_FLOAT,    0, 20, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        };
+        if (FAILED(device->CreateInputLayout(
+                kInputDesc, ARRAYSIZE(kInputDesc),
+                vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(),
+                layout.AddressOf())))
+        {
+            failed = true;
+            return false;
+        }
+
+        D3D11_BUFFER_DESC vbDesc{};
+        vbDesc.ByteWidth = sizeof(GenieVertex) * kGenieVertexCount;
+        vbDesc.Usage = D3D11_USAGE_DYNAMIC;
+        vbDesc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+        vbDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        if (FAILED(device->CreateBuffer(&vbDesc, nullptr, vertexBuffer.AddressOf())))
+        {
+            failed = true;
+            return false;
+        }
+
+        std::vector<uint16_t> indices;
+        indices.reserve(kGenieIndexCount);
+        for (int row = 0; row < kGenieCrossSections - 1; ++row)
+        {
+            const uint16_t base0 = static_cast<uint16_t>(row * 4);
+            const uint16_t base1 = static_cast<uint16_t>((row + 1) * 4);
+            for (uint16_t col = 0; col < 3; ++col)
+            {
+                const uint16_t i00 = base0 + col;
+                const uint16_t i01 = base0 + col + 1;
+                const uint16_t i10 = base1 + col;
+                const uint16_t i11 = base1 + col + 1;
+                indices.push_back(i00);
+                indices.push_back(i01);
+                indices.push_back(i10);
+                indices.push_back(i10);
+                indices.push_back(i01);
+                indices.push_back(i11);
+            }
+        }
+
+        D3D11_BUFFER_DESC ibDesc{};
+        ibDesc.ByteWidth = static_cast<UINT>(indices.size() * sizeof(uint16_t));
+        ibDesc.Usage = D3D11_USAGE_IMMUTABLE;
+        ibDesc.BindFlags = D3D11_BIND_INDEX_BUFFER;
+        D3D11_SUBRESOURCE_DATA ibData{};
+        ibData.pSysMem = indices.data();
+        if (FAILED(device->CreateBuffer(&ibDesc, &ibData, indexBuffer.AddressOf())))
+        {
+            failed = true;
             return false;
         }
 
         D3D11_BUFFER_DESC cbDesc{};
-        cbDesc.ByteWidth = sizeof(GenieGpuConstants);
+        cbDesc.ByteWidth = sizeof(GenieShaderCB);
         cbDesc.Usage = D3D11_USAGE_DYNAMIC;
         cbDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
         cbDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-        if (FAILED(device->CreateBuffer(&cbDesc, nullptr, cbuffer.AddressOf())))
+        if (FAILED(device->CreateBuffer(&cbDesc, nullptr, constantBuffer.AddressOf())))
         {
-            Reset();
-            attempted = true;
+            failed = true;
             return false;
         }
 
@@ -924,27 +1294,273 @@ struct GenieGpuContext
         sampDesc.MaxLOD = D3D11_FLOAT32_MAX;
         if (FAILED(device->CreateSamplerState(&sampDesc, sampler.AddressOf())))
         {
-            Reset();
-            attempted = true;
+            failed = true;
             return false;
         }
 
-        D3D11_BLEND_DESC blendDesc{};
-        blendDesc.RenderTarget[0].BlendEnable = FALSE;
-        blendDesc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
-        if (FAILED(device->CreateBlendState(&blendDesc, blendState.AddressOf())))
+        D3D11_RASTERIZER_DESC rsDesc{};
+        rsDesc.FillMode = D3D11_FILL_SOLID;
+        rsDesc.CullMode = D3D11_CULL_NONE;
+        rsDesc.DepthClipEnable = TRUE;
+        if (FAILED(device->CreateRasterizerState(&rsDesc, rasterizer.AddressOf())))
         {
-            Reset();
-            attempted = true;
+            failed = true;
             return false;
         }
 
-        ready = true;
-        return true;
+        initialized = true;
+        return !requireDComp || (dcompDevice != nullptr && dxgiFactory != nullptr);
     }
 };
 
-GenieGpuContext gGpu;
+std::mutex gGenieGpuMutex;
+GenieGpuPipeline gGenieGpu;
+
+void BuildGenieStripVertices(const RECT& overlayRect,
+                             const RECT& sourceRect,
+                             const RECT& targetRect,
+                             DockEdge edge,
+                             bool reverse,
+                             double durationSec,
+                             int snapW,
+                             int snapH,
+                             float progress,
+                             GenieVertex* outVerts,
+                             bool& outHasGeometry,
+                             bool& outVerticalDock)
+{
+    outHasGeometry = false;
+    progress = std::clamp(progress, 0.0f, 1.0f);
+
+    const float srcL = static_cast<float>(sourceRect.left - overlayRect.left);
+    const float srcT = static_cast<float>(sourceRect.top - overlayRect.top);
+    const float srcR = static_cast<float>(sourceRect.right - overlayRect.left);
+    const float srcB = static_cast<float>(sourceRect.bottom - overlayRect.top);
+
+    const float dstL = static_cast<float>(targetRect.left - overlayRect.left);
+    const float dstT = static_cast<float>(targetRect.top - overlayRect.top);
+    const float dstR = static_cast<float>(targetRect.right - overlayRect.left);
+    const float dstB = static_cast<float>(targetRect.bottom - overlayRect.top);
+
+    const float playT = reverse ? (1.0f - progress) : progress;
+    const float easedPlay = EaseOutQuart(playT);
+    const float eased = reverse ? (1.0f - easedPlay) : easedPlay;
+    const float easedDeriv = EaseOutQuartDeriv(playT);
+
+    const float pinchPhase = SmootherStep(eased / 0.44f);
+    const float nearPhase = SmootherStep(eased / 0.58f);
+    const float farPhase = SmootherStep((eased - 0.18f) / 0.82f);
+
+    const float invDur = static_cast<float>(0.42 / durationSec);
+    const float nearVel = (SmootherStepDeriv(eased / 0.58f) / 0.58f) * easedDeriv * invDur;
+    const float farVel = (SmootherStepDeriv((eased - 0.18f) / 0.82f) / 0.82f) * easedDeriv * invDur;
+    const float alpha = reverse
+        ? (SmoothStep(playT / 0.16f) * (1.0f - SmoothStep((playT - 0.72f) / 0.28f)))
+        : (1.0f - SmoothStep((eased - 0.76f) / 0.24f));
+
+    outVerticalDock = (edge == DockEdge::Left || edge == DockEdge::Right);
+    if (alpha <= 0.001f)
+    {
+        return;
+    }
+
+    if (!outVerticalDock)
+    {
+        const bool toBottom = (edge == DockEdge::Bottom);
+        const float targetY = toBottom ? dstT : dstB;
+        const float startNearY = toBottom ? srcB : srcT;
+        const float startFarY = toBottom ? srcT : srcB;
+
+        const float curNearY = startNearY + (targetY - startNearY) * nearPhase;
+        const float curFarY = startFarY + (targetY - startFarY) * farPhase;
+
+        const float topY = (std::min)(curNearY, curFarY);
+        const float botY = (std::max)(curNearY, curFarY);
+        const float spanY = botY - topY;
+        if (spanY < 0.75f)
+        {
+            return;
+        }
+
+        const float totalTravel = (std::max)(1.0f, std::fabs(targetY - startFarY));
+        const float invSnapH = 1.0f / static_cast<float>((std::max)(1, snapH));
+
+        auto emitRow = [&](int rowIdx, float yPos, float uRaw, float rowCov)
+        {
+            const float uFromFar = toBottom ? uRaw : (1.0f - uRaw);
+            const float distFromFar = std::fabs(yPos - startFarY);
+            const float funnelT = std::clamp(distFromFar / totalTravel, 0.0f, 1.0f);
+            const float wallMix = (std::max)(
+                CosineS(funnelT) * pinchPhase,
+                farPhase * (0.45f + 0.55f * uFromFar));
+
+            const float xL = srcL + (dstL - srcL) * wallMix;
+            const float xR = srcR + (dstR - srcR) * wallMix;
+            const float rowW = (std::max)(0.0f, xR - xL);
+            const float midX = (xL + xR) * 0.5f;
+            const float inL = (rowW >= 1.0f) ? (xL + 0.5f) : midX;
+            const float inR = (rowW >= 1.0f) ? (xR - 0.5f) : midX;
+            const float coreAlpha = rowCov * std::clamp(rowW, 0.0f, 1.0f);
+
+            const float rowVel = farVel * (1.0f - uFromFar) + nearVel * uFromFar;
+            const float blurUv = std::clamp(rowVel * 4.2f, 0.0f, 22.0f) * invSnapH;
+
+            GenieVertex* v = outVerts + rowIdx * 4;
+            v[0] = {xL - 0.75f, yPos, 0.0f, uRaw, 0.0f,      blurUv};
+            v[1] = {inL,        yPos, 0.0f, uRaw, coreAlpha, blurUv};
+            v[2] = {inR,        yPos, 1.0f, uRaw, coreAlpha, blurUv};
+            v[3] = {xR + 0.75f, yPos, 1.0f, uRaw, 0.0f,      blurUv};
+        };
+
+        const float coreTop = (spanY >= 1.5f) ? (topY + 0.5f) : ((topY + botY) * 0.5f);
+        const float coreBot = (spanY >= 1.5f) ? (botY - 0.5f) : ((topY + botY) * 0.5f);
+        const float capAlpha = alpha * std::clamp(spanY, 0.0f, 1.0f);
+
+        emitRow(0, topY - 0.75f, 0.0f, 0.0f);
+        for (int i = 0; i <= kGenieSlices; ++i)
+        {
+            const float s = static_cast<float>(i) / static_cast<float>(kGenieSlices);
+            const float yPos = coreTop + (coreBot - coreTop) * s;
+            emitRow(i + 1, yPos, s, capAlpha);
+        }
+        emitRow(kGenieSlices + 2, botY + 0.75f, 1.0f, 0.0f);
+        outHasGeometry = true;
+    }
+    else
+    {
+        const bool toRight = (edge == DockEdge::Right);
+        const float targetX = toRight ? dstL : dstR;
+        const float startNearX = toRight ? srcR : srcL;
+        const float startFarX = toRight ? srcL : srcR;
+
+        const float curNearX = startNearX + (targetX - startNearX) * nearPhase;
+        const float curFarX = startFarX + (targetX - startFarX) * farPhase;
+
+        const float leftX = (std::min)(curNearX, curFarX);
+        const float rightX = (std::max)(curNearX, curFarX);
+        const float spanX = rightX - leftX;
+        if (spanX < 0.75f)
+        {
+            return;
+        }
+
+        const float totalTravel = (std::max)(1.0f, std::fabs(targetX - startFarX));
+        const float invSnapW = 1.0f / static_cast<float>((std::max)(1, snapW));
+
+        auto emitCol = [&](int colIdx, float xPos, float uRaw, float colCov)
+        {
+            const float uFromFar = toRight ? uRaw : (1.0f - uRaw);
+            const float distFromFar = std::fabs(xPos - startFarX);
+            const float funnelT = std::clamp(distFromFar / totalTravel, 0.0f, 1.0f);
+            const float wallMix = (std::max)(
+                CosineS(funnelT) * pinchPhase,
+                farPhase * (0.45f + 0.55f * uFromFar));
+
+            const float yT = srcT + (dstT - srcT) * wallMix;
+            const float yB = srcB + (dstB - srcB) * wallMix;
+            const float colH = (std::max)(0.0f, yB - yT);
+            const float midY = (yT + yB) * 0.5f;
+            const float inT = (colH >= 1.0f) ? (yT + 0.5f) : midY;
+            const float inB = (colH >= 1.0f) ? (yB - 0.5f) : midY;
+            const float coreAlpha = colCov * std::clamp(colH, 0.0f, 1.0f);
+
+            const float colVel = farVel * (1.0f - uFromFar) + nearVel * uFromFar;
+            const float blurUv = std::clamp(colVel * 4.2f, 0.0f, 22.0f) * invSnapW;
+
+            GenieVertex* v = outVerts + colIdx * 4;
+            v[0] = {xPos, yT - 0.75f, uRaw, 0.0f, 0.0f,      blurUv};
+            v[1] = {xPos, inT,        uRaw, 0.0f, coreAlpha, blurUv};
+            v[2] = {xPos, inB,        uRaw, 1.0f, coreAlpha, blurUv};
+            v[3] = {xPos, yB + 0.75f, uRaw, 1.0f, 0.0f,      blurUv};
+        };
+
+        const float coreL = (spanX >= 1.5f) ? (leftX + 0.5f) : ((leftX + rightX) * 0.5f);
+        const float coreR = (spanX >= 1.5f) ? (rightX - 0.5f) : ((leftX + rightX) * 0.5f);
+        const float capAlpha = alpha * std::clamp(spanX, 0.0f, 1.0f);
+
+        emitCol(0, leftX - 0.75f, 0.0f, 0.0f);
+        for (int i = 0; i <= kGenieSlices; ++i)
+        {
+            const float s = static_cast<float>(i) / static_cast<float>(kGenieSlices);
+            const float xPos = coreL + (coreR - coreL) * s;
+            emitCol(i + 1, xPos, s, capAlpha);
+        }
+        emitCol(kGenieSlices + 2, rightX + 0.75f, 1.0f, 0.0f);
+        outHasGeometry = true;
+    }
+}
+
+void SubmitGenieGpuFrame(GenieGpuPipeline& gpu,
+                         ID3D11RenderTargetView* rtv,
+                         ID3D11ShaderResourceView* snapSrv,
+                         int viewW,
+                         int viewH,
+                         const GenieVertex* verts,
+                         bool hasGeometry,
+                         bool verticalDock)
+{
+    ID3D11DeviceContext* ctx = gpu.context.Get();
+    const float clearColor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    ctx->ClearRenderTargetView(rtv, clearColor);
+
+    if (!hasGeometry)
+    {
+        return;
+    }
+
+    D3D11_MAPPED_SUBRESOURCE mappedVb{};
+    if (SUCCEEDED(ctx->Map(gpu.vertexBuffer.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mappedVb)))
+    {
+        std::memcpy(mappedVb.pData, verts, sizeof(GenieVertex) * kGenieVertexCount);
+        ctx->Unmap(gpu.vertexBuffer.Get(), 0);
+    }
+
+    D3D11_MAPPED_SUBRESOURCE mappedCb{};
+    if (SUCCEEDED(ctx->Map(gpu.constantBuffer.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mappedCb)))
+    {
+        auto* cb = static_cast<GenieShaderCB*>(mappedCb.pData);
+        cb->invViewW = 1.0f / static_cast<float>((std::max)(1, viewW));
+        cb->invViewH = 1.0f / static_cast<float>((std::max)(1, viewH));
+        cb->blurDirX = verticalDock ? 1.0f : 0.0f;
+        cb->blurDirY = verticalDock ? 0.0f : 1.0f;
+        ctx->Unmap(gpu.constantBuffer.Get(), 0);
+    }
+
+    D3D11_VIEWPORT vp{};
+    vp.TopLeftX = 0.0f;
+    vp.TopLeftY = 0.0f;
+    vp.Width = static_cast<float>(viewW);
+    vp.Height = static_cast<float>(viewH);
+    vp.MinDepth = 0.0f;
+    vp.MaxDepth = 1.0f;
+
+    const UINT stride = sizeof(GenieVertex);
+    const UINT offset = 0;
+    ID3D11Buffer* vb = gpu.vertexBuffer.Get();
+    ID3D11Buffer* cb = gpu.constantBuffer.Get();
+    ID3D11SamplerState* samp = gpu.sampler.Get();
+
+    ctx->OMSetRenderTargets(1, &rtv, nullptr);
+    ctx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
+    ctx->RSSetState(gpu.rasterizer.Get());
+    ctx->RSSetViewports(1, &vp);
+    ctx->IASetInputLayout(gpu.layout.Get());
+    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ctx->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
+    ctx->IASetIndexBuffer(gpu.indexBuffer.Get(), DXGI_FORMAT_R16_UINT, 0);
+    ctx->VSSetShader(gpu.vs.Get(), nullptr, 0);
+    ctx->VSSetConstantBuffers(0, 1, &cb);
+    ctx->PSSetShader(gpu.ps.Get(), nullptr, 0);
+    ctx->PSSetConstantBuffers(0, 1, &cb);
+    ctx->PSSetShaderResources(0, 1, &snapSrv);
+    ctx->PSSetSamplers(0, 1, &samp);
+    ctx->DrawIndexed(kGenieIndexCount, 0, 0);
+
+    ID3D11ShaderResourceView* nullSrv = nullptr;
+    ID3D11RenderTargetView* nullRtv = nullptr;
+    ctx->PSSetShaderResources(0, 1, &nullSrv);
+    ctx->OMSetRenderTargets(1, &nullRtv, nullptr);
+}
 
 struct GenieSession
 {
@@ -958,25 +1574,28 @@ struct GenieSession
     std::function<void()> onRevealWindow;
     bool revealed = false;
     std::chrono::steady_clock::time_point startedAt{};
+    int64_t framePeriodNs = 8333333;
+    std::atomic<bool> cancelled{false};
+    std::atomic<bool> revealPosted{false};
+    std::atomic<bool> finishPosted{false};
+    std::atomic<bool> cpuTickPending{false};
 
-    // GPU (D3D11 + DirectComposition) state
-    bool useGpu = false;
+    // GPU DirectComposition state (preferred zero-CPU-pixel path).
+    bool gpuActive = false;
     bool dcompCommitted = false;
-    ComPtr<IDXGISwapChain1> swapChain;
-    ComPtr<ID3D11RenderTargetView> rtv;
     ComPtr<IDCompositionTarget> dcompTarget;
     ComPtr<IDCompositionVisual> dcompVisual;
-    ComPtr<ID3D11Texture2D> snapTex;
+    ComPtr<IDXGISwapChain1> swapChain;
+    ComPtr<ID3D11RenderTargetView> backBufferRtv;
+    ComPtr<ID3D11Texture2D> snapTexture;
     ComPtr<ID3D11ShaderResourceView> snapSrv;
+    std::vector<GenieVertex> scratchVerts;
 
-    // CPU fallback state
+    // Fallback CPU layered-window state.
     HDC surfaceDc = nullptr;
     HBITMAP surfaceBitmap = nullptr;
     HGDIOBJ surfaceOld = nullptr;
     uint32_t* surfaceBits = nullptr;
-    int lastDirtyYMin = 0;
-    int lastDirtyYMax = -1;
-
     int overlayW = 0;
     int overlayH = 0;
 
@@ -984,10 +1603,15 @@ struct GenieSession
     int snapW = 0;
     int snapH = 0;
 
-    bool InitGpu(HWND targetHwnd)
+    bool InitGpu()
     {
-        if (!gGpu.EnsureInitialized() || overlayW <= 0 || overlayH <= 0
-            || overlayW > 8192 || overlayH > 8192 || snapPixels.empty())
+        if (!hwnd || snapPixels.empty() || snapW <= 0 || snapH <= 0)
+        {
+            return false;
+        }
+
+        std::lock_guard<std::mutex> gpuLock(gGenieGpuMutex);
+        if (!gGenieGpu.EnsureInitialized(true))
         {
             return false;
         }
@@ -1001,16 +1625,13 @@ struct GenieSession
         texDesc.SampleDesc.Count = 1;
         texDesc.Usage = D3D11_USAGE_IMMUTABLE;
         texDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-
         D3D11_SUBRESOURCE_DATA initData{};
         initData.pSysMem = snapPixels.data();
-        initData.SysMemPitch = static_cast<UINT>(snapW) * 4u;
-        if (FAILED(gGpu.device->CreateTexture2D(&texDesc, &initData, snapTex.AddressOf()))
-            || !snapTex)
-        {
-            return false;
-        }
-        if (FAILED(gGpu.device->CreateShaderResourceView(snapTex.Get(), nullptr, snapSrv.AddressOf()))
+        initData.SysMemPitch = static_cast<UINT>(snapW * 4);
+        if (FAILED(gGenieGpu.device->CreateTexture2D(&texDesc, &initData, snapTexture.AddressOf()))
+            || !snapTexture
+            || FAILED(gGenieGpu.device->CreateShaderResourceView(
+                snapTexture.Get(), nullptr, snapSrv.AddressOf()))
             || !snapSrv)
         {
             return false;
@@ -1023,55 +1644,94 @@ struct GenieSession
         scDesc.SampleDesc.Count = 1;
         scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
         scDesc.BufferCount = 2;
-        scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+        scDesc.Scaling = DXGI_SCALING_STRETCH;
+        scDesc.SwapEffect = static_cast<DXGI_SWAP_EFFECT>(4); // DXGI_SWAP_EFFECT_FLIP_DISCARD
         scDesc.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
-        if (FAILED(gGpu.dxgiFactory->CreateSwapChainForComposition(
-                gGpu.device.Get(), &scDesc, nullptr, swapChain.AddressOf()))
+
+        if (FAILED(gGenieGpu.dxgiFactory->CreateSwapChainForComposition(
+                gGenieGpu.dxgiDevice.Get(), &scDesc, nullptr, swapChain.AddressOf()))
             || !swapChain)
         {
-            return false;
+            scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+            if (FAILED(gGenieGpu.dxgiFactory->CreateSwapChainForComposition(
+                    gGenieGpu.dxgiDevice.Get(), &scDesc, nullptr, swapChain.AddressOf()))
+                || !swapChain)
+            {
+                return false;
+            }
         }
 
-        ComPtr<ID3D11Texture2D> backBuf;
-        if (FAILED(swapChain->GetBuffer(0, IID_PPV_ARGS(backBuf.AddressOf()))) || !backBuf
-            || FAILED(gGpu.device->CreateRenderTargetView(backBuf.Get(), nullptr, rtv.AddressOf()))
-            || !rtv)
+        ComPtr<ID3D11Texture2D> backBuffer;
+        if (FAILED(swapChain->GetBuffer(0, IID_PPV_ARGS(backBuffer.AddressOf())))
+            || !backBuffer
+            || FAILED(gGenieGpu.device->CreateRenderTargetView(
+                backBuffer.Get(), nullptr, backBufferRtv.AddressOf()))
+            || !backBufferRtv)
         {
+            backBufferRtv.Reset();
+            swapChain.Reset();
             return false;
         }
 
-        if (FAILED(gGpu.dcompDevice->CreateTargetForHwnd(targetHwnd, TRUE, dcompTarget.AddressOf()))
+        if (FAILED(gGenieGpu.dcompDevice->CreateTargetForHwnd(hwnd, TRUE, dcompTarget.AddressOf()))
             || !dcompTarget
-            || FAILED(gGpu.dcompDevice->CreateVisual(dcompVisual.AddressOf()))
+            || FAILED(gGenieGpu.dcompDevice->CreateVisual(dcompVisual.AddressOf()))
             || !dcompVisual
             || FAILED(dcompVisual->SetContent(swapChain.Get()))
             || FAILED(dcompTarget->SetRoot(dcompVisual.Get())))
         {
+            dcompVisual.Reset();
+            dcompTarget.Reset();
+            backBufferRtv.Reset();
+            swapChain.Reset();
             return false;
         }
 
-        useGpu = true;
-        // Texture is uploaded to GPU; release the CPU copy immediately.
+        scratchVerts.resize(kGenieVertexCount);
+        // Free CPU pixel vector once immutable GPU texture is uploaded!
         snapPixels.clear();
         snapPixels.shrink_to_fit();
+        gpuActive = true;
         return true;
+    }
+
+    void DetachDComp()
+    {
+        cancelled.store(true, std::memory_order_release);
+        std::lock_guard<std::mutex> gpuLock(gGenieGpuMutex);
+        if (dcompTarget)
+        {
+            dcompTarget->SetRoot(nullptr);
+        }
+        dcompVisual.Reset();
+        dcompTarget.Reset();
+        if (gpuActive && gGenieGpu.dcompDevice)
+        {
+            gGenieGpu.dcompDevice->Commit();
+        }
     }
 
     void Cleanup()
     {
-        if (dcompTarget && gGpu.dcompDevice)
+        cancelled.store(true, std::memory_order_release);
         {
-            dcompTarget->SetRoot(nullptr);
-            gGpu.dcompDevice->Commit();
+            std::lock_guard<std::mutex> gpuLock(gGenieGpuMutex);
+            if (dcompTarget)
+            {
+                dcompTarget->SetRoot(nullptr);
+            }
+            dcompVisual.Reset();
+            dcompTarget.Reset();
+            if (gpuActive && gGenieGpu.dcompDevice)
+            {
+                gGenieGpu.dcompDevice->Commit();
+            }
+            backBufferRtv.Reset();
+            swapChain.Reset();
+            snapSrv.Reset();
+            snapTexture.Reset();
+            gpuActive = false;
         }
-        dcompVisual.Reset();
-        dcompTarget.Reset();
-        rtv.Reset();
-        swapChain.Reset();
-        snapSrv.Reset();
-        snapTex.Reset();
-        useGpu = false;
-        dcompCommitted = false;
 
         if (surfaceDc)
         {
@@ -1093,74 +1753,30 @@ struct GenieSession
         Cleanup();
     }
 
-    void RenderFrameGpu(float srcL, float srcT, float srcR, float srcB,
-                        float dstL, float dstT, float dstR, float dstB,
-                        float pinchPhase, float nearPhase, float farPhase, float alpha,
-                        float nearVel, float farVel)
+    void RenderFrameGpu(float progress)
     {
-        if (!useGpu || !gGpu.ready || !swapChain || !rtv || !snapSrv)
+        std::lock_guard<std::mutex> gpuLock(gGenieGpuMutex);
+        if (cancelled.load(std::memory_order_acquire)
+            || !swapChain || !backBufferRtv || !snapSrv
+            || scratchVerts.size() < kGenieVertexCount)
         {
             return;
         }
 
-        const bool verticalDock = (edge == DockEdge::Left || edge == DockEdge::Right);
-        const bool toPositive = verticalDock ? (edge == DockEdge::Right) : (edge == DockEdge::Bottom);
+        bool hasGeometry = false;
+        bool verticalDock = false;
+        BuildGenieStripVertices(overlayRect, sourceRect, targetRect, edge, reverse,
+                                durationSec, snapW, snapH, progress,
+                                scratchVerts.data(), hasGeometry, verticalDock);
+        SubmitGenieGpuFrame(gGenieGpu, backBufferRtv.Get(), snapSrv.Get(),
+                            overlayW, overlayH, scratchVerts.data(),
+                            hasGeometry, verticalDock);
 
-        GenieGpuConstants cb{};
-        cb.srcRect[0] = srcL; cb.srcRect[1] = srcT; cb.srcRect[2] = srcR; cb.srcRect[3] = srcB;
-        cb.dstRect[0] = dstL; cb.dstRect[1] = dstT; cb.dstRect[2] = dstR; cb.dstRect[3] = dstB;
-        cb.phases[0] = pinchPhase; cb.phases[1] = nearPhase; cb.phases[2] = farPhase; cb.phases[3] = alpha;
-        cb.velocities[0] = nearVel; cb.velocities[1] = farVel;
-        cb.velocities[2] = static_cast<float>(snapW);
-        cb.velocities[3] = static_cast<float>(snapH);
-        cb.layout[0] = verticalDock ? 1.0f : 0.0f;
-        cb.layout[1] = toPositive ? 1.0f : 0.0f;
-
-        D3D11_MAPPED_SUBRESOURCE mapped{};
-        if (FAILED(gGpu.context->Map(gGpu.cbuffer.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
+        DXGI_PRESENT_PARAMETERS params{};
+        swapChain->Present1(0, 0, &params);
+        if (!dcompCommitted && gGenieGpu.dcompDevice)
         {
-            return;
-        }
-        std::memcpy(mapped.pData, &cb, sizeof(cb));
-        gGpu.context->Unmap(gGpu.cbuffer.Get(), 0);
-
-        D3D11_VIEWPORT vp{};
-        vp.Width = static_cast<float>(overlayW);
-        vp.Height = static_cast<float>(overlayH);
-        vp.MaxDepth = 1.0f;
-
-        ID3D11RenderTargetView* rtvPtr = rtv.Get();
-        ID3D11Buffer* cbPtr = gGpu.cbuffer.Get();
-        ID3D11ShaderResourceView* srvPtr = snapSrv.Get();
-        ID3D11SamplerState* sampPtr = gGpu.sampler.Get();
-        const float blendFactor[4] = {0, 0, 0, 0};
-
-        gGpu.context->RSSetViewports(1, &vp);
-        gGpu.context->OMSetRenderTargets(1, &rtvPtr, nullptr);
-        gGpu.context->OMSetBlendState(gGpu.blendState.Get(), blendFactor, 0xFFFFFFFFu);
-        gGpu.context->IASetInputLayout(nullptr);
-        gGpu.context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        gGpu.context->VSSetShader(gGpu.vs.Get(), nullptr, 0);
-        gGpu.context->PSSetShader(gGpu.ps.Get(), nullptr, 0);
-        gGpu.context->PSSetConstantBuffers(0, 1, &cbPtr);
-        gGpu.context->PSSetShaderResources(0, 1, &srvPtr);
-        gGpu.context->PSSetSamplers(0, 1, &sampPtr);
-        gGpu.context->Draw(3, 0);
-
-        ID3D11RenderTargetView* nullRtv = nullptr;
-        ID3D11ShaderResourceView* nullSrv = nullptr;
-        gGpu.context->OMSetRenderTargets(1, &nullRtv, nullptr);
-        gGpu.context->PSSetShaderResources(0, 1, &nullSrv);
-
-        const HRESULT hr = swapChain->Present(0, 0);
-        if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET)
-        {
-            gGpu.Reset();
-            return;
-        }
-        if (!dcompCommitted && gGpu.dcompDevice)
-        {
-            gGpu.dcompDevice->Commit();
+            gGenieGpu.dcompDevice->Commit();
             dcompCommitted = true;
         }
     }
@@ -1168,12 +1784,19 @@ struct GenieSession
     // `progress` is in [0, 1]: 0 = full window at sourceRect, 1 = fully sucked into targetRect.
     void RenderFrame(float progress)
     {
-        if (!hwnd)
+        if (gpuActive)
+        {
+            RenderFrameGpu(progress);
+            return;
+        }
+        if (!hwnd || !surfaceBits || !surfaceDc || snapPixels.empty())
         {
             return;
         }
 
         progress = std::clamp(progress, 0.0f, 1.0f);
+        std::memset(surfaceBits, 0,
+                    static_cast<size_t>(overlayW) * static_cast<size_t>(overlayH) * 4);
 
         const float srcL = static_cast<float>(sourceRect.left - overlayRect.left);
         const float srcT = static_cast<float>(sourceRect.top - overlayRect.top);
@@ -1207,40 +1830,6 @@ struct GenieSession
             ? (SmoothStep(playT / 0.16f) * (1.0f - SmoothStep((playT - 0.72f) / 0.28f)))
             : (1.0f - SmoothStep((eased - 0.76f) / 0.24f));
 
-        if (useGpu)
-        {
-            RenderFrameGpu(srcL, srcT, srcR, srcB, dstL, dstT, dstR, dstB,
-                           pinchPhase, nearPhase, farPhase, alpha, nearVel, farVel);
-            return;
-        }
-
-        if (!surfaceBits || !surfaceDc || snapPixels.empty())
-        {
-            return;
-        }
-
-        // Only clear the rows dirtied by the previous frame.
-        if (lastDirtyYMin <= lastDirtyYMax)
-        {
-            const int clearY0 = (std::max)(0, lastDirtyYMin);
-            const int clearY1 = (std::min)(overlayH - 1, lastDirtyYMax);
-            if (clearY0 <= clearY1)
-            {
-                std::memset(
-                    surfaceBits + static_cast<size_t>(clearY0) * overlayW,
-                    0,
-                    static_cast<size_t>(clearY1 - clearY0 + 1) * static_cast<size_t>(overlayW) * 4);
-            }
-        }
-        else
-        {
-            std::memset(surfaceBits, 0,
-                        static_cast<size_t>(overlayW) * static_cast<size_t>(overlayH) * 4);
-        }
-        lastDirtyYMin = overlayH;
-        lastDirtyYMax = -1;
-
-        const bool largeOverlay = (static_cast<int64_t>(overlayW) * overlayH) > 2'000'000;
         const uint32_t* src = snapPixels.data();
         const bool verticalDock = (edge == DockEdge::Left || edge == DockEdge::Right);
 
@@ -1261,8 +1850,6 @@ struct GenieSession
             {
                 const int yStart = (std::max)(0, static_cast<int>(std::floor(topY)));
                 const int yEnd = (std::min)(overlayH - 1, static_cast<int>(std::ceil(botY)));
-                lastDirtyYMin = yStart;
-                lastDirtyYMax = yEnd;
                 const float totalTravel = (std::max)(1.0f, std::fabs(targetY - startFarY));
 
                 for (int y = yStart; y <= yEnd; ++y)
@@ -1329,7 +1916,7 @@ struct GenieSession
 
                         const float fx = (static_cast<float>(x) + 0.5f - xL) * invRowW;
                         float b = 0.0f, g = 0.0f, r = 0.0f;
-                        if (!largeOverlay && blurRadius > 3.5f)
+                        if (blurRadius > 3.5f)
                         {
                             // 5-tap Gaussian directional motion blur at high speed.
                             const float s1 = blurRadius * 0.5f;
@@ -1344,7 +1931,7 @@ struct GenieSession
                             g = 0.10f * g0 + 0.22f * g1 + 0.36f * g2 + 0.22f * g3 + 0.10f * g4;
                             r = 0.10f * r0 + 0.22f * r1 + 0.36f * r2 + 0.22f * r3 + 0.10f * r4;
                         }
-                        else if (!largeOverlay && blurRadius > 0.6f)
+                        else if (blurRadius > 0.6f)
                         {
                             // 3-tap soft blur at moderate speed.
                             float b0, g0, r0, b1, g1, r1, b2, g2, r2;
@@ -1422,8 +2009,6 @@ struct GenieSession
 
                     const int yStart = (std::max)(0, static_cast<int>(std::floor(yT)));
                     const int yEnd = (std::min)(overlayH - 1, static_cast<int>(std::ceil(yB)));
-                    lastDirtyYMin = (std::min)(lastDirtyYMin, yStart);
-                    lastDirtyYMax = (std::max)(lastDirtyYMax, yEnd);
                     const float uCenter = uRaw * static_cast<float>(snapW - 1);
                     const float invColH = static_cast<float>(snapH - 1) / colH;
 
@@ -1445,7 +2030,7 @@ struct GenieSession
 
                         const float fy = (static_cast<float>(y) + 0.5f - yT) * invColH;
                         float b = 0.0f, g = 0.0f, r = 0.0f;
-                        if (!largeOverlay && blurRadius > 3.5f)
+                        if (blurRadius > 3.5f)
                         {
                             const float s1 = blurRadius * 0.5f;
                             const float s2 = blurRadius;
@@ -1459,7 +2044,7 @@ struct GenieSession
                             g = 0.10f * g0 + 0.22f * g1 + 0.36f * g2 + 0.22f * g3 + 0.10f * g4;
                             r = 0.10f * r0 + 0.22f * r1 + 0.36f * r2 + 0.22f * r3 + 0.10f * r4;
                         }
-                        else if (!largeOverlay && blurRadius > 0.6f)
+                        else if (blurRadius > 0.6f)
                         {
                             float b0, g0, r0, b1, g1, r1, b2, g2, r2;
                             SampleBilinear(src, snapW, snapH, uCenter - blurRadius, fy, b0, g0, r0);
@@ -1490,52 +2075,255 @@ struct GenieSession
     }
 };
 
+// On-demand VSync render driver: spawns a lightweight thread ONLY while at
+// least one Genie animation is active (0.6-0.9s), syncs to DWM VBlank via
+// DwmFlush() for full native refresh rate (60/120/144/240Hz) with zero idle
+// overhead and zero global timeBeginPeriod(1) power impact, then exits as soon
+// as the last animation finishes.
+struct GenieVSyncDriver
+{
+    std::mutex mutex;
+    std::vector<std::shared_ptr<GenieSession>> sessions;
+    HANDLE thread = nullptr;
+    bool running = false;
+};
+
+GenieVSyncDriver gGenieDriver;
+
+DWORD WINAPI GenieVSyncThreadProc(LPVOID)
+{
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+
+    HANDLE fallbackTimer = nullptr;
+    int fastFlushStreak = 0;
+
+    while (true)
+    {
+        std::vector<std::shared_ptr<GenieSession>> active;
+        int64_t minPeriodNs = 16666667;
+        {
+            std::lock_guard<std::mutex> lock(gGenieDriver.mutex);
+            gGenieDriver.sessions.erase(
+                std::remove_if(gGenieDriver.sessions.begin(), gGenieDriver.sessions.end(),
+                               [](const std::shared_ptr<GenieSession>& s)
+                               {
+                                   return !s || s->cancelled.load(std::memory_order_acquire)
+                                       || s->finishPosted.load(std::memory_order_acquire);
+                               }),
+                gGenieDriver.sessions.end());
+            if (gGenieDriver.sessions.empty())
+            {
+                gGenieDriver.running = false;
+                break;
+            }
+            active = gGenieDriver.sessions;
+            for (const auto& s : active)
+            {
+                if (s->framePeriodNs > 0 && s->framePeriodNs < minPeriodNs)
+                {
+                    minPeriodNs = s->framePeriodNs;
+                }
+            }
+        }
+
+        const auto waitStart = std::chrono::steady_clock::now();
+        const HRESULT flushHr = DwmFlush();
+        const auto afterFlush = std::chrono::steady_clock::now();
+        const double waitedMs =
+            std::chrono::duration<double, std::milli>(afterFlush - waitStart).count();
+
+        if (SUCCEEDED(flushHr) && waitedMs >= 0.8)
+        {
+            fastFlushStreak = 0;
+        }
+        else
+        {
+            ++fastFlushStreak;
+            if (FAILED(flushHr) || fastFlushStreak >= 2)
+            {
+                if (!fallbackTimer)
+                {
+                    constexpr ULONG kHighResFlag = 0x00000002u;
+                    fallbackTimer = CreateWaitableTimerExW(
+                        nullptr, nullptr, kHighResFlag, TIMER_ALL_ACCESS);
+                    if (!fallbackTimer)
+                    {
+                        fallbackTimer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+                    }
+                }
+                if (fallbackTimer)
+                {
+                    LARGE_INTEGER due{};
+                    due.QuadPart = -((std::max)(int64_t{2000000}, minPeriodNs) / 100);
+                    if (SetWaitableTimer(fallbackTimer, &due, 0, nullptr, nullptr, FALSE))
+                    {
+                        WaitForSingleObject(fallbackTimer, 32);
+                    }
+                }
+                else
+                {
+                    Sleep(static_cast<DWORD>((std::max)(int64_t{4}, minPeriodNs / 1000000)));
+                }
+            }
+        }
+
+        const auto now = std::chrono::steady_clock::now();
+        for (const auto& session : active)
+        {
+            if (!session || session->cancelled.load(std::memory_order_acquire))
+            {
+                continue;
+            }
+            const double elapsed =
+                std::chrono::duration<double>(now - session->startedAt).count();
+            const float t = static_cast<float>(elapsed / session->durationSec);
+            if (session->reverse && t >= 0.42f
+                && !session->revealPosted.exchange(true, std::memory_order_acq_rel))
+            {
+                PostMessageW(session->hwnd, kGenieMsgReveal, 0, 0);
+            }
+            if (t >= 1.0f)
+            {
+                if (session->reverse
+                    && !session->revealPosted.exchange(true, std::memory_order_acq_rel))
+                {
+                    PostMessageW(session->hwnd, kGenieMsgReveal, 0, 0);
+                }
+                if (!session->finishPosted.exchange(true, std::memory_order_acq_rel))
+                {
+                    PostMessageW(session->hwnd, kGenieMsgFinish, 0, 0);
+                }
+                continue;
+            }
+
+            if (session->gpuActive)
+            {
+                const float progress = session->reverse ? (1.0f - t) : t;
+                session->RenderFrameGpu(progress);
+            }
+            else if (!session->cpuTickPending.exchange(true, std::memory_order_acq_rel))
+            {
+                PostMessageW(session->hwnd, kGenieMsgCpuTick, 0, 0);
+            }
+        }
+    }
+
+    if (fallbackTimer)
+    {
+        CloseHandle(fallbackTimer);
+    }
+    return 0;
+}
+
+bool RegisterGenieSession(const std::shared_ptr<GenieSession>& session)
+{
+    std::lock_guard<std::mutex> lock(gGenieDriver.mutex);
+    gGenieDriver.sessions.push_back(session);
+    if (!gGenieDriver.running)
+    {
+        if (gGenieDriver.thread)
+        {
+            CloseHandle(gGenieDriver.thread);
+            gGenieDriver.thread = nullptr;
+        }
+        gGenieDriver.running = true;
+        HANDLE th = CreateThread(
+            nullptr, 0, GenieVSyncThreadProc, nullptr, 0, nullptr);
+        if (th)
+        {
+            gGenieDriver.thread = th;
+        }
+        else
+        {
+            gGenieDriver.running = false;
+            gGenieDriver.sessions.pop_back();
+            return false;
+        }
+    }
+    return true;
+}
+
+void StopGenieDriverForShutdown()
+{
+    HANDLE threadToJoin = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(gGenieDriver.mutex);
+        for (const auto& s : gGenieDriver.sessions)
+        {
+            if (s)
+            {
+                s->cancelled.store(true, std::memory_order_release);
+            }
+        }
+        gGenieDriver.sessions.clear();
+        threadToJoin = gGenieDriver.thread;
+        gGenieDriver.thread = nullptr;
+        gGenieDriver.running = false;
+    }
+    if (threadToJoin)
+    {
+        WaitForSingleObject(threadToJoin, 500);
+        CloseHandle(threadToJoin);
+    }
+}
+
+using GenieSessionHolder = std::shared_ptr<GenieSession>;
+
 LRESULT CALLBACK GenieWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
-    auto* session = reinterpret_cast<GenieSession*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    auto* holder = reinterpret_cast<GenieSessionHolder*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    GenieSession* session = (holder && *holder) ? holder->get() : nullptr;
+
     if (msg == WM_NCCREATE)
     {
         auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
         return TRUE;
     }
-    if (msg == WM_NCHITTEST)
+    if (msg == kGenieMsgReveal && session)
     {
-        return HTTRANSPARENT;
-    }
-    if (msg == WM_ERASEBKGND)
-    {
-        return 1;
-    }
-    if (msg == WM_TIMER && wParam == kGenieTimerId && session)
-    {
-        const auto now = std::chrono::steady_clock::now();
-        const double elapsed = std::chrono::duration<double>(now - session->startedAt).count();
-        const float t = static_cast<float>(elapsed / session->durationSec);
-        if (session->reverse && !session->revealed && t >= 0.42f && session->onRevealWindow)
+        if (session->reverse && !session->revealed && session->onRevealWindow)
         {
             session->revealed = true;
             session->onRevealWindow();
         }
-        if (t >= 1.0f)
-        {
-            if (session->reverse && !session->revealed && session->onRevealWindow)
-            {
-                session->revealed = true;
-                session->onRevealWindow();
-            }
-            KillTimer(hwnd, kGenieTimerId);
-            DestroyWindow(hwnd);
-            return 0;
-        }
-        const float progress = session->reverse ? (1.0f - t) : t;
-        session->RenderFrame(progress);
         return 0;
     }
-    if (msg == WM_NCDESTROY && session)
+    if (msg == kGenieMsgFinish && session)
     {
+        if (session->reverse && !session->revealed && session->onRevealWindow)
+        {
+            session->revealed = true;
+            session->onRevealWindow();
+        }
+        DestroyWindow(hwnd);
+        return 0;
+    }
+    if (msg == kGenieMsgCpuTick && session)
+    {
+        session->cpuTickPending.store(false, std::memory_order_release);
+        if (!session->cancelled.load(std::memory_order_acquire))
+        {
+            const auto now = std::chrono::steady_clock::now();
+            const double elapsed =
+                std::chrono::duration<double>(now - session->startedAt).count();
+            const float t = static_cast<float>(elapsed / session->durationSec);
+            if (t < 1.0f)
+            {
+                const float progress = session->reverse ? (1.0f - t) : t;
+                session->RenderFrame(progress);
+            }
+        }
+        return 0;
+    }
+    if (msg == WM_NCDESTROY && holder)
+    {
+        if (session)
+        {
+            session->DetachDComp();
+        }
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-        delete session;
+        delete holder;
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
@@ -1575,7 +2363,7 @@ bool StartGenieSession(HINSTANCE instance,
 
     EnsureGenieClass(instance);
 
-    auto session = std::make_unique<GenieSession>();
+    auto session = std::make_shared<GenieSession>();
     session->sourceRect = srcRect;
     session->targetRect = iconScreenRect;
     session->edge = dockEdge;
@@ -1600,50 +2388,52 @@ bool StartGenieSession(HINSTANCE instance,
     session->overlayW = ovW;
     session->overlayH = ovH;
 
-    // Prefer GPU (D3D11 + DirectComposition) for silky 4K performance.
-    const bool tryGpu = (ovW <= 8192 && ovH <= 8192 && gGpu.EnsureInitialized());
-    HWND hwnd = nullptr;
-    GenieSession* rawSession = nullptr;
-
-    if (tryGpu)
+    bool tryGpu = false;
     {
-        rawSession = session.release();
-        hwnd = CreateWindowExW(
-            WS_EX_NOREDIRECTIONBITMAP | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW
-                | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
-            kGenieClass,
-            L"",
-            WS_POPUP,
-            rawSession->overlayRect.left,
-            rawSession->overlayRect.top,
-            ovW,
-            ovH,
-            nullptr,
-            nullptr,
-            instance,
-            rawSession);
-        if (hwnd)
-        {
-            if (!rawSession->InitGpu(hwnd))
-            {
-                // GPU swapchain/DComp init failed; recover session and fall back to CPU.
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                DestroyWindow(hwnd);
-                hwnd = nullptr;
-                session.reset(rawSession);
-                rawSession = nullptr;
-                session->Cleanup();
-            }
-        }
-        else
-        {
-            session.reset(rawSession);
-            rawSession = nullptr;
-        }
+        std::lock_guard<std::mutex> gpuLock(gGenieGpuMutex);
+        tryGpu = gGenieGpu.EnsureInitialized(true);
     }
+    const DWORD exStyle = tryGpu
+        ? (WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TRANSPARENT
+           | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST)
+        : (WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW
+           | WS_EX_NOACTIVATE | WS_EX_TOPMOST);
 
+    auto* holder = new GenieSessionHolder(session);
+    HWND hwnd = CreateWindowExW(
+        exStyle,
+        kGenieClass,
+        L"",
+        WS_POPUP,
+        session->overlayRect.left,
+        session->overlayRect.top,
+        ovW,
+        ovH,
+        nullptr,
+        nullptr,
+        instance,
+        holder);
     if (!hwnd)
     {
+        delete holder;
+        return false;
+    }
+
+    session->hwnd = hwnd;
+    if (!tryGpu || !session->InitGpu())
+    {
+        if (tryGpu)
+        {
+            // Downgrade HWND style cleanly to classic layered window fallback.
+            LONG_PTR curEx = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            curEx &= ~WS_EX_NOREDIRECTIONBITMAP;
+            curEx |= WS_EX_LAYERED;
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, curEx);
+            SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER
+                             | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        }
+
         BITMAPINFO ovInfo{};
         ovInfo.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
         ovInfo.bmiHeader.biWidth = ovW;
@@ -1653,100 +2443,46 @@ bool StartGenieSession(HINSTANCE instance,
         ovInfo.bmiHeader.biCompression = BI_RGB;
         void* ovBits = nullptr;
         session->surfaceDc = CreateCompatibleDC(nullptr);
-        session->surfaceBitmap = CreateDIBSection(nullptr, &ovInfo, DIB_RGB_COLORS, &ovBits, nullptr, 0);
+        session->surfaceBitmap = CreateDIBSection(
+            nullptr, &ovInfo, DIB_RGB_COLORS, &ovBits, nullptr, 0);
         if (!session->surfaceDc || !session->surfaceBitmap || !ovBits)
         {
+            DestroyWindow(hwnd);
             return false;
         }
         session->surfaceOld = SelectObject(session->surfaceDc, session->surfaceBitmap);
         session->surfaceBits = static_cast<uint32_t*>(ovBits);
-
-        rawSession = session.release();
-        hwnd = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW
-                | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
-            kGenieClass,
-            L"",
-            WS_POPUP,
-            rawSession->overlayRect.left,
-            rawSession->overlayRect.top,
-            ovW,
-            ovH,
-            nullptr,
-            nullptr,
-            instance,
-            rawSession);
-        if (!hwnd)
-        {
-            delete rawSession;
-            return false;
-        }
     }
 
-    rawSession->hwnd = hwnd;
-    rawSession->startedAt = std::chrono::steady_clock::now();
+    HMONITOR mon = MonitorFromRect(&session->overlayRect, MONITOR_DEFAULTTONEAREST);
+    MONITORINFOEXW mi{};
+    mi.cbSize = sizeof(mi);
+    DEVMODEW dm{};
+    dm.dmSize = sizeof(dm);
+    if (mon && GetMonitorInfoW(mon, &mi)
+        && EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm)
+        && dm.dmDisplayFrequency >= 30 && dm.dmDisplayFrequency <= 500)
+    {
+        session->framePeriodNs = 1000000000LL / static_cast<int64_t>(dm.dmDisplayFrequency);
+    }
+
     // Push the first rendered frame BEFORE showing the overlay so the very first
     // composited frame is already filled (zero empty-window flash).
-    rawSession->RenderFrame(reverse ? 0.96f : (minimizeAfterShow ? 0.0f : 0.04f));
+    session->RenderFrame(reverse ? 0.96f : (minimizeAfterShow ? 0.0f : 0.04f));
     ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     if (minimizeAfterShow && IsWindow(minimizeAfterShow))
     {
-        // Now that the opaque Genie overlay covers the window on screen,
-        // minimize the real window underneath so the desktop never flashes.
         ShowWindowAsync(minimizeAfterShow, SW_MINIMIZE);
     }
-    SetTimer(hwnd, kGenieTimerId, 8, nullptr);
+    // Anchor the animation clock right after the first frame is on screen so
+    // window-creation / ShowWindow latency never causes an initial jump.
+    session->startedAt = std::chrono::steady_clock::now();
+    if (!RegisterGenieSession(session))
+    {
+        DestroyWindow(hwnd);
+        return false;
+    }
     return true;
-}
-
-std::atomic<bool> gCaptureWorkerBusy{false};
-
-struct BgCaptureRequest
-{
-    HWND hwnd = nullptr;
-    RECT rect{};
-};
-
-DWORD WINAPI BgCaptureWorker(LPVOID param)
-{
-    std::unique_ptr<BgCaptureRequest> req(static_cast<BgCaptureRequest*>(param));
-    struct BusyReset { ~BusyReset() { gCaptureWorkerBusy.store(false, std::memory_order_release); } } reset;
-
-    if (!req || !req->hwnd || !IsWindow(req->hwnd) || IsIconic(req->hwnd))
-    {
-        return 0;
-    }
-
-    int w = 0;
-    int h = 0;
-    std::vector<uint32_t> pixels;
-    if (!CaptureBitmapToPixels(req->hwnd, req->rect, w, h, pixels))
-    {
-        return 0;
-    }
-
-    const ULONGLONG now = GetTickCount64();
-    std::lock_guard<std::mutex> lock(gCacheMutex);
-    gCache.erase(
-        std::remove_if(gCache.begin(), gCache.end(),
-                       [target = req->hwnd](const CachedSnapshot& s)
-                       {
-                           return s.hwnd == target || !IsWindow(s.hwnd);
-                       }),
-        gCache.end());
-    while (gCache.size() >= kMaxCachedSnapshots)
-    {
-        gCache.pop_front();
-    }
-    CachedSnapshot snap;
-    snap.hwnd = req->hwnd;
-    snap.rect = req->rect;
-    snap.width = w;
-    snap.height = h;
-    snap.pixels = std::move(pixels);
-    snap.capturedAt = now;
-    gCache.push_back(std::move(snap));
-    return 0;
 }
 
 } // namespace
@@ -1760,7 +2496,7 @@ void GenieEffect::CaptureWindow(HWND hwnd)
     }
 
     // Refresh cached UIA minimize-button rect for custom-titlebar apps
-    // (runs safely on a background worker, outside WH_MOUSE_LL).
+    // (runs safely on the normal UI thread, outside WH_MOUSE_LL).
     RefreshCachedUiaMinButton(hwnd, rect);
 
     const ULONGLONG now = GetTickCount64();
@@ -1768,7 +2504,7 @@ void GenieEffect::CaptureWindow(HWND hwnd)
         std::lock_guard<std::mutex> lock(gCacheMutex);
         for (const auto& entry : gCache)
         {
-            if (entry.hwnd == hwnd && (now - entry.capturedAt) < kBgCaptureFreshMs
+            if (entry.hwnd == hwnd && (now - entry.capturedAt) < 1200
                 && EqualRect(&entry.rect, &rect))
             {
                 return;
@@ -1776,26 +2512,76 @@ void GenieEffect::CaptureWindow(HWND hwnd)
         }
     }
 
-    // Run periodic 4K window snapshot on a background worker so the Dock UI
-    // thread never stalls during PollProcesses().
-    bool expected = false;
-    if (!gCaptureWorkerBusy.compare_exchange_strong(expected, true, std::memory_order_acq_rel))
+    int w = 0;
+    int h = 0;
+    std::vector<uint32_t> pixels;
+    if (!CaptureBitmapToPixels(hwnd, rect, w, h, pixels))
     {
         return;
     }
 
-    auto* req = new (std::nothrow) BgCaptureRequest{hwnd, rect};
-    if (!req || !QueueUserWorkItem(BgCaptureWorker, req, WT_EXECUTEDEFAULT))
+    std::lock_guard<std::mutex> lock(gCacheMutex);
+    gCache.erase(
+        std::remove_if(gCache.begin(), gCache.end(),
+                       [hwnd](const CachedSnapshot& s)
+                       {
+                           return s.hwnd == hwnd || !IsWindow(s.hwnd);
+                       }),
+        gCache.end());
+    while (gCache.size() >= kMaxCachedSnapshots)
     {
-        delete req;
-        gCaptureWorkerBusy.store(false, std::memory_order_release);
+        gCache.pop_front();
+    }
+    CachedSnapshot snap;
+    snap.hwnd = hwnd;
+    snap.rect = rect;
+    snap.width = w;
+    snap.height = h;
+    snap.pixels = std::move(pixels);
+    snap.capturedAt = now;
+    gCache.push_back(std::move(snap));
+}
+
+void GenieEffect::NotifyForegroundWindow(HWND hwnd)
+{
+    RECT rect{};
+    if (!QueryVisibleWindowRect(hwnd, rect))
+    {
+        return;
+    }
+    RefreshCachedUiaMinButton(hwnd, rect);
+}
+
+void GenieEffect::EvictWindow(HWND hwnd)
+{
+    if (!hwnd)
+    {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(gCacheMutex);
+        gCache.erase(
+            std::remove_if(gCache.begin(), gCache.end(),
+                           [hwnd](const CachedSnapshot& s)
+                           {
+                               return s.hwnd == hwnd || !IsWindow(s.hwnd);
+                           }),
+            gCache.end());
     }
 }
 
 void GenieEffect::ClearCache()
 {
-    std::lock_guard<std::mutex> lock(gCacheMutex);
-    gCache.clear();
+    StopGenieDriverForShutdown();
+    {
+        std::lock_guard<std::mutex> lock(gCacheMutex);
+        gCache.clear();
+        gCache.shrink_to_fit();
+    }
+    {
+        std::lock_guard<std::mutex> lock(gMinBtnMutex);
+        gMinBtnCache.clear();
+    }
 }
 
 void GenieEffect::SetSystemMinimizeAnimation(bool enabled)
@@ -1833,36 +2619,71 @@ void GenieEffect::SetMinimizeInterceptHook(bool enabled,
                                            HWND notifyWindow,
                                            UINT notifyMessage)
 {
+    {
+        std::lock_guard<std::mutex> lock(gHooks.mutex);
+        gHooks.wantMouseHook = enabled && notifyWindow && notifyMessage != 0;
+        gHooks.mouseNotifyHwnd = enabled ? notifyWindow : nullptr;
+        gHooks.mouseNotifyMsg = enabled ? notifyMessage : 0;
+    }
     if (!enabled)
     {
-        if (gMouseHook)
+        std::lock_guard<std::mutex> lock(gMinBtnMutex);
+        gMinBtnCache.clear();
+    }
+    SyncDedicatedHookThread();
+}
+
+void GenieEffect::SetSearchHotkey(HWND notifyWindow,
+                                  UINT notifyMessage,
+                                  const std::wstring& hotkeyStr)
+{
+    HWND prevOsOwner = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(gHooks.mutex);
+        if (gHooks.hotkeyRegisteredWithOs && gHooks.hotkeyOsOwner)
         {
-            UnhookWindowsHookEx(gMouseHook);
-            gMouseHook = nullptr;
+            prevOsOwner = gHooks.hotkeyOsOwner;
+            gHooks.hotkeyRegisteredWithOs = false;
+            gHooks.hotkeyOsOwner = nullptr;
         }
-        gHookNotifyWindow = nullptr;
-        gHookNotifyMsg = 0;
-        gArmedMinHwnd = nullptr;
-        {
-            std::lock_guard<std::mutex> lock(gMinBtnMutex);
-            gCachedMinBtn = {};
-        }
-        return;
+    }
+    if (prevOsOwner && IsWindow(prevOsOwner))
+    {
+        UnregisterHotKey(prevOsOwner, kSearchHotkeyRegisteredId);
     }
 
-    gHookNotifyWindow = notifyWindow;
-    gHookNotifyMsg = notifyMessage;
-    if (!gMouseHook)
+    const ParsedSearchHotkey hk = ParseSearchHotkeyString(hotkeyStr);
+    bool registeredWithOs = false;
+    if (hk.valid && notifyWindow && IsWindow(notifyWindow))
     {
-        gMouseHook = SetWindowsHookExW(
-            WH_MOUSE_LL, GenieMouseHookProc, GetModuleHandleW(nullptr), 0);
+        UINT mods = MOD_NOREPEAT;
+        if (hk.needWin) mods |= MOD_WIN;
+        if (hk.needCtrl) mods |= MOD_CONTROL;
+        if (hk.needAlt) mods |= MOD_ALT;
+        if (hk.needShift) mods |= MOD_SHIFT;
+        if (RegisterHotKey(notifyWindow, kSearchHotkeyRegisteredId, mods, hk.vk))
+        {
+            registeredWithOs = true;
+        }
     }
+
+    {
+        std::lock_guard<std::mutex> lock(gHooks.mutex);
+        gHooks.hotkeyRegisteredWithOs = registeredWithOs;
+        gHooks.hotkeyOsOwner = registeredWithOs ? notifyWindow : nullptr;
+        gHooks.wantKeyHook = hk.valid && notifyWindow && !registeredWithOs;
+        gHooks.keyNotifyHwnd = gHooks.wantKeyHook ? notifyWindow : nullptr;
+        gHooks.keyNotifyMsg = gHooks.wantKeyHook ? notifyMessage : 0;
+        gHooks.hotkey = gHooks.wantKeyHook ? hk : ParsedSearchHotkey{};
+    }
+    SyncDedicatedHookThread();
 }
 
 bool GenieEffect::WasRecentlyIntercepted(HWND hwnd)
 {
-    return hwnd && hwnd == gLastInterceptedHwnd
-        && (GetTickCount64() - gLastInterceptedAt) < 700;
+    return hwnd
+        && hwnd == gLastInterceptedHwndAtom.load(std::memory_order_relaxed)
+        && (GetTickCount64() - gLastInterceptedAtAtom.load(std::memory_order_relaxed)) < 700;
 }
 
 void GenieEffect::PlayMinimize(HINSTANCE instance,
@@ -1881,38 +2702,52 @@ void GenieEffect::PlayMinimize(HINSTANCE instance,
     int snapH = 0;
     std::vector<uint32_t> pixels;
 
+    auto cacheSnapshotForRestore = [&]()
+    {
+        if (pixels.empty())
+        {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(gCacheMutex);
+        gCache.erase(
+            std::remove_if(gCache.begin(), gCache.end(),
+                           [targetWindow](const CachedSnapshot& s)
+                           {
+                               return s.hwnd == targetWindow || !IsWindow(s.hwnd);
+                           }),
+            gCache.end());
+        while (gCache.size() >= kMaxCachedSnapshots)
+        {
+            gCache.pop_front();
+        }
+        CachedSnapshot snap;
+        snap.hwnd = targetWindow;
+        snap.rect = srcRect;
+        snap.width = snapW;
+        snap.height = snapH;
+        snap.pixels = pixels;
+        snap.capturedAt = GetTickCount64();
+        gCache.push_back(std::move(snap));
+    };
+
     // When we intercepted the click before Windows minimized the window,
     // the window is still 100% visible on screen — capture an exact live frame
     // right now so there is zero staleness and zero flash!
     if (minimizeAfterOverlay && QueryVisibleWindowRect(targetWindow, srcRect))
     {
         CaptureBitmapToPixels(targetWindow, srcRect, snapW, snapH, pixels);
-        if (!pixels.empty())
-        {
-            std::lock_guard<std::mutex> lock(gCacheMutex);
-            gCache.erase(
-                std::remove_if(gCache.begin(), gCache.end(),
-                               [targetWindow](const CachedSnapshot& s)
-                               {
-                                   return s.hwnd == targetWindow || !IsWindow(s.hwnd);
-                               }),
-                gCache.end());
-            while (gCache.size() >= kMaxCachedSnapshots)
-            {
-                gCache.pop_front();
-            }
-            CachedSnapshot snap;
-            snap.hwnd = targetWindow;
-            snap.rect = srcRect;
-            snap.width = snapW;
-            snap.height = snapH;
-            snap.pixels = pixels;
-            snap.capturedAt = GetTickCount64();
-            gCache.push_back(std::move(snap));
-        }
+        cacheSnapshotForRestore();
     }
 
-    // Otherwise (or if live capture failed), prefer the pre-captured cache.
+    // Fallback to live PrintWindow capture when minimized via shortcut/taskbar
+    // (never BitBlt from screenDc here because Windows may be hiding it).
+    if (pixels.empty() && QueryVisibleWindowRect(targetWindow, srcRect))
+    {
+        CaptureBitmapToPixels(targetWindow, srcRect, snapW, snapH, pixels, false);
+        cacheSnapshotForRestore();
+    }
+
+    // Last-resort lookup if already cached.
     if (pixels.empty())
     {
         std::lock_guard<std::mutex> lock(gCacheMutex);
@@ -1927,13 +2762,6 @@ void GenieEffect::PlayMinimize(HINSTANCE instance,
                 break;
             }
         }
-    }
-
-    // Fallback to live PrintWindow capture (never BitBlt from screenDc here
-    // because Windows may have already hidden the minimizing window).
-    if (pixels.empty() && QueryVisibleWindowRect(targetWindow, srcRect))
-    {
-        CaptureBitmapToPixels(targetWindow, srcRect, snapW, snapH, pixels, false);
     }
 
     if (!StartGenieSession(instance, srcRect, iconScreenRect, dockEdge,
@@ -1965,14 +2793,15 @@ bool GenieEffect::PlayRestore(HINSTANCE instance,
     std::vector<uint32_t> pixels;
     {
         std::lock_guard<std::mutex> lock(gCacheMutex);
-        for (auto it = gCache.rbegin(); it != gCache.rend(); ++it)
+        for (auto it = gCache.begin(); it != gCache.end(); ++it)
         {
             if (it->hwnd == targetWindow && !it->pixels.empty())
             {
                 srcRect = it->rect;
                 snapW = it->width;
                 snapH = it->height;
-                pixels = it->pixels;
+                pixels = std::move(it->pixels);
+                gCache.erase(it);
                 break;
             }
         }
@@ -1986,6 +2815,234 @@ bool GenieEffect::PlayRestore(HINSTANCE instance,
     return StartGenieSession(instance, srcRect, iconScreenRect, dockEdge,
                              snapW, snapH, std::move(pixels), true,
                              std::move(onRevealWindow));
+}
+
+GenieEffect::BenchmarkStats GenieEffect::RunBenchmark(int overlayWidth,
+                                                      int overlayHeight,
+                                                      int frames)
+{
+    BenchmarkStats stats{};
+    if (overlayWidth <= 0 || overlayHeight <= 0 || frames <= 0)
+    {
+        return stats;
+    }
+
+    if (!gGenieGpu.EnsureInitialized(false))
+    {
+        return stats;
+    }
+
+    const int snapW = 1440;
+    const int snapH = 900;
+    std::vector<uint32_t> synthetic(static_cast<size_t>(snapW) * snapH);
+    for (int y = 0; y < snapH; ++y)
+    {
+        for (int x = 0; x < snapW; ++x)
+        {
+            const uint32_t r = static_cast<uint32_t>((x * 255) / snapW);
+            const uint32_t g = static_cast<uint32_t>((y * 255) / snapH);
+            const uint32_t b = 180u;
+            synthetic[static_cast<size_t>(y) * snapW + x] =
+                0xFF000000u | (r << 16) | (g << 8) | b;
+        }
+    }
+
+    D3D11_TEXTURE2D_DESC snapDesc{};
+    snapDesc.Width = static_cast<UINT>(snapW);
+    snapDesc.Height = static_cast<UINT>(snapH);
+    snapDesc.MipLevels = 1;
+    snapDesc.ArraySize = 1;
+    snapDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    snapDesc.SampleDesc.Count = 1;
+    snapDesc.Usage = D3D11_USAGE_IMMUTABLE;
+    snapDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA snapData{};
+    snapData.pSysMem = synthetic.data();
+    snapData.SysMemPitch = static_cast<UINT>(snapW * 4);
+
+    ComPtr<ID3D11Texture2D> snapTex;
+    ComPtr<ID3D11ShaderResourceView> snapSrv;
+    if (FAILED(gGenieGpu.device->CreateTexture2D(&snapDesc, &snapData, snapTex.AddressOf()))
+        || FAILED(gGenieGpu.device->CreateShaderResourceView(snapTex.Get(), nullptr, snapSrv.AddressOf())))
+    {
+        return stats;
+    }
+
+    D3D11_TEXTURE2D_DESC rtDesc{};
+    rtDesc.Width = static_cast<UINT>(overlayWidth);
+    rtDesc.Height = static_cast<UINT>(overlayHeight);
+    rtDesc.MipLevels = 1;
+    rtDesc.ArraySize = 1;
+    rtDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    rtDesc.SampleDesc.Count = 1;
+    rtDesc.Usage = D3D11_USAGE_DEFAULT;
+    rtDesc.BindFlags = D3D11_BIND_RENDER_TARGET;
+
+    ComPtr<ID3D11Texture2D> targetTex;
+    ComPtr<ID3D11RenderTargetView> rtv;
+    if (FAILED(gGenieGpu.device->CreateTexture2D(&rtDesc, nullptr, targetTex.AddressOf()))
+        || FAILED(gGenieGpu.device->CreateRenderTargetView(targetTex.Get(), nullptr, rtv.AddressOf())))
+    {
+        return stats;
+    }
+
+    const RECT overlayRc{0, 0, overlayWidth, overlayHeight};
+    const RECT sourceRc{120, 80, overlayWidth - 120, overlayHeight - 180};
+    const RECT iconRc{overlayWidth / 2 - 36, overlayHeight - 96, overlayWidth / 2 + 36, overlayHeight - 24};
+
+    std::vector<GenieVertex> verts(kGenieVertexCount);
+    // Warmup pass so driver shader JIT is excluded from steady-state frame timing.
+    for (int w = 0; w < 4; ++w)
+    {
+        bool hasGeo = false;
+        bool vertDock = false;
+        BuildGenieStripVertices(overlayRc, sourceRc, iconRc, DockEdge::Bottom, false,
+                                kMinimizeDurationSec, snapW, snapH, 0.25f,
+                                verts.data(), hasGeo, vertDock);
+        SubmitGenieGpuFrame(gGenieGpu, rtv.Get(), snapSrv.Get(),
+                            overlayWidth, overlayHeight, verts.data(), hasGeo, vertDock);
+        gGenieGpu.context->Flush();
+    }
+
+    LARGE_INTEGER freq{};
+    QueryPerformanceFrequency(&freq);
+    const double toMs = 1000.0 / static_cast<double>(freq.QuadPart);
+
+    std::vector<double> samples;
+    samples.reserve(static_cast<size_t>(frames));
+    double sum = 0.0;
+
+    for (int i = 0; i < frames; ++i)
+    {
+        const float progress = static_cast<float>(i + 1) / static_cast<float>(frames + 1);
+        LARGE_INTEGER t0{}, t1{};
+        QueryPerformanceCounter(&t0);
+
+        bool hasGeo = false;
+        bool vertDock = false;
+        BuildGenieStripVertices(overlayRc, sourceRc, iconRc, DockEdge::Bottom, false,
+                                kMinimizeDurationSec, snapW, snapH, progress,
+                                verts.data(), hasGeo, vertDock);
+        SubmitGenieGpuFrame(gGenieGpu, rtv.Get(), snapSrv.Get(),
+                            overlayWidth, overlayHeight, verts.data(), hasGeo, vertDock);
+        gGenieGpu.context->Flush();
+
+        QueryPerformanceCounter(&t1);
+        const double ms = static_cast<double>(t1.QuadPart - t0.QuadPart) * toMs;
+        samples.push_back(ms);
+        sum += ms;
+    }
+
+    std::sort(samples.begin(), samples.end());
+    auto pct = [&](double p) -> double
+    {
+        const size_t idx = std::min(
+            samples.size() - 1,
+            static_cast<size_t>(std::floor(p * static_cast<double>(samples.size() - 1))));
+        return samples[idx];
+    };
+
+    stats.usedGpu = true;
+    stats.frames = frames;
+    stats.meanMs = sum / static_cast<double>(frames);
+    stats.p50Ms = pct(0.50);
+    stats.p95Ms = pct(0.95);
+    stats.p99Ms = pct(0.99);
+    stats.maxMs = samples.back();
+
+    // Measure 8 reference frames of the legacy CPU 4K bilinear + 5-tap motion-blur
+    // pixel loop on the exact same resolution & snapshot for direct speedup comparison.
+    {
+        std::vector<uint32_t> cpuOut(static_cast<size_t>(overlayWidth) * overlayHeight, 0);
+        const uint32_t* src = synthetic.data();
+        double cpuSumMs = 0.0;
+        constexpr int kCpuFrames = 8;
+        for (int f = 0; f < kCpuFrames; ++f)
+        {
+            const float progress = static_cast<float>(f + 1) / static_cast<float>(kCpuFrames + 1);
+            LARGE_INTEGER c0{}, c1{};
+            QueryPerformanceCounter(&c0);
+
+            std::memset(cpuOut.data(), 0, cpuOut.size() * sizeof(uint32_t));
+            const float srcL = static_cast<float>(sourceRc.left);
+            const float srcT = static_cast<float>(sourceRc.top);
+            const float srcR = static_cast<float>(sourceRc.right);
+            const float srcB = static_cast<float>(sourceRc.bottom);
+            const float dstL = static_cast<float>(iconRc.left);
+            const float dstT = static_cast<float>(iconRc.top);
+            const float dstR = static_cast<float>(iconRc.right);
+
+            const float eased = EaseOutQuart(progress);
+            const float easedDeriv = EaseOutQuartDeriv(progress);
+            const float pinchPhase = SmootherStep(eased / 0.44f);
+            const float nearPhase = SmootherStep(eased / 0.58f);
+            const float farPhase = SmootherStep((eased - 0.18f) / 0.82f);
+            const float invDur = static_cast<float>(0.42 / kMinimizeDurationSec);
+            const float nearVel = (SmootherStepDeriv(eased / 0.58f) / 0.58f) * easedDeriv * invDur;
+            const float farVel = (SmootherStepDeriv((eased - 0.18f) / 0.82f) / 0.82f) * easedDeriv * invDur;
+            const float alpha = 1.0f - SmoothStep((eased - 0.76f) / 0.24f);
+
+            const float curNearY = srcB + (dstT - srcB) * nearPhase;
+            const float curFarY = srcT + (dstT - srcT) * farPhase;
+            const float topY = (std::min)(curNearY, curFarY);
+            const float botY = (std::max)(curNearY, curFarY);
+            const float spanY = botY - topY;
+            if (spanY >= 1.0f)
+            {
+                const int yStart = (std::max)(0, static_cast<int>(std::floor(topY)));
+                const int yEnd = (std::min)(overlayHeight - 1, static_cast<int>(std::ceil(botY)));
+                const float totalTravel = (std::max)(1.0f, std::fabs(dstT - srcT));
+                for (int y = yStart; y <= yEnd; ++y)
+                {
+                    const float fyScreen = static_cast<float>(y) + 0.5f;
+                    const float uRaw = std::clamp((fyScreen - topY) / spanY, 0.0f, 1.0f);
+                    const float funnelT = std::clamp(std::fabs(fyScreen - srcT) / totalTravel, 0.0f, 1.0f);
+                    const float wallMix = (std::max)(CosineS(funnelT) * pinchPhase,
+                                                     farPhase * (0.45f + 0.55f * uRaw));
+                    const float xL = srcL + (dstL - srcL) * wallMix;
+                    const float xR = srcR + (dstR - srcR) * wallMix;
+                    const float rowW = xR - xL;
+                    if (rowW < 0.75f) continue;
+                    const float rowVel = farVel * (1.0f - uRaw) + nearVel * uRaw;
+                    const float blurRadius = std::clamp(rowVel * 4.2f, 0.0f, 22.0f);
+                    const int xStart = (std::max)(0, static_cast<int>(std::floor(xL)));
+                    const int xEnd = (std::min)(overlayWidth - 1, static_cast<int>(std::ceil(xR)));
+                    const float vCenter = uRaw * static_cast<float>(snapH - 1);
+                    const float invRowW = static_cast<float>(snapW - 1) / rowW;
+                    uint32_t* dstRow = cpuOut.data() + static_cast<size_t>(y) * overlayWidth;
+                    for (int x = xStart; x <= xEnd; ++x)
+                    {
+                        const float fx = (static_cast<float>(x) + 0.5f - xL) * invRowW;
+                        float b = 0.0f, g = 0.0f, r = 0.0f;
+                        if (blurRadius > 3.5f)
+                        {
+                            const float s1 = blurRadius * 0.5f;
+                            float b0, g0, r0, b1, g1, r1, b2, g2, r2, b3, g3, r3, b4, g4, r4;
+                            SampleBilinear(src, snapW, snapH, fx, vCenter - blurRadius, b0, g0, r0);
+                            SampleBilinear(src, snapW, snapH, fx, vCenter - s1,         b1, g1, r1);
+                            SampleBilinear(src, snapW, snapH, fx, vCenter,              b2, g2, r2);
+                            SampleBilinear(src, snapW, snapH, fx, vCenter + s1,         b3, g3, r3);
+                            SampleBilinear(src, snapW, snapH, fx, vCenter + blurRadius, b4, g4, r4);
+                            b = 0.10f * b0 + 0.22f * b1 + 0.36f * b2 + 0.22f * b3 + 0.10f * b4;
+                            g = 0.10f * g0 + 0.22f * g1 + 0.36f * g2 + 0.22f * g3 + 0.10f * g4;
+                            r = 0.10f * r0 + 0.22f * r1 + 0.36f * r2 + 0.22f * r3 + 0.10f * r4;
+                        }
+                        else
+                        {
+                            SampleBilinear(src, snapW, snapH, fx, vCenter, b, g, r);
+                        }
+                        dstRow[x] = PackPremulBgra(b, g, r, alpha);
+                    }
+                }
+            }
+
+            QueryPerformanceCounter(&c1);
+            cpuSumMs += static_cast<double>(c1.QuadPart - c0.QuadPart) * toMs;
+        }
+        stats.cpuReferenceMeanMs = cpuSumMs / static_cast<double>(kCpuFrames);
+    }
+
+    return stats;
 }
 
 } // namespace ld

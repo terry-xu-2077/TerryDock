@@ -1,6 +1,9 @@
 #include "AppInternal.h"
 #include "GenieEffect.h"
 
+#include <imm.h>
+#include <msctf.h>
+
 namespace ld
 {
 
@@ -394,8 +397,26 @@ const wchar_t* App::UiText(const wchar_t* chinese) const
         {L"同一应用打开多个窗口时在图标下方显示多个圆点", L"Show multiple dots under icons with multiple open windows"},
         {L"液态玻璃边缘高光", L"Liquid Glass rim highlight"},
         {L"为 Dock 面板叠加方向性高光与内发光折射边缘", L"Add directional specular highlight and inner glass rim to the Dock panel"},
+        {L"输入法", L"Input method"},
+        {L"输入法切换", L"Input method switcher"},
+        {L"切换输入法…", L"Switch input method..."},
+        {L"美式键盘", L"US Keyboard"},
+        {L"切换为英文模式", L"Switch to English mode"},
+        {L"切换为中文模式", L"Switch to Chinese mode"},
+        {L"语言和输入法设置…", L"Language & input settings..."},
+        {L"停靠模式", L"Dock mode"},
+        {L"固定停靠", L"Fixed dock"},
+        {L"自动隐藏", L"Auto-hide"},
+        {L"悬浮滑动", L"Floating slide"},
+        {L"沿边缘位置", L"Edge position"},
+        {L"离边缘距离", L"Edge offset"},
+        {L"固定停靠占用桌面空间；自动隐藏移开收起；悬浮滑动不占桌面空间且可手动滑动位置", L"Fixed reserves desktop space; Auto-hide collapses when idle; Floating slide overlays the desktop at a custom position"},
         {L"全屏应用上方呼出 Dock", L"Show Dock over full-screen apps"},
         {L"全屏播放或游戏时，鼠标在屏幕边缘短暂停留可临时呼出 Dock", L"Briefly rest the pointer at the screen edge to reveal the Dock over full-screen apps"},
+        {L"全屏排除应用", L"Full-screen exclusions"},
+        {L"逗号分隔进程名（如 DingTalk.exe）；开启自动隐藏时这些应用全屏仍保持底部横条前置", L"Comma-separated process names (e.g. DingTalk.exe). Keeps the bottom bar on top when these apps go full-screen"},
+        {L"默认", L"Default"},
+        {L"请按下新的组合键（如 Win+F、Alt+Space、Ctrl+K）", L"Press a new shortcut (e.g. Win+F, Alt+Space, Ctrl+K)"},
         {L"窗口最小化神奇效果", L"Genie minimize animation"},
         {L"最小化窗口时播放吸入对应 Dock 图标的 Genie 动画", L"Play a curved Genie funnel animation into the Dock icon when minimizing"},
         {L"搜索快捷键", L"Search shortcut"},
@@ -634,6 +655,18 @@ void App::ShowContextMenu(int index, float x, float y)
                                                  UiText(L"退出应用")));
             }
         }
+        else if (item.kind == DockItemKind::ImeSwitcher)
+        {
+            menu.push_back(MenuItem::Command(
+                kMenuOpen, UiText(L"切换输入法…")));
+            menu.push_back(MenuItem::Command(
+                kMenuImeSettings, UiText(L"语言和输入法设置…")));
+            menu.push_back(MenuItem::Separator());
+            menu.push_back(MenuItem::Command(kMenuEdit, UiText(L"图标配置…")));
+            menu.push_back(MenuItem::Separator());
+            menu.push_back(MenuItem::Command(
+                kMenuRemove, UiText(L"从 Dock 移除")));
+        }
         else if (item.kind == DockItemKind::SystemTray)
         {
             menu.push_back(MenuItem::Command(
@@ -746,6 +779,8 @@ void App::ShowContextMenu(int index, float x, float y)
                        DockItemKind::SystemSettings, SystemDockGlyph::Settings);
         addBuiltInMenu(kMenuToggleDockTray, L"控制中心",
                        DockItemKind::SystemTray, SystemDockGlyph::SystemTray);
+        addBuiltInMenu(kMenuToggleDockIme, L"输入法切换",
+                       DockItemKind::ImeSwitcher, SystemDockGlyph::Ime);
         {
             MenuItem explorerEntry = MenuItem::Command(
                 kMenuToggleDockExplorer, UiText(L"文件浏览器"), true,
@@ -1031,6 +1066,7 @@ void App::HandleMenuCommand(UINT id)
     case kMenuToggleDownloads:
         ToggleBuiltInDockApp(DockItemKind::DownloadsWidget);
         previewFolders_.clear();
+        SyncDirectoryWatches();
         RefreshDownloadStack();
         break;
     case kMenuDownloadsSettings:
@@ -1051,6 +1087,44 @@ void App::HandleMenuCommand(UINT id)
 
     case kMenuToggleDockTray:
         ToggleBuiltInDockApp(DockItemKind::SystemTray);
+        break;
+
+    case kMenuToggleDockIme:
+        ToggleBuiltInDockApp(DockItemKind::ImeSwitcher);
+        break;
+
+    case kMenuImeToggleNative:
+    {
+        HWND target = TargetWindowForIme();
+        if (target && IsWindow(target))
+        {
+            HWND imeWnd = ImmGetDefaultIMEWnd(target);
+            if (imeWnd)
+            {
+                DWORD_PTR convMode = 0;
+                constexpr WPARAM kImcGetConversionMode = 0x0001;
+                constexpr WPARAM kImcSetConversionMode = 0x0002;
+                if (SendMessageTimeoutW(imeWnd, WM_IME_CONTROL,
+                                        kImcGetConversionMode, 0,
+                                        SMTO_ABORTIFHUNG, 50, &convMode))
+                {
+                    const LPARAM nextMode = (convMode & IME_CMODE_NATIVE)
+                        ? static_cast<LPARAM>(convMode & ~IME_CMODE_NATIVE)
+                        : static_cast<LPARAM>(convMode | IME_CMODE_NATIVE);
+                    DWORD_PTR ignored = 0;
+                    SendMessageTimeoutW(imeWnd, WM_IME_CONTROL,
+                                        kImcSetConversionMode, nextMode,
+                                        SMTO_ABORTIFHUNG, 50, &ignored);
+                }
+            }
+        }
+        RefreshImeSwitcher(true);
+        break;
+    }
+
+    case kMenuImeSettings:
+        ShellExecuteW(nullptr, L"open", L"ms-settings:regionlanguage",
+                      nullptr, nullptr, SW_SHOWNORMAL);
         break;
 
     case kMenuSystemTrayPeek:
@@ -1185,6 +1259,10 @@ void App::HandleMenuCommand(UINT id)
 
     case kMenuToggleAutoHide:
         config_.settings.autoHide = !config_.settings.autoHide;
+        if (config_.settings.autoHide)
+        {
+            config_.settings.floatingMode = false;
+        }
         SaveConfiguration();
         if (config_.settings.autoHide)
         {
@@ -1199,6 +1277,7 @@ void App::HandleMenuCommand(UINT id)
             (config_.settings.panelMode == PanelMode::Static)
                 ? PanelMode::Elastic : PanelMode::Static;
         SaveConfiguration();
+        RebuildMetrics();
         Render();
         WakeAnimation();
         break;
@@ -1217,6 +1296,7 @@ void App::HandleMenuCommand(UINT id)
             config_.settings.dockEdge = nextEdge;
             SaveConfiguration();
             UpdateBottomTaskbarBlocking();
+            RebuildMetrics();
             Render();
             WakeAnimation();
         }
@@ -1257,7 +1337,70 @@ void App::HandleMenuCommand(UINT id)
         break;
 
     default:
-        if (id >= kMenuMonitorBase)
+        if (id >= kMenuImeLayoutBase)
+        {
+            const size_t idx = static_cast<size_t>(id - kMenuImeLayoutBase);
+            if (idx < menuImeProfiles_.size())
+            {
+                const auto& prof = menuImeProfiles_[idx];
+                constexpr DWORD kTfIppmfForProcess = 0x10000000;
+                constexpr DWORD kTfIppmfForSession = 0x20000000;
+                constexpr DWORD kTfIppmfDontCareCurrentInputLanguage = 0x00000004;
+                ComPtr<ITfInputProcessorProfiles> profiles;
+                ComPtr<ITfInputProcessorProfileMgr> mgr;
+                if (SUCCEEDED(CoCreateInstance(
+                        CLSID_TF_InputProcessorProfiles, nullptr,
+                        CLSCTX_INPROC_SERVER,
+                        IID_ITfInputProcessorProfiles,
+                        reinterpret_cast<void**>(profiles.AddressOf())))
+                    && SUCCEEDED(profiles->QueryInterface(
+                           IID_ITfInputProcessorProfileMgr,
+                           reinterpret_cast<void**>(mgr.AddressOf()))))
+                {
+                    HRESULT hr = mgr->ActivateProfile(
+                        prof.profileType, prof.langid, prof.clsid,
+                        prof.guidProfile, prof.hkl,
+                        kTfIppmfForSession | kTfIppmfDontCareCurrentInputLanguage);
+                    if (FAILED(hr))
+                    {
+                        mgr->ActivateProfile(
+                            prof.profileType, prof.langid, prof.clsid,
+                            prof.guidProfile, prof.hkl,
+                            kTfIppmfForProcess | kTfIppmfDontCareCurrentInputLanguage);
+                    }
+                    if (prof.profileType == TF_PROFILETYPE_INPUTPROCESSOR)
+                    {
+                        profiles->ChangeCurrentLanguage(prof.langid);
+                        profiles->ActivateLanguageProfile(
+                            prof.clsid, prof.langid, prof.guidProfile);
+                    }
+                }
+                if (prof.hkl)
+                {
+                    HWND target = TargetWindowForIme();
+                    if (target && IsWindow(target))
+                    {
+                        PostMessageW(target, WM_INPUTLANGCHANGEREQUEST, 0,
+                                     reinterpret_cast<LPARAM>(prof.hkl));
+                    }
+                    ActivateKeyboardLayout(prof.hkl, KLF_SETFORPROCESS);
+                }
+                RefreshImeSwitcher(true);
+            }
+            else if (idx < menuImeLayouts_.size())
+            {
+                HKL targetHkl = menuImeLayouts_[idx];
+                HWND target = TargetWindowForIme();
+                if (target && IsWindow(target))
+                {
+                    PostMessageW(target, WM_INPUTLANGCHANGEREQUEST, 0,
+                                 reinterpret_cast<LPARAM>(targetHkl));
+                }
+                ActivateKeyboardLayout(targetHkl, KLF_SETFORPROCESS);
+                RefreshImeSwitcher(true);
+            }
+        }
+        else if (id >= kMenuMonitorBase)
         {
             SelectMonitor(static_cast<int>(id - kMenuMonitorBase));
         }
@@ -1266,6 +1409,140 @@ void App::HandleMenuCommand(UINT id)
     }
 
     menuIndex_ = -1;
+}
+
+void App::ShowImeMenu(size_t itemIndex)
+{
+    using ui::MenuItem;
+    if (itemIndex >= items_.size())
+    {
+        return;
+    }
+
+    HWND target = TargetWindowForIme();
+    HKL activeLayout = nullptr;
+    std::wstring label;
+    bool isChinese = false;
+    bool nativeMode = false;
+    QueryImeStatus(target, activeLayout, label, isChinese, nativeMode);
+
+    menuImeCanToggleNative_ = isChinese;
+    menuImeNative_ = nativeMode;
+    EnsureImeProfilesCached(true);
+    menuImeProfiles_ = cachedImeProfiles_;
+    menuImeLayouts_.clear();
+
+    std::vector<MenuItem> menu;
+    if (!menuImeProfiles_.empty())
+    {
+        for (size_t i = 0; i < menuImeProfiles_.size(); ++i)
+        {
+            const auto& prof = menuImeProfiles_[i];
+            std::wstring title = prof.profileName;
+            if (!prof.languageName.empty() && prof.languageName != prof.profileName)
+            {
+                title += L"  —  " + prof.languageName;
+            }
+            MenuItem entry = MenuItem::Command(
+                static_cast<UINT>(kMenuImeLayoutBase + i),
+                title, true, prof.isActive);
+            if (prof.icon)
+            {
+                entry.icon = AsBitmapSource(prof.icon.Get());
+            }
+            menu.push_back(std::move(entry));
+        }
+        menu.push_back(MenuItem::Separator());
+    }
+    else
+    {
+        const int count = GetKeyboardLayoutList(0, nullptr);
+        if (count > 0)
+        {
+            menuImeLayouts_.resize(static_cast<size_t>(count));
+            const int actual = GetKeyboardLayoutList(count, menuImeLayouts_.data());
+            if (actual > 0)
+            {
+                menuImeLayouts_.resize(static_cast<size_t>(actual));
+            }
+            else
+            {
+                menuImeLayouts_.clear();
+            }
+        }
+
+        for (size_t i = 0; i < menuImeLayouts_.size(); ++i)
+        {
+            const HKL hkl = menuImeLayouts_[i];
+            const LANGID langId = LOWORD(reinterpret_cast<uintptr_t>(hkl));
+            const LCID lcid = MAKELCID(langId, SORT_DEFAULT);
+            wchar_t display[128]{};
+            if (GetLocaleInfoW(lcid, LOCALE_SLOCALIZEDDISPLAYNAME,
+                               display, ARRAYSIZE(display)) <= 0)
+            {
+                if (GetLocaleInfoW(lcid, LOCALE_SENGLISHDISPLAYNAME,
+                                   display, ARRAYSIZE(display)) <= 0)
+                {
+                    swprintf(display, ARRAYSIZE(display), L"0x%04X", langId);
+                }
+            }
+            menu.push_back(MenuItem::Command(
+                static_cast<UINT>(kMenuImeLayoutBase + i),
+                display, true, hkl == activeLayout));
+        }
+        if (!menu.empty())
+        {
+            menu.push_back(MenuItem::Separator());
+        }
+    }
+
+    if (menuImeCanToggleNative_)
+    {
+        menu.push_back(MenuItem::Command(
+            kMenuImeToggleNative,
+            UiText(menuImeNative_ ? L"切换为英文模式" : L"切换为中文模式")));
+        menu.push_back(MenuItem::Separator());
+    }
+    menu.push_back(MenuItem::Command(
+        kMenuImeSettings, UiText(L"语言和输入法设置…")));
+
+    const RECT itemRect = ScreenRectForItem(items_[itemIndex].get());
+    POINT anchor{
+        (itemRect.left + itemRect.right) / 2,
+        config_.settings.dockEdge == DockEdge::Top
+            ? itemRect.bottom + 8
+            : itemRect.top - 8
+    };
+    if (config_.settings.dockEdge == DockEdge::Left)
+    {
+        anchor.x = itemRect.right + 8;
+        anchor.y = (itemRect.top + itemRect.bottom) / 2;
+    }
+    else if (config_.settings.dockEdge == DockEdge::Right)
+    {
+        anchor.x = itemRect.left - 8;
+        anchor.y = (itemRect.top + itemRect.bottom) / 2;
+    }
+
+    ui::MenuOptions options;
+    if (config_.settings.dockEdge == DockEdge::Bottom)
+    {
+        options.alignCenterX = true;
+        options.alignBottom = true;
+    }
+    else if (config_.settings.dockEdge == DockEdge::Top)
+    {
+        options.alignCenterX = true;
+    }
+    else if (config_.settings.dockEdge == DockEdge::Right)
+    {
+        options.alignRight = true;
+    }
+    const UINT cmd = RunMenu(menu, anchor, options);
+    if (cmd != 0)
+    {
+        HandleMenuCommand(cmd);
+    }
 }
 
 

@@ -96,6 +96,25 @@ DockConfig Config::Load()
     {
         config.settings.autoHide = v->AsBool(config.settings.autoHide);
     }
+    if (const json::Value* v = root.Find("floatingMode"))
+    {
+        config.settings.floatingMode = v->AsBool(config.settings.floatingMode);
+    }
+    if (config.settings.floatingMode)
+    {
+        config.settings.autoHide = false;
+    }
+    if (const json::Value* v = root.Find("dockPosition"))
+    {
+        config.settings.dockPosition =
+            std::clamp(static_cast<float>(v->AsDouble(config.settings.dockPosition)),
+                       0.0f, 1.0f);
+    }
+    if (const json::Value* v = root.Find("dockEdgeOffset"))
+    {
+        config.settings.dockEdgeOffset =
+            std::clamp(v->AsInt(config.settings.dockEdgeOffset), 0, 160);
+    }
 
     if (const json::Value* v = root.Find("autoHideDelayMs"))
     {
@@ -153,6 +172,10 @@ DockConfig Config::Load()
     if (const json::Value* v = root.Find("showOverFullscreen"))
     {
         config.settings.showOverFullscreen = v->AsBool(config.settings.showOverFullscreen);
+    }
+    if (const json::Value* v = root.Find("fullscreenExclusions"))
+    {
+        config.settings.fullscreenExclusions = Utf8ToWide(v->AsString());
     }
     if (const json::Value* v = root.Find("genieMinimize"))
     {
@@ -742,7 +765,8 @@ DockConfig Config::Load()
                 || item.id == L"__lightdock_trash"
                 || item.id == L"__lightdock_tray"
                 || item.id == L"__lightdock_settings"
-                || item.id == L"__lightdock_explorer";
+                || item.id == L"__lightdock_explorer"
+                || item.id == L"__lightdock_ime";
             if (isBuiltIn)
             {
                 config.apps.push_back(std::move(item));
@@ -820,6 +844,9 @@ bool Config::Save(const DockConfig& config)
     root.Set("overallScale",
              json::Value(static_cast<double>(config.settings.overallScale)));
     root.Set("autoHide", json::Value(config.settings.autoHide));
+    root.Set("floatingMode", json::Value(config.settings.floatingMode));
+    root.Set("dockPosition", json::Value(config.settings.dockPosition));
+    root.Set("dockEdgeOffset", json::Value(config.settings.dockEdgeOffset));
     root.Set("autoHideDelayMs", json::Value(config.settings.autoHideDelayMs));
     root.Set("autoHideAnimationMs",
              json::Value(config.settings.autoHideAnimationMs));
@@ -837,6 +864,8 @@ bool Config::Save(const DockConfig& config)
              json::Value(config.settings.liquidGlassRim));
     root.Set("showOverFullscreen",
              json::Value(config.settings.showOverFullscreen));
+    root.Set("fullscreenExclusions",
+             json::Value(WideToUtf8(config.settings.fullscreenExclusions)));
     root.Set("genieMinimize",
              json::Value(config.settings.genieMinimize));
     root.Set("searchHotkey",
@@ -1124,18 +1153,7 @@ bool Config::Save(const DockConfig& config)
     root.Set("spotlight", std::move(search));
 
     const std::string text = json::Serialize(root, true);
-    const std::wstring path = FilePath();
-
-    FILE* file = _wfopen(path.c_str(), L"wb");
-    if (!file)
-    {
-        return false;
-    }
-
-    const size_t written = fwrite(text.data(), 1, text.size(), file);
-    fclose(file);
-
-    return written == text.size();
+    return WriteFileAtomically(FilePath(), text);
 }
 
 } // namespace ld

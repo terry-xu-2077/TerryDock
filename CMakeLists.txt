@@ -160,10 +160,10 @@ endif()
 # System libraries (no third party runtime)
 # ---------------------------------------------------------------------------
 target_link_libraries(LightDock PRIVATE
-    d2d1
     d3d11
     dxgi
     dcomp
+    d2d1
     dwrite
     dwmapi
     windowscodecs

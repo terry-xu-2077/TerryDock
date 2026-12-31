@@ -660,8 +660,12 @@ void App::RunModal(HWND window, const bool& closed)
     auto lastModalFrame = std::chrono::steady_clock::now();
     while (!closed && running_ && IsWindow(window))
     {
+        const DWORD modalWaitMs =
+            (animating_ || needsRender_ || displayResyncPending_)
+                ? static_cast<DWORD>(frameIntervalMs_)
+                : INFINITE;
         MsgWaitForMultipleObjectsEx(
-            0, nullptr, static_cast<DWORD>(frameIntervalMs_),
+            0, nullptr, modalWaitMs,
             QS_ALLINPUT, MWMO_INPUTAVAILABLE);
 
         while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE))
@@ -690,8 +694,7 @@ void App::RunModal(HWND window, const bool& closed)
 
         // Continue recovering from RDP/display transitions even while a
         // settings or item-editor modal loop is open.
-        if (displayResyncPending_
-            || now - lastDisplayCheck_ >= std::chrono::seconds(1))
+        if (displayResyncPending_)
         {
             lastDisplayCheck_ = now;
             CheckDisplayChange();
@@ -711,6 +714,8 @@ void App::RunModal(HWND window, const bool& closed)
 void App::ApplySettings()
 {
     SyncLaunchAtStartup(config_.settings.launchAtStartup);
+    SyncDirectoryWatches();
+    SyncImeRawInputRegistration();
     SaveConfiguration();
     RebuildMetrics();
     WakeAnimation();
@@ -787,6 +792,10 @@ void App::LoadSettingsModel(const DockSettings& s)
 
     m.magnify = static_cast<int>(std::lround(s.magnification * 10.0f));
     m.autoHide = s.autoHide;
+    m.dockMode = s.floatingMode ? 2 : (s.autoHide ? 1 : 0);
+    m.dockPositionPercent = static_cast<int>(
+        std::lround(std::clamp(s.dockPosition, 0.0f, 1.0f) * 100.0f));
+    m.dockEdgeOffset = std::clamp(s.dockEdgeOffset, 0, 160);
     m.autoHideDelay = s.autoHideDelayMs;
     m.autoHideSpeed = s.autoHideAnimationMs;
     m.hideIndicatorColor = ColorRefOf(s.hideIndicatorColor, RGB(255, 255, 255));
@@ -796,6 +805,7 @@ void App::LoadSettingsModel(const DockSettings& s)
     m.multiWindowDots = s.multiWindowDots;
     m.liquidGlassRim = s.liquidGlassRim;
     m.showOverFullscreen = s.showOverFullscreen;
+    m.fullscreenExclusions = s.fullscreenExclusions;
     m.genieMinimize = s.genieMinimize;
     m.searchHotkey = s.searchHotkey;
     m.blockBottomTaskbar = s.blockBottomTaskbar;
@@ -877,13 +887,28 @@ void App::PreviewSettings()
                 item->name = UiText(L"控制中心");
             else if (item->kind == DockItemKind::FileExplorer)
                 item->name = UiText(L"文件浏览器");
+            else if (item->kind == DockItemKind::ImeSwitcher)
+                item->name = UiText(L"输入法");
         }
         clockDay_ = -1;
         RefreshClock();
         RefreshTrash(true);
     }
 
-    s.autoHide = m.autoHide;
+    const bool oldFloating = s.floatingMode;
+    const float oldDockPosition = s.dockPosition;
+    const int oldDockEdgeOffset = s.dockEdgeOffset;
+    s.autoHide = (m.dockMode == 1);
+    s.floatingMode = (m.dockMode == 2);
+    s.dockPosition = std::clamp(static_cast<float>(m.dockPositionPercent) / 100.0f,
+                                0.0f, 1.0f);
+    s.dockEdgeOffset = std::clamp(m.dockEdgeOffset, 0, 160);
+    if (oldFloating != s.floatingMode
+        || std::fabs(oldDockPosition - s.dockPosition) > 0.0001f
+        || oldDockEdgeOffset != s.dockEdgeOffset)
+    {
+        RepositionWindow();
+    }
     s.autoHideDelayMs = m.autoHideDelay;
     s.autoHideAnimationMs = m.autoHideSpeed;
     s.hideIndicatorColor = HexOf(m.hideIndicatorColor);
@@ -893,6 +918,7 @@ void App::PreviewSettings()
     s.showUnreadBadges = m.showUnreadBadges;
     if (unreadChanged)
     {
+        SyncDirectoryWatches();
         UpdateUnreadBadges();
         if (s.showUnreadBadges)
         {
@@ -900,9 +926,10 @@ void App::PreviewSettings()
             PollToasts();
         }
     }
-    s.multiWindowDots = m.multiWindowDots;
+    s.multiWindowDots = false;
     s.liquidGlassRim = m.liquidGlassRim;
     s.showOverFullscreen = m.showOverFullscreen;
+    s.fullscreenExclusions = m.fullscreenExclusions;
     s.genieMinimize = m.genieMinimize;
     s.searchHotkey = m.searchHotkey;
     ApplySearchHotkeySetting();
@@ -1189,6 +1216,7 @@ void App::ShowDownloadsSettings()
             config_.settings.downloadFolders = std::move(draftFolders);
         }
         previewFolders_.clear();
+        SyncDirectoryWatches();
         RefreshDownloadStack();
         SaveConfiguration();
         Render();
@@ -1225,15 +1253,26 @@ bool App::ShowSettings(int initialPage)
     }).visible = [this]() { return settings_.hoverZoom; };
 
     form.AddSection(UiText(L"行为与系统"));
-    form.AddSwitch(UiText(L"自动隐藏 Dock"), &m.autoHide,
-                   UiText(L"移开鼠标时收起，不占屏幕空间"));
+    form.AddChoice(UiText(L"停靠模式"), &m.dockMode,
+                   {UiText(L"固定停靠"), UiText(L"自动隐藏"), UiText(L"悬浮滑动")});
+    {
+        auto& posCtrl = form.AddSlider(
+            UiText(L"沿边缘位置"), &m.dockPositionPercent, 0, 100, FormatPercent, 1);
+        posCtrl.indent = 1;
+        posCtrl.visible = [this]() { return settings_.dockMode == 2; };
+        auto& offCtrl = form.AddSlider(
+            UiText(L"离边缘距离"), &m.dockEdgeOffset, 0, 160,
+            [](int value) { return std::to_wstring(value) + L" px"; }, 2);
+        offCtrl.indent = 1;
+        offCtrl.visible = [this]() { return settings_.dockMode == 2; };
+    }
     {
         auto& ahDisc = form.AddDisclosure(
             UiText(L"自动隐藏细节"), &m.autoHideDetailsExpanded);
-        ahDisc.visible = [this]() { return settings_.autoHide; };
+        ahDisc.visible = [this]() { return settings_.dockMode == 1; };
         auto ahExpanded = [this]()
         {
-            return settings_.autoHide && settings_.autoHideDetailsExpanded;
+            return settings_.dockMode == 1 && settings_.autoHideDetailsExpanded;
         };
         auto& delayCtrl = form.AddSlider(UiText(L"收回延迟"), &m.autoHideDelay,
                                          0, 5000, FormatMillis, 50);
@@ -1258,12 +1297,12 @@ bool App::ShowSettings(int initialPage)
                    UiText(L"有新消息时图标弹跳并显示未读红点"));
     form.AddSwitch(UiText(L"未读数字角标"), &m.showUnreadBadges,
                    UiText(L"显示即时通讯软件及系统通知未读数（忽略浏览器网页未读）"));
-    form.AddSwitch(UiText(L"多窗口指示点"), &m.multiWindowDots,
-                   UiText(L"同一应用打开多个窗口时在图标下方显示多个圆点"));
     form.AddSwitch(UiText(L"液态玻璃边缘高光"), &m.liquidGlassRim,
                    UiText(L"为 Dock 面板叠加方向性高光与内发光折射边缘"));
     form.AddSwitch(UiText(L"全屏应用上方呼出 Dock"), &m.showOverFullscreen,
                    UiText(L"全屏播放或游戏时，鼠标在屏幕边缘短暂停留可临时呼出 Dock"));
+    form.AddEdit(UiText(L"全屏排除应用"), &m.fullscreenExclusions,
+                 UiText(L"逗号分隔进程名（如 DingTalk.exe）；开启自动隐藏时这些应用全屏仍保持底部横条前置"));
     form.AddSwitch(UiText(L"窗口最小化神奇效果"), &m.genieMinimize,
                    UiText(L"最小化窗口时播放吸入对应 Dock 图标的 Genie 动画"));
     auto& hotkeyCtrl = form.AddAction(
@@ -1282,55 +1321,88 @@ bool App::ShowSettings(int initialPage)
                 bool* saved = nullptr;
                 ui::Form* form = nullptr;
                 HWND hwnd = nullptr;
+                bool winDown = false;
+                bool ctrlDown = false;
+                bool altDown = false;
+                bool shiftDown = false;
             };
             static CaptureState sCap;
-            sCap = {&captured, &done, &saved, nullptr, nullptr};
-
-            auto vkName = [](DWORD vk) -> std::wstring
-            {
-                if (vk == VK_SPACE) return L"Space";
-                if (vk == VK_TAB) return L"Tab";
-                if (vk == VK_RETURN) return L"Enter";
-                if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9'))
-                {
-                    return std::wstring(1, static_cast<wchar_t>(vk));
-                }
-                if (vk >= VK_F1 && vk <= VK_F12)
-                {
-                    return L"F" + std::to_wstring(vk - VK_F1 + 1);
-                }
-                return {};
-            };
+            sCap = {&captured, &done, &saved, nullptr, nullptr,
+                    (GetAsyncKeyState(VK_LWIN) & 0x8000) != 0
+                        || (GetAsyncKeyState(VK_RWIN) & 0x8000) != 0,
+                    (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0,
+                    (GetAsyncKeyState(VK_MENU) & 0x8000) != 0,
+                    (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0};
 
             static auto capProc = +[](int code, WPARAM wParam, LPARAM lParam) -> LRESULT
             {
                 if (code == HC_ACTION && lParam && sCap.out && sCap.done
-                    && !*sCap.done && (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN))
+                    && !*sCap.done)
                 {
                     const auto* kb = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
-                    if (kb->vkCode == VK_ESCAPE)
+                    if ((kb->flags & LLKHF_INJECTED) != 0)
+                    {
+                        return CallNextHookEx(nullptr, code, wParam, lParam);
+                    }
+                    const bool isDown = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
+                    const bool isUp = (wParam == WM_KEYUP || wParam == WM_SYSKEYUP);
+                    const DWORD vk = kb->vkCode;
+
+                    if (vk == VK_LWIN || vk == VK_RWIN)
+                    {
+                        if (isDown) sCap.winDown = true;
+                        else if (isUp) sCap.winDown = false;
+                        return CallNextHookEx(nullptr, code, wParam, lParam);
+                    }
+                    if (vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL)
+                    {
+                        if (isDown) sCap.ctrlDown = true;
+                        else if (isUp) sCap.ctrlDown = false;
+                        return CallNextHookEx(nullptr, code, wParam, lParam);
+                    }
+                    if (vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU)
+                    {
+                        if (isDown) sCap.altDown = true;
+                        else if (isUp) sCap.altDown = false;
+                        return CallNextHookEx(nullptr, code, wParam, lParam);
+                    }
+                    if (vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT)
+                    {
+                        if (isDown) sCap.shiftDown = true;
+                        else if (isUp) sCap.shiftDown = false;
+                        return CallNextHookEx(nullptr, code, wParam, lParam);
+                    }
+
+                    if (!isDown)
+                    {
+                        return CallNextHookEx(nullptr, code, wParam, lParam);
+                    }
+
+                    if (vk == VK_ESCAPE)
                     {
                         *sCap.done = true;
+                        if (sCap.hwnd)
+                        {
+                            PostMessageW(sCap.hwnd, WM_NULL, 0, 0);
+                        }
                         return 1;
                     }
-                    if (kb->vkCode == VK_LWIN || kb->vkCode == VK_RWIN
-                        || kb->vkCode == VK_CONTROL || kb->vkCode == VK_LCONTROL || kb->vkCode == VK_RCONTROL
-                        || kb->vkCode == VK_MENU || kb->vkCode == VK_LMENU || kb->vkCode == VK_RMENU
-                        || kb->vkCode == VK_SHIFT || kb->vkCode == VK_LSHIFT || kb->vkCode == VK_RSHIFT)
-                    {
-                        return 1;
-                    }
-                    const bool winDown = (GetAsyncKeyState(VK_LWIN) & 0x8000) != 0
+
+                    const bool winDown = sCap.winDown
+                        || (GetAsyncKeyState(VK_LWIN) & 0x8000) != 0
                         || (GetAsyncKeyState(VK_RWIN) & 0x8000) != 0;
-                    const bool ctrlDown = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
-                    const bool altDown = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
-                    const bool shiftDown = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+                    const bool ctrlDown = sCap.ctrlDown
+                        || (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+                    const bool altDown = sCap.altDown
+                        || (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+                    const bool shiftDown = sCap.shiftDown
+                        || (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
                     if (!winDown && !ctrlDown && !altDown && !shiftDown)
                     {
                         return 1;
                     }
+
                     std::wstring keyName;
-                    const DWORD vk = kb->vkCode;
                     if (vk == VK_SPACE) keyName = L"Space";
                     else if (vk == VK_TAB) keyName = L"Tab";
                     else if (vk == VK_RETURN) keyName = L"Enter";
@@ -1354,20 +1426,32 @@ bool App::ShowSettings(int initialPage)
                             keybd_event(0xE8, 0, 0, 0);
                             keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
                         }
+                        if (sCap.hwnd)
+                        {
+                            PostMessageW(sCap.hwnd, WM_NULL, 0, 0);
+                        }
                         return 1;
                     }
                 }
                 return CallNextHookEx(nullptr, code, wParam, lParam);
             };
-            (void)vkName;
 
             ui::Form capForm;
             capForm.AddPage(UiText(L"设置搜索快捷键"));
             capForm.AddSection();
-            capForm.AddParagraph(UiText(L"请按下新的组合键（如 Win+Space、Alt+Space、Ctrl+K）"));
+            capForm.AddParagraph(UiText(L"请按下新的组合键（如 Win+F、Alt+Space、Ctrl+K）"));
+            capForm.AddButton(2, UiText(L"默认"), ui::ButtonRole::Normal, true);
             capForm.AddButton(1, UiText(L"取消"));
             capForm.onClose = [&]() { done = true; };
-            capForm.onButton = [&](int) { done = true; };
+            capForm.onButton = [&](int id)
+            {
+                if (id == 2)
+                {
+                    captured = L"Win+F";
+                    saved = true;
+                }
+                done = true;
+            };
 
             ui::Form::Options opts;
             opts.owner = settings_.form ? settings_.form->Handle() : window_.Handle();
@@ -3234,6 +3318,7 @@ bool App::EditItem(size_t index, int initialPage)
                 }
                 target.name = colName;
                 RebuildItemPointers();
+                SyncDirectoryWatches();
                 UpdateSurfaceAndGeometry();
                 RepositionWindow();
 

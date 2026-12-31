@@ -7,33 +7,21 @@ namespace ld
 namespace
 {
 
-/// Coverage of a rounded rectangle at pixel centre (px, py), 0..1.
-float RoundedCoverage(float px, float py, float width, float height, float radius)
-{
-    const float cx = width * 0.5f;
-    const float cy = height * 0.5f;
-    const float r = (std::min)(radius, (std::min)(cx, cy));
-
-    const float dx = std::fabs(px - cx) - (cx - r);
-    const float dy = std::fabs(py - cy) - (cy - r);
-
-    const float ox = (std::max)(dx, 0.0f);
-    const float oy = (std::max)(dy, 0.0f);
-
-    const float distance = std::sqrt(ox * ox + oy * oy)
-        + (std::min)((std::max)(dx, dy), 0.0f) - r;
-
-    return (std::max)(0.0f, (std::min)(1.0f, 0.5f - distance));
-}
-
-/// Multiplies the alpha (and, because the data is premultiplied, the colour)
-/// of every pixel by a rounded rectangle mask. Done once at upload time so
-/// drawing stays a plain bitmap blit.
+/// Multiplies the alpha (and premultiplied RGB) of every pixel by the outer
+/// plate's rounded-rectangle coverage. Works for any `bitmapScale` (`iconFill`
+/// in 0.4..1.5), including >1.0 oversized icons cropped to the plate!
 ComPtr<IWICBitmap> ApplyRoundedMask(IWICImagingFactory* wic,
                                     IWICBitmapSource* source,
-                                    float cornerFraction)
+                                    float plateCornerFraction,
+                                    float iconFill = 1.0f)
 {
-    if (!wic || !source || cornerFraction <= 0.0f)
+    if (!wic || !source)
+    {
+        return {};
+    }
+
+    iconFill = ClampF(iconFill, 0.4f, 1.5f);
+    if (plateCornerFraction <= 0.0f && iconFill <= 1.0f)
     {
         return {};
     }
@@ -43,6 +31,30 @@ ComPtr<IWICBitmap> ApplyRoundedMask(IWICImagingFactory* wic,
     if (FAILED(source->GetSize(&width, &height)) || width == 0 || height == 0)
     {
         return {};
+    }
+
+    const float maxDim = static_cast<float>((std::max)(width, height));
+    const float plateDim = maxDim / iconFill;
+    const float halfPlate = plateDim * 0.5f;
+    const float r = (std::min)(
+        (std::max)(0.0f, plateCornerFraction * plateDim), halfPlate);
+
+    // Fast analytic check: if the furthest corner of the bitmap already lies
+    // strictly inside the rounded plate (`dist <= -0.5f`), every pixel has
+    // coverage == 1.0f so we can skip cloning and masking completely!
+    {
+        const float cornerDx = static_cast<float>(width) * 0.5f;
+        const float cornerDy = static_cast<float>(height) * 0.5f;
+        const float qx = cornerDx - (halfPlate - r);
+        const float qy = cornerDy - (halfPlate - r);
+        const float ox = (std::max)(qx, 0.0f);
+        const float oy = (std::max)(qy, 0.0f);
+        const float maxDist = std::sqrt(ox * ox + oy * oy)
+            + (std::min)((std::max)(qx, qy), 0.0f) - r;
+        if (maxDist <= -0.5f)
+        {
+            return {};
+        }
     }
 
     ComPtr<IWICBitmap> destination;
@@ -65,25 +77,33 @@ ComPtr<IWICBitmap> ApplyRoundedMask(IWICImagingFactory* wic,
     unsigned int dataSize = 0;
 
     if (FAILED(lock->GetStride(&stride))
-        || FAILED(lock->GetDataPointer(&dataSize, &data)))
+        || FAILED(lock->GetDataPointer(&dataSize, &data))
+        || !data)
     {
         return {};
     }
 
-    const float radius = cornerFraction * static_cast<float>(width);
+    const float cx = static_cast<float>(width) * 0.5f;
+    const float cy = static_cast<float>(height) * 0.5f;
+    const float innerHalf = halfPlate - r;
 
     for (unsigned int y = 0; y < height; ++y)
     {
         unsigned char* row = data + static_cast<size_t>(y) * stride;
+        const float qy = std::fabs((static_cast<float>(y) + 0.5f) - cy) - innerHalf;
+        const float oy = (std::max)(qy, 0.0f);
 
         for (unsigned int x = 0; x < width; ++x)
         {
-            const float coverage = RoundedCoverage(
-                static_cast<float>(x) + 0.5f,
-                static_cast<float>(y) + 0.5f,
-                static_cast<float>(width),
-                static_cast<float>(height),
-                radius);
+            const float qx = std::fabs((static_cast<float>(x) + 0.5f) - cx) - innerHalf;
+            if (qx <= 0.0f && qy <= 0.0f && (std::max)(qx, qy) - r <= -0.5f)
+            {
+                continue;
+            }
+            const float ox = (std::max)(qx, 0.0f);
+            const float dist = std::sqrt(ox * ox + oy * oy)
+                + (std::min)((std::max)(qx, qy), 0.0f) - r;
+            const float coverage = (std::max)(0.0f, (std::min)(1.0f, 0.5f - dist));
 
             if (coverage >= 1.0f)
             {
@@ -91,6 +111,11 @@ ComPtr<IWICBitmap> ApplyRoundedMask(IWICImagingFactory* wic,
             }
 
             unsigned char* pixel = row + static_cast<size_t>(x) * 4;
+            if (coverage <= 0.0f)
+            {
+                pixel[0] = pixel[1] = pixel[2] = pixel[3] = 0;
+                continue;
+            }
 
             // Premultiplied BGRA: scaling every channel scales alpha too.
             for (int c = 0; c < 4; ++c)
@@ -188,6 +213,15 @@ bool DockItem::EnsureIconBitmap(ID2D1RenderTarget* target,
         return false;
     }
 
+    if (icon && iconArtworkSource.Get() == iconSource.Get()
+        && cachedIconTarget == target
+        && cachedIconDisplaySize == displaySize
+        && std::fabs(iconCornerFraction - cornerFraction) < 0.0005f
+        && std::fabs(iconBitmapScale - bitmapScale) < 0.0005f)
+    {
+        return true;
+    }
+
     if (iconArtworkSource.Get() != iconSource.Get())
     {
         icon.Reset();
@@ -269,7 +303,8 @@ bool DockItem::EnsureIconBitmap(ID2D1RenderTarget* target,
         }
     }
     IWICBitmapSource* source = upload ? upload.Get() : artwork;
-    ComPtr<IWICBitmap> masked = ApplyRoundedMask(wic, source, cornerFraction);
+    ComPtr<IWICBitmap> masked = ApplyRoundedMask(
+        wic, source, cornerFraction, bitmapScale);
     if (masked)
     {
         source = masked.Get();
@@ -277,6 +312,11 @@ bool DockItem::EnsureIconBitmap(ID2D1RenderTarget* target,
 
     const HRESULT hr = target->CreateBitmapFromWicBitmap(
         source, nullptr, icon.AddressOf());
+    if (SUCCEEDED(hr))
+    {
+        cachedIconTarget = target;
+        cachedIconDisplaySize = displaySize;
+    }
 
     return SUCCEEDED(hr);
 }
@@ -343,6 +383,13 @@ void DockItem::EnsureCollectionBitmaps(ID2D1RenderTarget* target,
             {
                 source = scaled.Get();
             }
+        }
+
+        const float miniCorner = IsDownloads() ? 0.0f : 0.24f;
+        ComPtr<IWICBitmap> maskedMini = ApplyRoundedMask(wic, source, miniCorner, 1.0f);
+        if (maskedMini)
+        {
+            source = maskedMini.Get();
         }
 
         target->CreateBitmapFromWicBitmap(
