@@ -1979,7 +1979,7 @@ void App::OnShellWindowRedraw(HWND hwnd)
         return;
     }
     OnTopLevelWindowNameChanged(hwnd);
-    if (hwnd == currentForegroundRoot_)
+    if (hwnd == currentForegroundRoot_ && !fullscreenLocationRecheckPending_)
     {
         fullscreenLocationRecheckPending_ = true;
         fullscreenLocationRecheckAt_ =
@@ -2013,9 +2013,10 @@ void CALLBACK App::WindowWinEventProc(HWINEVENTHOOK,
         return;
     }
 
-    if (event == EVENT_SYSTEM_MOVESIZEEND)
+    if (event == EVENT_SYSTEM_MOVESIZEEND || event == EVENT_OBJECT_LOCATIONCHANGE)
     {
-        if (hwnd == self->currentForegroundRoot_)
+        if (hwnd == self->currentForegroundRoot_
+            && !self->fullscreenLocationRecheckPending_)
         {
             self->fullscreenLocationRecheckPending_ = true;
             self->fullscreenLocationRecheckAt_ =

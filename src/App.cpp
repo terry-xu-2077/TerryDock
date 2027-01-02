@@ -372,7 +372,8 @@ int App::Run(HINSTANCE instance)
         }
 
         if (displayResyncPending_
-            || (initialAppBarRecoveryPending_ && now >= initialAppBarRecoveryAt_))
+            || (!config_.settings.autoHide && !config_.settings.floatingMode
+                && now >= lastDisplayCheck_ + std::chrono::seconds(2)))
         {
             lastDisplayCheck_ = now;
             CheckDisplayChange();
@@ -410,8 +411,6 @@ int App::Run(HINSTANCE instance)
         const bool pointerDeadlineFired =
             hoverWatchDue
             || (autoHideHidePending_ && now >= hideDeadline_)
-            || (fullscreenActive_ && fullscreenVisibility_.target > 0.0f
-                && !config_.settings.showOverFullscreen && now >= hideDeadline_)
             || (fullscreenEdgeDwellActive_
                 && (now - fullscreenEdgeDwellStart_) >= std::chrono::milliseconds(350))
             || (trayHotzoneTracking_
@@ -519,9 +518,9 @@ std::chrono::steady_clock::time_point App::ComputeNextWakeDeadline(
                      ? now + milliseconds(40)
                      : lastHoverWatchCheck_ + milliseconds(40));
     }
-    if (initialAppBarRecoveryPending_)
+    if (!config_.settings.autoHide && !config_.settings.floatingMode)
     {
-        consider(initialAppBarRecoveryAt_);
+        consider(lastDisplayCheck_ + seconds(2));
     }
     if (dirSyncPending_)
     {
@@ -544,11 +543,6 @@ std::chrono::steady_clock::time_point App::ComputeNextWakeDeadline(
         consider(fullscreenLocationRecheckAt_);
     }
     if (autoHideHidePending_)
-    {
-        consider(hideDeadline_);
-    }
-    if (fullscreenActive_ && fullscreenVisibility_.target > 0.0f
-        && !config_.settings.showOverFullscreen)
     {
         consider(hideDeadline_);
     }
@@ -668,9 +662,7 @@ bool App::Initialize(HINSTANCE instance)
     foregroundHook_ = SetWinEventHook(
         EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
         nullptr, &App::WindowWinEventProc, 0, 0, kHookFlags);
-    // Use zero-noise top-level hooks + kernel-filtered RegisterShellHookWindow
-    // instead of EVENT_OBJECT_CREATE..HIDE / LOCATIONCHANGE APC floods.
-    windowLifecycleHook_ = nullptr;
+    WatchForegroundLocation();
     windowStateHook_ = SetWinEventHook(
         EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND,
         nullptr, &App::WindowWinEventProc, 0, 0, kHookFlags);
@@ -703,13 +695,6 @@ bool App::Initialize(HINSTANCE instance)
     CheckPointer();
     SyncInputSensors();
 
-    // Give Explorer time to clean up stale reservations from older updaters
-    // before validating our AppBar against the actual desktop work area.
-    initialAppBarRecoveryPending_ =
-        !config_.settings.autoHide && !config_.settings.floatingMode;
-    initialAppBarRecoveryAt_ = std::chrono::steady_clock::now()
-        + std::chrono::milliseconds(1200);
-
     return true;
 }
 
@@ -725,7 +710,8 @@ void App::Shutdown()
     };
     unhook(minimizeHook_);
     unhook(foregroundHook_);
-    unhook(windowLifecycleHook_);
+    unhook(foregroundLocationHook_);
+    foregroundLocationThread_ = 0;
     unhook(windowStateHook_);
     unhook(windowCloakHook_);
 
@@ -3567,8 +3553,8 @@ void App::CheckFullscreen()
         }
     }
 
-    // Require two consecutive positive samples (the checker runs every
-    // 250 ms) before entering fullscreen. Leaving fullscreen is immediate.
+    // Require two positive samples before entering fullscreen. Schedule a
+    // second check even if the foreground window stops sending events.
     // This filters transient maximize/DWM state changes without making the
     // dock feel sticky after the foreground app exits fullscreen.
     if (fullscreenCandidate)
@@ -3604,6 +3590,7 @@ void App::CheckFullscreen()
         {
             const int delay = (std::clamp)(
                 config_.settings.autoHideDelayMs, 0, 5000);
+            autoHideHidePending_ = false;
             hideDeadline_ = now + std::chrono::milliseconds(delay);
             mouseActive_ = false;
         }
@@ -3623,11 +3610,20 @@ void App::CheckFullscreen()
 
     // Fullscreen hiding is mandatory. autoHide only controls whether the
     // dock reserves work-area space; it never disables this transition.
-    if (fullscreen && fullscreenVisibility_.target > 0.0f
-        && now >= hideDeadline_)
+    if (fullscreen && fullscreenVisibility_.target > 0.0f)
     {
-        SetFullscreenVisibilityTarget(0.0f);
-        WakeAnimation();
+        if (now < hideDeadline_)
+        {
+            // Recheck the actual foreground window when the delay expires.
+            // Pointer handling alone cannot hide a fixed Dock.
+            fullscreenVerifyPending_ = true;
+            fullscreenVerifyAt_ = hideDeadline_;
+        }
+        else
+        {
+            SetFullscreenVisibilityTarget(0.0f);
+            WakeAnimation();
+        }
     }
 
     if (config_.settings.blockBottomTaskbar)
@@ -3841,37 +3837,25 @@ void App::CheckDisplayChange()
         DetectRefreshRate();
     }
 
-    // A one-time startup repair is needed for users upgrading from builds
-    // whose update script force-killed the process before ABM_REMOVE.
-    // Fold it into the regular topology/DPI refresh: RDP might also switch
-    // scaling while the delayed repair is pending.
-    bool startupAppBarRecovery = false;
-    if (initialAppBarRecoveryPending_
-        && std::chrono::steady_clock::now() >= initialAppBarRecoveryAt_)
+    // Explorer may discard the reservation without a display notification.
+    // Another bar can shrink rcWork further without invalidating our slot.
+    bool lostReservation = false;
+    if (!config_.settings.autoHide && !config_.settings.floatingMode && !exitRequested_)
     {
-        initialAppBarRecoveryPending_ = false;
-        if (!config_.settings.autoHide && !config_.settings.floatingMode && !exitRequested_)
+        RECT slot{};
+        if (window_.GetAppBarReservationBounds(slot))
         {
-            // Removing a healthy AppBar forces Explorer and maximized windows
-            // to reflow twice. Repair only a missing or mismatched reservation.
-            RECT slot{};
-            bool aligned = false;
-            if (window_.GetAppBarReservationBounds(slot))
+            switch (config_.settings.dockEdge)
             {
-                switch (config_.settings.dockEdge)
-                {
-                case DockEdge::Bottom: aligned = work.bottom == slot.top; break;
-                case DockEdge::Top:    aligned = work.top == slot.bottom; break;
-                case DockEdge::Left:   aligned = work.left == slot.right; break;
-                case DockEdge::Right:  aligned = work.right == slot.left; break;
-                }
+            case DockEdge::Bottom: lostReservation = work.bottom > slot.top; break;
+            case DockEdge::Top:    lostReservation = work.top < slot.bottom; break;
+            case DockEdge::Left:   lostReservation = work.left < slot.right; break;
+            case DockEdge::Right:  lostReservation = work.right > slot.left; break;
             }
-            startupAppBarRecovery = !aligned;
         }
     }
 
-    if (topologyChanged || dpiChanged || forceResync
-        || startupAppBarRecovery)
+    if (topologyChanged || dpiChanged || forceResync || lostReservation)
     {
         window_.RemoveAppBarReservation();
         if (dpiChanged)
@@ -3897,7 +3881,7 @@ void App::CheckDisplayChange()
         if (!window_.GetAppBarReservationBounds(approved))
         {
             // ABM_NEW/SETPOS can temporarily fail while Explorer restarts.
-            // Retry on the existing 1Hz monitor check, not each frame.
+            // Retry on the fixed-mode monitor check, not each frame.
             RepositionWindow();
         }
     }
@@ -7257,6 +7241,17 @@ bool App::ActivateWindowWithGenie(const DockItem& item, HWND target)
     return AppLauncher::ActivateWindow(target);
 }
 
+bool App::OnPrepareMinimize(HWND target)
+{
+    if (!config_.settings.genieMinimize || exitRequested_ || !target
+        || target == window_.Handle() || target != GetForegroundWindow())
+    {
+        return false;
+    }
+    return GenieEffect::PrepareMinimize(instance_, target,
+        ScreenRectForItem(FindItemForWindow(target)), config_.settings.dockEdge);
+}
+
 void App::OnGenieMinimizeRequested(HWND target)
 {
     if (!config_.settings.genieMinimize || exitRequested_ || !target
@@ -7316,6 +7311,21 @@ void App::OnWindowMinimizeEnd(HWND hwnd)
     CheckFullscreen();
 }
 
+void App::WatchForegroundLocation()
+{
+    // HTML video and F11 resize the same top-level window without a
+    // foreground switch or interactive move/size loop. Avoid a global hook.
+    const DWORD thread = currentForegroundRoot_
+        ? GetWindowThreadProcessId(currentForegroundRoot_, nullptr) : 0;
+    if (thread == foregroundLocationThread_) return;
+    if (foregroundLocationHook_) UnhookWinEvent(foregroundLocationHook_);
+    foregroundLocationHook_ = thread ? SetWinEventHook(
+        EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE,
+        nullptr, &App::WindowWinEventProc, 0, thread,
+        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS) : nullptr;
+    foregroundLocationThread_ = foregroundLocationHook_ ? thread : 0;
+}
+
 void App::OnForegroundWindowChanged(HWND hwnd)
 {
     if (exitRequested_)
@@ -7324,6 +7334,7 @@ void App::OnForegroundWindowChanged(HWND hwnd)
     }
 
     currentForegroundRoot_ = hwnd ? GetAncestor(hwnd, GA_ROOT) : nullptr;
+    WatchForegroundLocation();
     if (hwnd && hwnd != window_.Handle())
     {
         lastExternalForeground_ = hwnd;
@@ -8225,7 +8236,6 @@ void App::RequestExit()
 
     exitRequested_ = true;
     RestoreBottomTaskbar();
-    initialAppBarRecoveryPending_ = false;
     // Return the reserved desktop strip before the exit animation; when
     // rebuilding, Explorer must not keep an allocation owned by the old Dock.
     window_.RemoveAppBarReservation();

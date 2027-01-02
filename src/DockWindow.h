@@ -60,6 +60,7 @@ public:
         virtual void OnCloseRequested() = 0;
         virtual void OnDestroy() = 0;
         virtual void OnTrashChanged() = 0;
+        virtual bool OnPrepareMinimize(HWND) { return false; }
         virtual void OnGenieMinimizeRequested(HWND) {}
         virtual void OnSearchHotkey() {}
     };

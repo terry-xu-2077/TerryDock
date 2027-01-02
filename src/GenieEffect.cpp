@@ -538,6 +538,15 @@ LRESULT CALLBACK GenieMouseHookProc(int code, WPARAM wParam, LPARAM lParam)
                     gHookThreadArmedMinHwnd = root;
                     return 1; // swallow until mouse-up so real window stays visible
                 }
+                // Custom captions may expose neither UIA nor HTMINBUTTON.
+                // Pass the click through and prepare a frame before mouse-up.
+                RECT bounds{};
+                if (root && root != notifyHwnd && GetWindowRect(root, &bounds)
+                    && ms->pt.y <= bounds.top + 96 && ms->pt.x >= bounds.right - 340)
+                {
+                    PostMessageW(notifyHwnd, GenieEffect::kPrepareSnapshot,
+                                 reinterpret_cast<WPARAM>(root), 0);
+                }
             }
             else if (wParam == WM_LBUTTONUP && gHookThreadArmedMinHwnd)
             {
@@ -790,7 +799,7 @@ bool CaptureBitmapToPixels(HWND hwnd,
                            int& outW,
                            int& outH,
                            std::vector<uint32_t>& outPixels,
-                           bool allowScreenBlt = true)
+                           bool allowScreenBlt = true, bool allowPrint = true)
 {
     const int extW = extRect.right - extRect.left;
     const int extH = extRect.bottom - extRect.top;
@@ -880,7 +889,7 @@ bool CaptureBitmapToPixels(HWND hwnd,
                           screenDc, extRect.left, extRect.top, SRCCOPY);
     }
 
-    if (!captured)
+    if (!captured && allowPrint)
     {
         srcX = cropX;
         srcY = cropY;
@@ -2345,6 +2354,16 @@ void EnsureGenieClass(HINSTANCE instance)
     registered = true;
 }
 
+// Only the Dock UI thread touches the staged window. It is not registered
+// with the animation driver until Windows confirms a minimize.
+struct PendingMinimize
+{
+    CachedSnapshot snapshot;
+    GenieSessionHolder session;
+    ULONGLONG releasedAt = 0;
+};
+PendingMinimize gPending;
+
 bool StartGenieSession(HINSTANCE instance,
                        const RECT& srcRect,
                        const RECT& iconScreenRect,
@@ -2354,7 +2373,7 @@ bool StartGenieSession(HINSTANCE instance,
                        std::vector<uint32_t> pixels,
                        bool reverse,
                        std::function<void()> onRevealWindow,
-                       HWND minimizeAfterShow = nullptr)
+                       HWND minimizeAfterShow = nullptr, HWND stageBehind = nullptr)
 {
     if (!instance || pixels.empty() || snapW <= 0 || snapH <= 0)
     {
@@ -2468,7 +2487,21 @@ bool StartGenieSession(HINSTANCE instance,
 
     // Push the first rendered frame BEFORE showing the overlay so the very first
     // composited frame is already filled (zero empty-window flash).
-    session->RenderFrame(reverse ? 0.96f : (minimizeAfterShow ? 0.0f : 0.04f));
+    session->RenderFrame(reverse ? 0.96f : 0.0f);
+    if (stageBehind)
+    {
+        // Leave the real caption in front, including its hover/pressed state.
+        // When it disappears DWM can already composite our stationary frame.
+        if (!IsWindow(stageBehind)
+            || !SetWindowPos(hwnd, stageBehind, 0, 0, 0, 0,
+                             SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW))
+        {
+            DestroyWindow(hwnd);
+            return false;
+        }
+        gPending.session = session;
+        return true;
+    }
     ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     if (minimizeAfterShow && IsWindow(minimizeAfterShow))
     {
@@ -2487,59 +2520,48 @@ bool StartGenieSession(HINSTANCE instance,
 
 } // namespace
 
-void GenieEffect::CaptureWindow(HWND hwnd)
+bool GenieEffect::PrepareMinimize(HINSTANCE instance, HWND hwnd, const RECT& icon, DockEdge edge)
 {
-    RECT rect{};
-    if (!QueryVisibleWindowRect(hwnd, rect))
-    {
-        return;
-    }
-
-    // Refresh cached UIA minimize-button rect for custom-titlebar apps
-    // (runs safely on the normal UI thread, outside WH_MOUSE_LL).
-    RefreshCachedUiaMinButton(hwnd, rect);
-
-    const ULONGLONG now = GetTickCount64();
-    {
-        std::lock_guard<std::mutex> lock(gCacheMutex);
-        for (const auto& entry : gCache)
-        {
-            if (entry.hwnd == hwnd && (now - entry.capturedAt) < 1200
-                && EqualRect(&entry.rect, &rect))
-            {
-                return;
-            }
-        }
-    }
-
-    int w = 0;
-    int h = 0;
-    std::vector<uint32_t> pixels;
-    if (!CaptureBitmapToPixels(hwnd, rect, w, h, pixels))
-    {
-        return;
-    }
-
-    std::lock_guard<std::mutex> lock(gCacheMutex);
-    gCache.erase(
-        std::remove_if(gCache.begin(), gCache.end(),
-                       [hwnd](const CachedSnapshot& s)
-                       {
-                           return s.hwnd == hwnd || !IsWindow(s.hwnd);
-                       }),
-        gCache.end());
-    while (gCache.size() >= kMaxCachedSnapshots)
-    {
-        gCache.pop_front();
-    }
+    DiscardPendingSnapshot();
     CachedSnapshot snap;
     snap.hwnd = hwnd;
-    snap.rect = rect;
-    snap.width = w;
-    snap.height = h;
-    snap.pixels = std::move(pixels);
-    snap.capturedAt = now;
-    gCache.push_back(std::move(snap));
+    snap.capturedAt = GetTickCount64();
+    if (!QueryVisibleWindowRect(hwnd, snap.rect)
+        || !CaptureBitmapToPixels(hwnd, snap.rect, snap.width, snap.height,
+                                  snap.pixels, true, false))
+        return false;
+
+    // Even if staging fails, retain the bitmap for the normal event path.
+    StartGenieSession(instance, snap.rect, icon, edge, snap.width, snap.height,
+                      snap.pixels, false, {}, nullptr, hwnd);
+    gPending.snapshot = std::move(snap);
+    return true;
+}
+
+bool GenieEffect::CheckPendingMinimize()
+{
+    const auto& snap = gPending.snapshot;
+    if (!snap.hwnd) return false;
+    const ULONGLONG now = GetTickCount64();
+    if (!gPending.releasedAt && !(GetAsyncKeyState(VK_LBUTTON) & 0x8000))
+        gPending.releasedAt = now;
+
+    RECT rect{};
+    if (!IsWindow(snap.hwnd) || now - snap.capturedAt >= 2000
+        || (gPending.releasedAt && now - gPending.releasedAt >= 80)
+        || (QueryVisibleWindowRect(snap.hwnd, rect) && !EqualRect(&rect, &snap.rect)))
+    {
+        DiscardPendingSnapshot();
+        return false;
+    }
+    return true;
+}
+
+void GenieEffect::DiscardPendingSnapshot()
+{
+    auto session = std::move(gPending.session);
+    gPending = {};
+    if (session) DestroyWindow(session->hwnd);
 }
 
 void GenieEffect::NotifyForegroundWindow(HWND hwnd)
@@ -2572,6 +2594,7 @@ void GenieEffect::EvictWindow(HWND hwnd)
 
 void GenieEffect::ClearCache()
 {
+    DiscardPendingSnapshot();
     StopGenieDriverForShutdown();
     {
         std::lock_guard<std::mutex> lock(gCacheMutex);
@@ -2739,29 +2762,38 @@ void GenieEffect::PlayMinimize(HINSTANCE instance,
         cacheSnapshotForRestore();
     }
 
+    if (!minimizeAfterOverlay && gPending.snapshot.hwnd == targetWindow)
+    {
+        auto pending = std::move(gPending);
+        gPending = {};
+        srcRect = pending.snapshot.rect;
+        snapW = pending.snapshot.width;
+        snapH = pending.snapshot.height;
+        pixels = std::move(pending.snapshot.pixels);
+        auto& session = pending.session;
+        if (session)
+        {
+            if (SetWindowPos(session->hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                             SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE))
+            {
+                session->startedAt = std::chrono::steady_clock::now();
+                if (RegisterGenieSession(session))
+                {
+                    cacheSnapshotForRestore();
+                    return;
+                }
+            }
+            DestroyWindow(session->hwnd);
+        }
+        cacheSnapshotForRestore();
+    }
+
     // Fallback to live PrintWindow capture when minimized via shortcut/taskbar
     // (never BitBlt from screenDc here because Windows may be hiding it).
     if (pixels.empty() && QueryVisibleWindowRect(targetWindow, srcRect))
     {
         CaptureBitmapToPixels(targetWindow, srcRect, snapW, snapH, pixels, false);
         cacheSnapshotForRestore();
-    }
-
-    // Last-resort lookup if already cached.
-    if (pixels.empty())
-    {
-        std::lock_guard<std::mutex> lock(gCacheMutex);
-        for (auto it = gCache.rbegin(); it != gCache.rend(); ++it)
-        {
-            if (it->hwnd == targetWindow && !it->pixels.empty())
-            {
-                srcRect = it->rect;
-                snapW = it->width;
-                snapH = it->height;
-                pixels = it->pixels;
-                break;
-            }
-        }
     }
 
     if (!StartGenieSession(instance, srcRect, iconScreenRect, dockEdge,

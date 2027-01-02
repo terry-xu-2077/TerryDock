@@ -1264,10 +1264,7 @@ void App::HandleMenuCommand(UINT id)
             config_.settings.floatingMode = false;
         }
         SaveConfiguration();
-        if (config_.settings.autoHide)
-        {
-            window_.RemoveAppBarReservation();
-        }
+        RepositionWindow();
         Render();
         WakeAnimation();
         break;

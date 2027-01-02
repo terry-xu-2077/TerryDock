@@ -1,4 +1,5 @@
 #include "DockWindow.h"
+#include "GenieEffect.h"
 #include "TrayService.h"
 
 #include <dwmapi.h>
@@ -13,6 +14,7 @@ namespace
 const wchar_t kWindowClassName[] = L"LightDock_Window_Class";
 const wchar_t kHideIndicatorClassName[] = L"LightDock_Hide_Indicator";
 const wchar_t kSensorClassName[] = L"LightDock_Input_Sensor";
+constexpr UINT_PTR kSnapshotExpiry = 0x4C444B32u;
 constexpr UINT kAppBarCallback = WM_APP + 8;
 constexpr UINT kTrashChanged = WM_APP + 9;
 constexpr WPARAM kShellWindowCreated = 1;         // HSHELL_WINDOWCREATED
@@ -1442,6 +1444,14 @@ LRESULT DockWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
 
     switch (message)
     {
+    case GenieEffect::kPrepareSnapshot:
+        if (host_ && host_->OnPrepareMinimize(reinterpret_cast<HWND>(wParam))
+            && !SetTimer(hwnd_, kSnapshotExpiry, 32, nullptr))
+        {
+            GenieEffect::DiscardPendingSnapshot();
+        }
+        return 0;
+
     case kGenieMinimizeRequest:
         if (host_) host_->OnGenieMinimizeRequested(reinterpret_cast<HWND>(wParam));
         return 0;
@@ -1641,6 +1651,12 @@ LRESULT DockWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
         return 0;
 
     case WM_TIMER:
+        if (wParam == kSnapshotExpiry)
+        {
+            if (!GenieEffect::CheckPendingMinimize())
+                KillTimer(hwnd_, kSnapshotExpiry);
+            return 0;
+        }
         if (host_ && wParam == 0x4C444B31u)
         {
             host_->OnAnimationTimer();
@@ -1667,10 +1683,10 @@ LRESULT DockWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
     case WM_SETTINGCHANGE:
         if (wParam == SPI_SETWORKAREA)
         {
-            if (host_ && !appBarUpdating_)
-            {
-                host_->OnDisplayConfigurationChanged();
-            }
+            // Explorer broadcasts our own ABM_SETPOS asynchronously too.
+            // A full display resync here would remove and re-add the bar
+            // indefinitely. ABN_POSCHANGED and the fixed-mode check handle
+            // actual changes to the available work area.
             return 0;
         }
         if (host_)

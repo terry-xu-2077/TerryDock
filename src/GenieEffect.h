@@ -14,8 +14,11 @@ namespace ld
 class GenieEffect
 {
 public:
-    /// Snapshots a visible foreground window into the small LRU cache.
-    static void CaptureWindow(HWND hwnd);
+    static constexpr UINT kPrepareSnapshot = WM_APP + 15;
+
+    static bool PrepareMinimize(HINSTANCE instance, HWND hwnd, const RECT& icon, DockEdge edge);
+    static bool CheckPendingMinimize();
+    static void DiscardPendingSnapshot();
 
     /// Passively caches the minimize-button hit region on foreground changes
     /// without capturing window bitmaps or polling UIA.

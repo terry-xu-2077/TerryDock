@@ -89,6 +89,7 @@ public:
     void OnAnimationTimer() override;
     void OnDestroy() override;
     void OnTrashChanged() override;
+    bool OnPrepareMinimize(HWND target) override;
     void OnGenieMinimizeRequested(HWND target) override;
     void OnSearchHotkey() override;
     void ApplySearchHotkeySetting();
@@ -701,7 +702,9 @@ private:
     Spring hideIndicatorVisibility_;
     HWINEVENTHOOK minimizeHook_ = nullptr;
     HWINEVENTHOOK foregroundHook_ = nullptr;
-    HWINEVENTHOOK windowLifecycleHook_ = nullptr;
+    void WatchForegroundLocation();
+    HWINEVENTHOOK foregroundLocationHook_ = nullptr;
+    DWORD foregroundLocationThread_ = 0;
     HWINEVENTHOOK windowStateHook_ = nullptr;
     HWINEVENTHOOK windowCloakHook_ = nullptr;
     HWND currentForegroundRoot_ = nullptr;
@@ -778,8 +781,6 @@ private:
     int lastVisibleTaskbarInset_ = -1;
     // Rebuild once after Windows Explorer has settled its work area. This
     // also repairs stale reservations left by older force-killed versions.
-    bool initialAppBarRecoveryPending_ = false;
-    std::chrono::steady_clock::time_point initialAppBarRecoveryAt_{};
     bool displayResyncPending_ = false;
 
     std::chrono::steady_clock::time_point lastFrame_;
